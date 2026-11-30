@@ -3,6 +3,7 @@ require 'httparty'
 class SunoClient
   POLL_INTERVAL = 8
   POLL_TIMEOUT  = 180
+  COVER_TOPIC_LIMIT = 500
 
   GENRES = {
     # Metal
@@ -108,6 +109,29 @@ class SunoClient
     @model    = Settings.suno['model'] || DEFAULT_MODEL
   end
 
+  # Clip metadata can contain the submitted description instead of lyrics.
+  # Both Telegram delivery and covers of existing songs use the same filter.
+  def self.lyrics_for(params, clips)
+    return '' if params['instrumental'] == true
+
+    supplied = params['lyrics'].to_s
+    return supplied unless supplied.strip.empty?
+    return '' unless clips.is_a?(Array)
+
+    normalize = ->(text) { text.split.join(' ').downcase }
+    hints = %w[theme topic prompt title style].flat_map do |key|
+      text = params[key].to_s.strip
+      [normalize.call(text), normalize.call(text.slice(0, COVER_TOPIC_LIMIT))]
+    end
+    clips.each do |clip|
+      next unless clip.is_a?(Hash)
+
+      words = (clip['lyrics'] || clip[:lyrics]).to_s.strip
+      return words unless words.empty? || hints.include?(normalize.call(words))
+    end
+    ''
+  end
+
   # Models the agent may choose per request: `suno.models` plus the configured
   # default. Read at call time (Settings loads after the tools are required).
   def self.allowed_models
@@ -147,18 +171,22 @@ class SunoClient
   end
 
   # Submit add-vocals request: layer AI vocals over a user-provided audio URL.
-  # Returns one clip on success. task_id polled via /record-info like submit.
+  # The task ID is polled via /record-info like submit.
   # Per https://docs.sunoapi.org/suno-api/add-vocals the required fields are
-  # uploadUrl/prompt/title/style/negativeTags/callBackUrl — customMode and
+  # uploadUrl/title/style/negativeTags/callBackUrl. Explicit `lyrics` takes
+  # precedence over the legacy `prompt` lyric field. customMode and
   # instrumental are NOT applicable (this endpoint always layers vocals over
   # the input, no opt-out), so we omit them deliberately. Unlike the other
-  # submits, `negativeTags` is always sent (empty string when there are none):
-  # it is required here, and prod add-vocals submits kept coming back as
-  # HTTP 200 without a taskId (tasks 1044/1246/3789).
-  def add_vocals(upload_url:, prompt:, title:, style:, negative_tags: '', vocal_gender: nil, model: nil)
-    body = { uploadUrl: upload_url, prompt: prompt, title: title, style: style,
-             negativeTags: negative_tags.to_s,
+  # submits, `negativeTags` needs a nonempty value. Suno rejects a blank
+  # value without a task ID, so use a vocal-appropriate default.
+  def add_vocals(upload_url:, title:, style:, lyrics: nil, prompt: nil, negative_tags: '', vocal_gender: nil, model: nil)
+    exclusions = negative_tags.to_s.strip
+    exclusions = 'instrumental only' if exclusions.empty?
+    body = { uploadUrl: upload_url, title: title, style: style,
+             negativeTags: exclusions,
              model: resolve_model(model), callBackUrl: 'https://example.com/noop' }
+    body[:lyrics] = lyrics unless lyrics.to_s.empty?
+    body[:prompt] = prompt if body[:lyrics].nil? && !prompt.to_s.empty?
     body[:vocalGender]  = vocal_gender  if vocal_gender
     post_for_task_id('/api/v1/generate/add-vocals', **body)
   end
@@ -179,6 +207,7 @@ class SunoClient
     body = { uploadUrl: upload_url, customMode: custom_mode, instrumental: instrumental,
              style: style, title: title, prompt: prompt,
              model: resolve_model(model), callBackUrl: 'https://example.com/noop' }
+    body[:lyrics] = prompt if custom_mode && !instrumental && !prompt.to_s.empty?
     body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
     body[:vocalGender]  = vocal_gender  if vocal_gender && !instrumental
     post_for_task_id('/api/v1/generate/upload-cover', **body)
@@ -407,16 +436,13 @@ class SunoClient
       songs = data.dig('response', 'sunoData')
       return :retry if songs.nil? || songs.empty?
       songs.map do |song|
-        # `prompt` carries the actual lyrics Suno used in the clip — for
-        # add_vocals/cover_audio we never compose lyrics ourselves, so this
-        # is the only place to surface them. compose_song already passes
-        # lyrics through `params`, so this is additive (not the source of
-        # truth there).
+        # Older metadata uses `prompt` for lyrics or echoes the input brief.
+        # The delivery handler compares fallback text with the original brief.
         # `model_name`: which model Suno actually ran — logged and kept in
         # the task result so a model switch can be verified from prod data.
         { audio_url: song['audioUrl'] || song['audio_url'],
           title: song['title'], duration: song['duration'],
-          lyrics: song['prompt'],
+          lyrics: song['lyrics'].to_s.empty? ? song['prompt'] : song['lyrics'],
           model_name: song['modelName'] || song['model_name'] }
       end
     when 'CREATE_TASK_FAILED', 'GENERATE_AUDIO_FAILED'

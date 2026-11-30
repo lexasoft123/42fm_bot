@@ -126,6 +126,18 @@ class CoverAudioToolTest < BotTest
     assert_equal "[Chorus]\nSuno-echoed lyrics", cover.params_hash['lyrics']
   end
 
+  def test_reply_to_cover_does_not_reuse_truncated_topic_echo_as_lyrics
+    topic = 'Make the vocal melody fit the brass progression. ' * 20
+    source = make_song(task_type: 'suno_cover_audio', external_id: 'cover-echo', title: 'Cover',
+                       result: [{ 'lyrics' => topic.slice(0, SunoClient::COVER_TOPIC_LIMIT) }])
+    source.update!(params: source.params_hash.merge('topic' => topic).to_json)
+    make_bot_audio_msg(message_id: 71009, body: '[песня: Cover]', bg_task_external_id: 'cover-echo')
+
+    call_tool({ 'style' => 'jazz', 'title' => 'New cover' }, reply_to_message_id: 71009)
+
+    assert_equal '', BackgroundTask.where(task_type: 'suno_cover_audio').last.params_hash['lyrics']
+  end
+
   # Explicit `lyrics` from the agent must always win over the auto-resolved
   # source — covers the "user wants to change a verse" use case.
   def test_explicit_lyrics_arg_wins_over_source_resolution
@@ -307,6 +319,33 @@ class CoverAudioToolTest < BotTest
     result = tool.handler.call({ 'retry_of_task_id' => src.id }, ctx)
     assert_match(/уже в работе/, result)
     assert_equal 1, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_add_vocals', status: 'pending').count
+  end
+
+  def test_add_vocals_retry_with_new_language_discards_old_lyrics
+    source = make_failed_cover(task_type: 'suno_add_vocals')
+    source.update!(params: source.params_hash.merge('lyrics' => 'Old English lyrics', 'language' => 'English',
+                                                    'request' => 'Sing in English').to_json)
+    Agent::ToolRegistry.find('add_vocals').handler.call(
+      { 'retry_of_task_id' => source.id, 'language' => 'German' },
+      { chat_id: CHAT, user: @user, request_text: 'Подпой на немецком' }
+    )
+    retry_params = BackgroundTask.where(chat_id: CHAT, task_type: 'suno_add_vocals', status: 'pending').last.params_hash
+    assert_nil retry_params.fetch('lyrics')
+    assert_equal 'German', retry_params['language']
+    assert_equal 'Подпой на немецком', retry_params['request']
+  end
+
+  def test_add_vocals_plain_retry_retains_legacy_lyrics_in_theme
+    source = make_failed_cover(task_type: 'suno_add_vocals')
+    words = "[Verse]\nWir spielen im Licht."
+    fields = source.params_hash.except('lyrics').merge('theme' => words)
+    source.update!(params: fields.to_json)
+    Agent::ToolRegistry.find('add_vocals').handler.call(
+      { 'retry_of_task_id' => source.id }, { chat_id: CHAT, user: @user }
+    )
+    retry_params = BackgroundTask.where(chat_id: CHAT, task_type: 'suno_add_vocals', status: 'pending').last.params_hash
+    refute retry_params.key?('lyrics')
+    assert_equal words, retry_params['theme']
   end
   def with_rate_limited_suno
     RateLimiter.singleton_class.send(:alias_method, :__exceeded_m, :exceeded?)

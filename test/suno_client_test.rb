@@ -56,6 +56,17 @@ class SunoClientTest < Minitest::Test
     assert_equal 'https://example.com/noop', req[:body]['callBackUrl']
   end
 
+  def test_add_vocals_sends_explicit_lyrics_without_the_legacy_prompt
+    captured = []
+    lyrics = "[Chorus]\nWir spielen weiter."
+    with_stubbed_post(captured: captured) do
+      SunoClient.new.add_vocals(upload_url: 'https://example.com/in.mp3', title: 'Test',
+                                style: 'German vocals', lyrics: lyrics, prompt: 'an English brief')
+    end
+    assert_equal lyrics, captured.last[:body]['lyrics']
+    refute captured.last[:body].key?('prompt')
+  end
+
   # submit() accepts `negative_tags` for the structured Suno `negativeTags`
   # field. Negatives must flow only through this channel — TAGS_PROMPT
   # explicitly forbids inlining "no X / without Y" inside the positive
@@ -115,6 +126,7 @@ class SunoClientTest < Minitest::Test
     assert_equal 'synthwave', req[:body]['style']
     assert_equal 'Retro', req[:body]['title']
     assert_match(/\[Verse 1\]/, req[:body]['prompt'])
+    assert_equal req[:body]['prompt'], req[:body]['lyrics']
   end
 
   # Auto mode (topic path): user gave a theme but no actual lyrics → Suno
@@ -133,6 +145,7 @@ class SunoClientTest < Minitest::Test
     end
     assert_equal false, captured.last[:body]['customMode']
     assert_equal 'про ночной город', captured.last[:body]['prompt']
+    refute captured.last[:body].key?('lyrics')
   end
 
   # Instrumental cover: `instrumental: true` skips vocals regardless of mode;
@@ -179,17 +192,17 @@ class SunoClientTest < Minitest::Test
 
   # add-vocals documents negativeTags as REQUIRED (unlike generate /
   # upload-cover); prod submits without it came back HTTP 200 with no taskId.
-  def test_add_vocals_always_sends_negative_tags_even_when_empty
+  def test_add_vocals_defaults_blank_negative_tags_to_an_instrumental_exclusion
     captured = []
     with_stubbed_post(captured: captured) do
       SunoClient.new.add_vocals(
         upload_url: 'https://example.com/in.mp3',
-        prompt: 'x', title: 'x', style: 'x'
+        prompt: 'x', title: 'x', style: 'x', negative_tags: '   '
       )
     end
     assert_includes captured.last[:body].keys, 'negativeTags',
                     'negativeTags is required by add-vocals and must always be sent'
-    assert_equal '', captured.last[:body]['negativeTags']
+    assert_equal 'instrumental only', captured.last[:body]['negativeTags']
   end
 
   def test_cover_audio_omits_negative_tags_when_empty
@@ -446,10 +459,7 @@ class SunoClientTest < Minitest::Test
     assert_equal [], with_stubbed_get(body: {}) { SunoClient.new.fetch_audio_ids('any-id') }
   end
 
-  # poll_once must surface the lyrics Suno used in the clip via the
-  # `prompt` field, mapped to `:lyrics` in the result hash. This is the
-  # only path by which add_vocals / cover_audio (which don't compose
-  # lyrics locally) get any text to send back to the chat.
+  # Older responses can carry lyrics in the prompt field.
   def test_poll_once_extracts_lyrics_from_prompt_field
     body = { 'data' => { 'status' => 'SUCCESS',
                          'response' => { 'sunoData' => [
@@ -463,6 +473,14 @@ class SunoClientTest < Minitest::Test
     assert_equal 1, result.size
     assert_equal "[Verse 1]\nDoom doom dada doom\n[Chorus]\nLa la la", result.first[:lyrics]
     assert_equal 'https://cdn/clip-1.mp3', result.first[:audio_url]
+  end
+
+  def test_poll_prefers_explicit_provider_lyrics_to_the_echoed_prompt
+    clip = { 'audioUrl' => 'https://cdn/clip.mp3', 'prompt' => 'Sing in German',
+             'lyrics' => "[Verse]\nWir spielen weiter." }
+    body = { 'data' => { 'status' => 'SUCCESS', 'response' => { 'sunoData' => [clip] } } }
+    result = with_stubbed_get(body: body) { SunoClient.new.poll_once('any-id') }
+    assert_equal clip['lyrics'], result.first[:lyrics]
   end
   # --- Vocal / stem separation ---
 

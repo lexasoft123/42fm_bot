@@ -91,14 +91,13 @@ Agent::ToolRegistry.register(
                                       task_type: SONG_TASK_TYPES, status: 'done')
                                .where(external_id: bot_msg.bg_task_external_id).first
         if source
-          src_lyrics = source.params_hash['lyrics'].to_s
-          if src_lyrics.strip.empty?
-            clips = (JSON.parse(source.result || '[]') rescue nil)
-            if clips.is_a?(Array) && clips.first.is_a?(Hash)
-              src_lyrics = clips.first['lyrics'].to_s
-            end
+          clips = begin
+            JSON.parse(source.result.to_s)
+          rescue JSON::ParserError
+            nil
           end
-          resolved_lyrics = src_lyrics unless src_lyrics.strip.empty?
+          src_lyrics = SunoClient.lyrics_for(source.params_hash, clips)
+          resolved_lyrics = src_lyrics unless src_lyrics.empty?
         end
       end
     end

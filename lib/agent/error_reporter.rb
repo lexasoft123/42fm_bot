@@ -80,7 +80,8 @@ module Agent
       fresh = BackgroundTask.find_by(id: task.id) || task
       error = fresh.result_hash['error']
       # The Suno handler gives this terminal outcome a deterministic notice.
-      return nil if fresh.status == 'failed' && fresh.task_type == 'suno_generate' && error == 'composer_refused'
+      return nil if fresh.status == 'failed' && %w[suno_generate suno_add_vocals].include?(fresh.task_type) &&
+                    error == 'composer_refused'
 
       context = "task ##{fresh.id}, type=#{fresh.task_type}, attempts=#{fresh.attempts}/#{fresh.max_attempts}"
       report(chat_id: fresh.chat_id, source: source, error: error, parent_task: fresh, context: context)

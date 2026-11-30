@@ -1,6 +1,7 @@
 require_relative 'agent_event_emitter'
 require_relative 'suno_delivery'
 require_relative '../media_download'
+require_relative '../suno_client'
 require_relative '../telegram_file'
 
 class SunoTaskHandler
@@ -43,11 +44,21 @@ class SunoTaskHandler
   def submit_add_vocals(task, api)
     p = task.params_hash
     begin
+      prepare_vocal_lyrics(task, p)
+    rescue ComposerRefused
+      mark_failed_and_notify(task, api, 'composer_refused')
+      return :failed
+    rescue StandardError => e
+      return bail_or_retry(task, api, p, 'prompt_failures', MAX_PROMPT_FAILURES, "compose vocals: #{e.message}", raise_on_retry: e)
+    end
+
+    styles = ['lead sung vocals', ("#{p['language']} vocals" if p['language'].present?), p['style'].presence]
+    begin
       suno_task_id = SunoClient.new.add_vocals(
         upload_url:    fresh_upload_url(task, api, p),
-        prompt:        p['theme'].to_s,
+        lyrics:        p['lyrics'],
         title:         p['title'],
-        style:         p['style'].to_s,
+        style:         styles.compact.join(', ').slice(0, MAX_STYLE_LENGTH),
         negative_tags: p['negative_tags'].to_s,
         vocal_gender:  p['vocal_gender'],
         model:         p['model']
@@ -58,6 +69,36 @@ class SunoTaskHandler
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submitted add_vocals"
     ActiveRecord::Base.connection_pool.with_connection { task.update!(external_id: suno_task_id) }
     :pending
+  end
+
+  def prepare_vocal_lyrics(task, params)
+    lyrics = params['lyrics'].presence
+    theme = params['theme'].to_s
+    if !lyrics && !params.key?('lyrics') &&
+       (theme.match?(/^\[(?:verse|chorus|hook|bridge)\b/i) || theme.lines.count { |line| line.strip.present? } >= 3)
+      lyrics = theme
+    end
+
+    unless lyrics
+      brief = params.slice('request', 'theme', 'language', 'style', 'title')
+      prompt = <<~PROMPT
+        Напиши слова для вокала поверх существующей музыки. Сохрани дословно строки, которые
+        пользователь просит сохранить в текущем запросе. Приоритет у явно указанного языка. Если язык
+        задан в заявке или стиле, пой на нём. Используй короткие певучие строки и
+        маркеры [Verse], [Chorus]. Описания музыки и указания пользователю не являются
+        словами песни. Верни только готовые слова внутри <lyrics>...</lyrics>.
+        Заявка (JSON): #{JSON.generate(brief)}
+      PROMPT
+      response = song_composer_response(prompt, chat_id: task.chat_id, user_uid: params['user_uid'], purpose: 'suno_vocals')
+      lyrics = response.to_s.strip[/\A<lyrics>(.+)<\/lyrics>\z/m, 1]&.strip
+      raise 'Vocal composer returned no lyrics' if lyrics.blank? || lyrics == theme.strip
+    end
+    raise 'Vocal lyrics exceed Suno length limit' if lyrics.length > MAX_LYRICS_LENGTH
+    return if params['lyrics'] == lyrics
+
+    prepared = params.merge('lyrics' => lyrics)
+    ActiveRecord::Base.connection_pool.with_connection { task.update!(params: prepared.to_json) }
+    params.replace(prepared)
   end
 
   # Resolve `lyrics`/`topic` from the agent tool into Suno's
@@ -119,7 +160,7 @@ class SunoTaskHandler
   #   nothing usable    → auto mode + title fallback.
   def resolve_cover_prompt(p)
     title = p['title'].to_s.strip
-    title_fallback = (title.empty? ? 'Кавер' : title).slice(0, 500)
+    title_fallback = (title.empty? ? 'Кавер' : title).slice(0, SunoClient::COVER_TOPIC_LIMIT)
 
     return [false, title_fallback] if p['instrumental'] == true
 
@@ -127,8 +168,8 @@ class SunoTaskHandler
     topic  = p['topic'].to_s.strip
     legacy = (!p.key?('lyrics') && !p.key?('topic')) ? p['prompt'].to_s.strip : ''
     return [true,  lyrics.slice(0, 5000)] unless lyrics.empty?
-    return [false, topic.slice(0, 500)]   unless topic.empty?
-    return [false, legacy.slice(0, 500)]  unless legacy.empty?
+    return [false, topic.slice(0, SunoClient::COVER_TOPIC_LIMIT)] unless topic.empty?
+    return [false, legacy.slice(0, SunoClient::COVER_TOPIC_LIMIT)] unless legacy.empty?
     [false, title_fallback]
   end
 
@@ -468,10 +509,9 @@ class SunoTaskHandler
     requirements = brief['music_requirements'].to_s.gsub(/\s+/, ' ').strip
     required = [instrumental ? 'instrumental' : nil, requirements.presence].compact.join(', ')
     raise 'Musical requirements exceed Suno style length limit' if required.length > MAX_STYLE_LENGTH
-    bounded_tags = tags.slice(0, MAX_STYLE_LENGTH)
-    return bounded_tags if required.empty? || bounded_tags.include?(required)
-
-    [required, tags].join(', ').slice(0, MAX_STYLE_LENGTH)
+    phrases = [required, tags].reject(&:empty?).join(', ').split(/,(?![^()]*\)|\s*\d+\s*\/)/)
+    phrases.map(&:strip).reject(&:empty?).uniq { |phrase| phrase.downcase.scan(/[[:alnum:]#♯♭]+/) }
+           .join(', ').slice(0, MAX_STYLE_LENGTH)
   end
 
   def includes_chorus?(lyrics, chorus)
@@ -786,18 +826,10 @@ class SunoTaskHandler
     LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: notify_delivery_failed itself failed: #{e.class}: #{safe_suno_detail(e.message)}"
   end
 
-  # compose_song stores the locally-composed lyrics in `params['lyrics']`
-  # at submit time. add_vocals / cover_audio don't compose locally — Suno
-  # generates lyrics server-side and returns them in each clip's `:lyrics`
-  # field (extracted from the response's `prompt` by SunoClient#poll_once).
-  # Without the fallback, those task types would silently skip the
-  # follow-up text reply because `params['lyrics']` is nil for them.
+  # Prefer actual supplied/composed lyrics. Suno can echo the input prompt
+  # in clip metadata, especially for legacy vocal jobs and auto-mode covers.
   def resolve_delivery_lyrics(params, clips)
-    return '' if params['instrumental'] == true
-    from_params = params['lyrics'].to_s.strip
-    return from_params unless from_params.empty?
-    return '' unless clips.is_a?(Array) && clips.first
-    (clips.first['lyrics'] || clips.first[:lyrics]).to_s.strip
+    SunoClient.lyrics_for(params, clips)
   end
 
   def cleanup_audio_tempfiles(temp_files)

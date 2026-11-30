@@ -287,6 +287,21 @@ class SunoHandlerChainTest < BotTest
     assert_equal '', @handler.send(:resolve_delivery_lyrics, { 'lyrics' => '' }, nil)
   end
 
+  def test_resolve_delivery_lyrics_skips_an_echoed_prompt
+    params = { 'theme' => "Sing about the sea  in German." }
+    echo = { 'lyrics' => "  Sing about the sea\nin German." }
+    assert_equal '', @handler.send(:resolve_delivery_lyrics, params, [echo])
+    real = { lyrics: "[Verse]\nDas Meer ist weit." }
+    assert_equal real[:lyrics], @handler.send(:resolve_delivery_lyrics, params, [echo, real])
+  end
+
+  def test_style_preserves_meter_and_exact_requirements_without_duplicate_tags
+    brief = { 'music_requirements' => 'D Dorian (D, E, F, G, A, B, C), shifting meter 5/4, 7/8, Rhodes electric piano' }
+    style = @handler.send(:constrain_style, 'instrumental, rhodes electric piano, Jazz fusion, jazz fusion',
+                          brief, instrumental: true)
+    assert_equal "instrumental, #{brief['music_requirements']}, Jazz fusion", style
+  end
+
   # --- resolve_cover_prompt: lyrics-vs-topic → customMode mapping ---
   #
   # Bug context: pre-split, the cover_audio tool had one `prompt` field that
@@ -855,7 +870,43 @@ class SunoHandlerChainTest < BotTest
   def make_add_vocals_task
     BackgroundTask.create!(task_type: 'suno_add_vocals', chat_id: CHAT, max_attempts: 60,
                            params: { upload_url: 'https://example.com/in.mp3', theme: 'про море',
-                                     title: 'Море', style: 'soul', user_uid: 1 }.to_json)
+                                     lyrics: "[Verse]\nВолна идёт.", title: 'Море', style: 'soul', user_uid: 1 }.to_json)
+  end
+
+  def test_vocal_brief_composes_german_lyrics_and_reuses_them_on_submit_retry
+    task = BackgroundTask.create!(task_type: 'suno_add_vocals', chat_id: CHAT, max_attempts: 60,
+      params: { upload_url: 'https://example.com/in.mp3', theme: 'The sea at night', lyrics: nil,
+                language: 'German', request: 'Подпой на немецком', title: 'Meer', style: 'soul' }.to_json)
+    lyrics = "[Verse]\nDas Meer ist weit.\n[Chorus]\nWir fahren heim."
+    prompts = []
+    result = Object.new
+    result.define_singleton_method(:call_with_outcome) do
+      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>#{lyrics}</lyrics>")
+    end
+    composer = ->(messages, **_) { prompts << messages.first[:content]; result }
+    submissions = []
+    client = Object.new
+    client.define_singleton_method(:add_vocals) do |**kwargs|
+      submissions << kwargs
+      raise 'temporary submit error' if submissions.one?
+
+      'provider-id'
+    end
+
+    GptMaster.stub(:new, composer) do
+      SunoClient.stub(:new, client) do
+        assert_raises(RuntimeError) { @handler.call(task, silent_api) }
+        assert_equal :pending, @handler.call(task.reload, silent_api)
+      end
+    end
+    assert_equal 1, prompts.size
+    assert_includes prompts.first, 'Подпой на немецком'
+    assert_includes prompts.first, 'German'
+    assert_equal 2, submissions.size
+    assert_equal submissions.first, submissions.last
+    assert_equal lyrics, submissions.last[:lyrics]
+    refute submissions.last.key?(:prompt)
+    assert_equal lyrics, @handler.send(:resolve_delivery_lyrics, task.reload.params_hash, [])
   end
 
   def test_permanent_submit_rejection_fails_now_with_agent_event

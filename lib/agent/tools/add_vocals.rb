@@ -3,9 +3,11 @@ require_relative '../../pending_audio_request'
 
 Agent::ToolRegistry.register(
   name: 'add_vocals',
-  description: 'Подпеть к прикреплённому пользователем треку — Suno layer\'ит AI-вокал поверх инструменталки. Используй когда: к сообщению ПРИКРЕПЛЁН аудиофайл (видишь "[К сообщению прикреплён аудиофайл...]") И пользователь явно просит вокал/подпеть/спеть под этот трек/добавь голос. НЕ используй для каверов (cover_audio) или для генерации новой песни с нуля (compose_song). Возвращает один клип. Если пользователь хочет ещё обложку — with_cover_art=true.',
+  description: 'Добавляет AI-вокал к исходному аудио. Используй для явной просьбы подпеть, спеть поверх трека или добавить голос. Если пользователь дал готовый текст, передай lyrics дословно. Если дал тему, передай theme, и отдельный композитор напишет слова. Явно запрошенный язык передай в language. Для кавера используй cover_audio, для песни с нуля — compose_song.',
   parameters: {
-    'theme'         => { type: 'string', description: 'Что должен спеть Suno. ВАЖНО: если пользователь указал КОНКРЕТНЫЙ ТЕКСТ песни — передай его сюда дословно, целиком, БЕЗ ПАРАФРАЗА, без сокращений, без украшательств. Если пользователь дал тему/идею ("про любовь", "про дайвера и его жену") — кратко передай её, можно добавить минимум контекста, но не сочиняй сюжет за него. Если есть [Verse]/[Chorus] метки — сохрани их. ' + SUNO_LANGUAGE_RULE_RU },
+    'theme'         => { type: 'string', optional: true, description: 'Тема для композитора, если пользователь не дал готовых слов. ' + SUNO_LANGUAGE_RULE_RU },
+    'lyrics'        => { type: 'string', optional: true, description: 'Готовые слова пользователя дословно, включая пунктуацию, переносы строк и маркеры секций.' },
+    'language'      => { type: 'string', optional: true, description: 'Явно запрошенный язык вокала, например немецкий. Не угадывай язык.' },
     'style'         => { type: 'string', description: 'Стиль вокала и общий характер на английском, через запятую. Без имён артистов — Suno их блокирует. Пример: "melancholic male vocals, indie rock, brooding, soft delivery"' },
     'title'         => { type: 'string', description: 'Название будущего трека (для caption и filename).' },
     'upload_url'    => { type: 'string', description: 'Опциональный URL аудио, если пользователь дал ссылку (а не прикрепил файл). Если оставить пустым — берётся URL прикреплённого файла.' },
@@ -72,6 +74,20 @@ Agent::ToolRegistry.register(
       )
     end
 
+    theme = arg.call('theme')
+    language = arg.call('language').presence
+    brief_changed = retry_src && (theme.strip != rp['theme'].to_s.strip ||
+                                 language.to_s.strip != rp['language'].to_s.strip)
+    lyrics = args['lyrics'].to_s.presence
+    lyrics ||= rp['lyrics'].presence unless brief_changed
+    request = ctx[:request_text].to_s.presence
+    request = rp['request'].presence || request if retry_src && !brief_changed
+    lyric_fields = if retry_src && !brief_changed && lyrics.nil? && !rp.key?('lyrics')
+      {} # Let the handler recognize verbatim lyrics held in a legacy theme.
+    else
+      { lyrics: lyrics }
+    end
+
     PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
     task = BackgroundTask.create!(
       task_type: 'suno_add_vocals',
@@ -80,7 +96,9 @@ Agent::ToolRegistry.register(
       params: {
         upload_url:       upload_url,
         upload_file_id:   upload_file_id, # fresh Telegram link at submit time
-        theme:            arg.call('theme'),
+        theme:            theme,
+        language:         language,
+        request:          request,
         style:            arg.call('style'),
         title:            arg.call('title').strip.empty? ? 'Песня от 42FM' : arg.call('title'),
         vocal_gender:     args['vocal_gender'].to_s.strip.empty? ? rp['vocal_gender'] : args['vocal_gender'],
@@ -90,7 +108,7 @@ Agent::ToolRegistry.register(
         retry_of_task_id: retry_src&.id,
         forum_thread_id:  ctx[:forum_thread_id] || rp['forum_thread_id'],
         user_uid:         ctx[:user]&.uid,
-      }.to_json
+      }.merge(lyric_fields).to_json
     )
     suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
     Agent::ToolResult.action(
