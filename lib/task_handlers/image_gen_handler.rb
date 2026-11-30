@@ -68,6 +68,10 @@ class ImageGenTaskHandler
     mark_processing_unless_retrying(task)
     p = task.params_hash
     request = p['request'].to_s
+    if p.dig('composer', 'status') == 'refused'
+      mark_failed_and_notify(task, api, 'image_composer_refused', delivery_status: 'failed')
+      return :failed
+    end
     model_key = p['model']   # nil for legacy/award tasks (no per-request model)
     explicit_model = p['model_explicit'] || !p['user_requested_model'].to_s.empty?
     if explicit_model && !ImageGen::Catalog.entry(model_key)
@@ -76,7 +80,9 @@ class ImageGenTaskHandler
     end
     # Did the user ask to edit/combine? (inline image, history message_ids, or a
     # legacy single-image task enqueued before this deploy.)
-    edit_intended = p['edit_intended'] || !p['input_image'].to_s.empty? ||
+    edit_intended = p['edit_intended'] || ImageGen::EditIntent.source_required?(request) ||
+                    ImageGen::EditIntent.text_change?(request) ||
+                    !p['input_image'].to_s.empty? ||
                     Array(p['input_images']).any? ||
                     Array(p['source_message_ids']).any?
     if explicit_model && edit_intended && !ImageGen::Catalog.edit_supported?(model_key)
@@ -153,69 +159,7 @@ class ImageGenTaskHandler
       adapter = ImageGen.adapter_for(ImageGen::Catalog.provider_for(model_key))
     end
 
-    # Generate prompt via LLM with chat context (+ vision of the source images when editing)
-    unless p['prompt']
-      LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: generating prompt for '#{safe_external(request)}' (edit=#{editing}, provider=#{safe_external(adapter.name)})"
-
-      context = p.key?('prompt_context') ? p['prompt_context'].to_s : get_chat_context(task.chat_id, thread_id: p['forum_thread_id'])
-      knowledge = p.key?('prompt_knowledge') ? p['prompt_knowledge'].to_s : get_relevant_knowledge(request, task.chat_id)
-      template = adapter.prompt_template(editing ? :edit : :text_to_image)
-      # model_name is passed on EVERY path (incl. award/legacy tasks with no
-      # model key) because the Atlas template references %{model_name} and
-      # Ruby's String#% raises KeyError on a missing referenced key.
-      llm_prompt = template % { request: request, context: context, knowledge: knowledge,
-                               model_name: (model_key || 'AI image generator') }
-
-      messages = if editing
-        image_blocks = images.map do |img|
-          { type: 'image', source: { type: 'base64', media_type: img[:media_type], data: img[:data] } }
-        end
-        [{ role: 'user', content: image_blocks + [{ type: 'text', text: llm_prompt }] }]
-      else
-        [{ role: 'user', content: llm_prompt }]
-      end
-
-      # Prompt composition is a bounded creative rewrite, not an agent turn.
-      # Keep it on its own low-latency setting with thinking disabled so it
-      # cannot spend thousands of reasoning tokens turning a joke into a
-      # literal checklist. DeepSeek Flash is multimodal, so one setting handles
-      # both text-to-image and edits. GptMaster converts these Anthropic-shape
-      # image blocks to OpenAI image_url blocks at the wire boundary.
-      enrich_setting = 'image_prompt'
-      begin
-        composed_prompt = GptMaster.new(messages, setting: enrich_setting,
-                                        chat_id: task.chat_id, user_uid: p['user_uid'],
-                                        purpose: 'image_prompt', report_errors: false).call
-        # Prompt enrichment is optional polish. Provider failures are surfaced
-        # by GptMaster as this sentinel; do not retry/fail the image task just
-        # because the rewrite model is unavailable or rejects its parameters.
-        if composed_prompt == 'жпт не жпт'
-          LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: prompt composer failed; using raw request"
-          p['prompt'] = request
-        # Some OpenAI-compatible providers can consume the whole output budget
-        # in hidden/reasoning content and return an empty visible reply with
-        # stop=length. Never submit that empty prompt to the image backend.
-        elsif composed_prompt.to_s.strip.empty?
-          LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: prompt composer returned blank output; using raw request"
-          p['prompt'] = request
-        else
-          p['prompt'] = composed_prompt.to_s.strip
-        end
-
-        if prompt_refusal?(p['prompt']) || unsafe_composed_prompt?(p['prompt'], request, p)
-          LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: prompt composer refused; using raw request"
-          p['prompt'] = request
-        end
-      rescue => e
-        # Unexpected composer errors are equally non-fatal. Submission and
-        # polling keep their own retry budgets; prompt polish must never consume
-        # those attempts or prevent a valid raw request reaching the backend.
-        LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: prompt composer error #{e.class}; using raw request"
-        p['prompt'] = request
-      end
-      LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: prompt → '#{safe_external(p['prompt'])[0..100]}...'"
-      ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
-    end
+    return :failed unless p['prompt'] || prepare_prompt(task, api, p, adapter, model_key, images)
 
     # Provider-specific model id for this mode; nil ⇒ adapter uses its
     # configured default (legacy tasks, or an edit:false catalog entry).
@@ -274,23 +218,178 @@ class ImageGenTaskHandler
     :pending
   end
 
-  # Prompt enrichment is optional polish, never an authorization layer. If the
-  # composer returns a stock refusal, sending that refusal to the image backend
-  # makes an otherwise valid provider request fail silently or draw the refusal
-  # itself. Preserve the user's raw wording instead.
-  PROMPT_REFUSAL = /(?:i\s+(?:can(?:not|'t)|won't)\s+(?:help|assist|comply|create)|я\s+не\s+могу\s+(?:помочь|выполнить|создать|сделать)|не\s+могу\s+(?:помочь|выполнить|создать|сделать)|отказываюсь)/i
+  BARE_DRAW_REQUEST = /\A\s*(?:нарисуй(?:те)?|рисуй(?:те)?|draw|illustrate)(?:\s+(?:это|вот это|это вс[её]|this|it))?[.!?]*\s*\z/i
+  STOCK_REFUSAL = /
+    \A\s*(?:(?:I(?:['’]m|\s+am)\s+sorry|Sorry|извини(?:те)?|к\s+сожалению),?\s+)?
+    (?:I\s+(?:cannot|can['’]t|won['’]t)\s+(?:help|assist|comply|create)|
+      (?:я\s+)?не\s+могу\s+(?:помочь|выполнить|создать|сделать))(?![[:alpha:]])
+  /ix
+  OPERATIONAL_TEXT = /(?:\#\s*\d+|\btask\s*\#?\s*\d+|задач[аиуы]?\s*\#?\s*\d+|поставлен[аоы]?\s+в\s+очередь|статус\s+(?:очереди|доставки)|queued\s+for\s+(?:generation|delivery))/i
+  COUNT_VALUES = {
+    'один' => 1, 'одна' => 1, 'одно' => 1, 'one' => 1,
+    'два' => 2, 'две' => 2, 'двух' => 2, 'two' => 2, 'три' => 3, 'трёх' => 3, 'трех' => 3, 'three' => 3,
+    'четыре' => 4, 'four' => 4, 'пять' => 5, 'five' => 5, 'шесть' => 6,
+    'six' => 6, 'семь' => 7, 'seven' => 7, 'восемь' => 8, 'eight' => 8,
+    'девять' => 9, 'nine' => 9, 'десять' => 10, 'ten' => 10,
+    'несколько' => :multiple, 'several' => :multiple, 'multiple' => :multiple,
+  }.freeze
+  COUNT_PATTERN = /(?<![[:alnum:]])(\d{1,2}|#{COUNT_VALUES.keys.join('|')})\s+([[:alpha:]]{3,})/i
 
-  def prompt_refusal?(text)
-    text.to_s.match?(PROMPT_REFUSAL)
+  def prepare_prompt(task, api, params, adapter, model_key, images)
+    request = params['request'].to_s
+    editing = images.any?
+    exact_edit = editing && ImageGen::EditIntent.exact_text_change?(request)
+    contextual_draw = !editing && BARE_DRAW_REQUEST.match?(request)
+    literal_design = !contextual_draw && !editing && ImageGen::PromptTemplates.precise_design?(request)
+    mode = exact_edit ? :exact_edit : (editing ? :edit : :text_to_image)
+    context = params.key?('prompt_context') ? params['prompt_context'].to_s : get_chat_context(task.chat_id, thread_id: params['forum_thread_id'])
+
+    if contextual_draw
+      reply_id = params['prompt_reply_to_message_id'].to_i
+      subject = reply_subject(context, reply_id)
+      if subject.to_s.strip.empty?
+        mark_failed_and_notify(task, api, 'drawing_context_unavailable')
+        return false
+      end
+      context = "Используй как тему только сообщение, на которое ответил пользователь:\n#{subject}"
+    end
+
+    knowledge = if exact_edit || contextual_draw || literal_design
+      ''
+    elsif params.key?('prompt_knowledge')
+      params['prompt_knowledge'].to_s
+    else
+      get_relevant_knowledge(request, task.chat_id)
+    end
+    template = adapter.prompt_template(mode) % {
+      request: request, context: context, knowledge: knowledge, model_name: model_key || 'AI image generator'
+    }
+    outcome = compose_image_prompt(task, params, template, images)
+    candidate = outcome&.text.to_s.strip
+    status = outcome&.status || :exception
+    status = :refused if STOCK_REFUSAL.match?(candidate) && !quoted_labels(request).include?(candidate)
+
+    if status == :ok &&
+       (candidate.empty? || unsafe_composed_prompt?(candidate, request, params) ||
+         (contextual_draw && !matches_reply_subject?(candidate, subject)))
+      status = :invalid
+    end
+
+    params['composer'] = {
+      'status' => status.to_s,
+      'model' => (safe_external(outcome.model)[0, 100] if outcome&.model),
+      'stop_reason' => (safe_external(outcome.stop_reason)[0, 60] if outcome&.stop_reason),
+      'mode' => mode.to_s, 'source_count' => images.size,
+    }.compact
+    if status == :refused
+      params['composer']['prompt_usage'] = 'blocked'
+      save_prompt_result(task, params, model_key)
+      mark_failed_and_notify(task, api, 'image_composer_refused', delivery_status: 'failed')
+      return false
+    end
+
+    prompt, usage = if exact_edit
+      ["#{request.strip}\nЗамени только запрошенную надпись на приложенном исходнике. Сохрани остальной текст, композицию и оформление без изменений.", 'literal']
+    elsif literal_design
+      [request.strip, 'literal']
+    elsif status == :ok
+      [with_original_directive(candidate, request, params), 'composed']
+    elsif !contextual_draw && self_contained_request?(request)
+      [request.strip, 'fallback']
+    else
+      [nil, 'unavailable']
+    end
+    params['prompt'] = prompt
+    params['composer']['prompt_usage'] = usage
+    save_prompt_result(task, params, model_key)
+
+    return true unless params['prompt'].to_s.empty?
+
+    mark_failed_and_notify(task, api, contextual_draw ? 'drawing_context_unavailable' : 'image_prompt_unavailable')
+    false
   end
 
-  # Reject invented operational labels and rewrites that omit the user's
-  # literal directive. Preserve requested labels and numbers verbatim.
+  def compose_image_prompt(task, params, template, images)
+    content = if images.any?
+      images.map do |img|
+        { type: 'image', source: { type: 'base64', media_type: img[:media_type], data: img[:data] } }
+      end + [{ type: 'text', text: template }]
+    else
+      template
+    end
+    GptMaster.new([{ role: 'user', content: content }], setting: 'image_prompt',
+                  chat_id: task.chat_id, user_uid: params['user_uid'], purpose: 'image_prompt',
+                  report_errors: false).call_with_outcome
+  rescue => e
+    LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: composer_exception=#{e.class}"
+    nil
+  end
+
+  def save_prompt_result(task, params, model_key)
+    diagnostic = params.fetch('composer')
+    LOGGER.info "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: " \
+      "composer_status=#{diagnostic['status']} composer_model=#{diagnostic['model'].inspect} " \
+      "stop_reason=#{diagnostic['stop_reason'].inspect} renderer_model=#{safe_external(model_key).inspect} " \
+      "mode=#{diagnostic['mode']} source_count=#{diagnostic['source_count']} prompt_usage=#{diagnostic['prompt_usage']}"
+    ActiveRecord::Base.connection_pool.with_connection { task.update!(params: params.to_json) }
+  end
+
+  def reply_subject(context, reply_id)
+    return unless reply_id.positive?
+    rows = JSON.parse(context, exception: false)
+    return unless rows.is_a?(Array)
+    rows.find { |row| row.is_a?(Hash) && row['id'].to_i == reply_id }&.[]('msg')
+  end
+
+  def matches_reply_subject?(prompt, subject)
+    anchors = subject.to_s.downcase.scan(/[[:alpha:]]{3,}/).reject do |word|
+      %w[нарисуй сделай покажи очень этот эта это вот просто как что там тут].include?(word)
+    end
+    words = prompt.downcase.scan(/[[:alpha:]]{3,}/)
+    matched = anchors.uniq.count { |anchor| words.any? { |word| word[0, 4] == anchor[0, 4] } }
+    matched >= [2, anchors.uniq.size].min && matched.positive?
+  end
+
   def unsafe_composed_prompt?(composed, request, params)
     return false unless params.key?('prompt_context')
-    return true unless composed.include?(request)
-    pattern = /(?:#\s*\d+|\btask\s*#?\s*\d+|задач[аиуы]?\s*#?\s*\d+|в\s+очереди|поставлен[аоы]?\s+в\s+очередь|доставк[аиу]|queue(?:d)?|deliver(?:y|ed))/i
-    composed.scan(pattern).any? { |token| !request.downcase.include?(token.downcase) }
+    return true if composed.scan(OPERATIONAL_TEXT).any? { |token| !request.downcase.include?(token.downcase) }
+
+    required = quoted_labels(request)
+    return true if required.any? { |label| !composed.include?(label) }
+
+    requested_counts = explicit_counts(request)
+    explicit_counts(composed).any? do |count, subject|
+      requested_counts.any? do |required_count, required_subject|
+        next false unless required_subject == subject
+        if count == :multiple || required_count == :multiple
+          count == 1 || required_count == 1
+        else
+          count != required_count
+        end
+      end
+    end
+  end
+
+  def quoted_labels(text)
+    text.scan(/«([^»]+)»|“([^”]+)”|"([^"]+)"/).map { |parts| parts.compact.first }
+  end
+
+  def explicit_counts(text)
+    text.downcase.scan(COUNT_PATTERN).map do |count, subject|
+      [COUNT_VALUES.fetch(count) { count.to_i }, subject[0, 4]]
+    end
+  end
+
+  def with_original_directive(candidate, request, params)
+    return candidate unless params.key?('prompt_context') && !candidate.include?(request.strip)
+    "#{request.strip}\n#{candidate}"
+  end
+
+  def self_contained_request?(request)
+    text = request.strip
+    return false if text.empty? || BARE_DRAW_REQUEST.match?(text)
+
+    !text.match?(/\A(?:#{ImageGen::EditIntent::VERB})(?:\s+(?:это|так|как раньше|this|it))?[.!?]*\z/i)
   end
 
   # Synchronous-path delivery. Mirrors the `when Hash` arm of poll_and_deliver
@@ -782,12 +881,15 @@ class ImageGenTaskHandler
 
   def classify_failure(reason, provider_reason, structured_reason = nil)
     reason = reason.to_s
+    return ['compose', 'moderation'] if reason == 'image_composer_refused'
+    return ['compose', 'prompt_unavailable'] if reason == 'image_prompt_unavailable'
     return ['poll', 'moderation'] if structured_reason.to_s == 'moderation'
     return ['delivery', 'telegram_failed'] if reason == 'image_delivery_failed'
     return ['persistence', 'persistence_failed'] if reason == 'image_persistence_failed'
     return ['submit', 'model_unavailable'] if reason == 'image_model_unavailable'
     return ['submit', 'model_source_conflict'] if reason == 'image_model_source_conflict'
     return ['submit', 'edit_sources_unavailable'] if reason == 'edit_sources_unavailable'
+    return ['submit', 'drawing_context_unavailable'] if reason == 'drawing_context_unavailable'
     return ['submit', 'provider_rejected'] if reason == 'submit_rejected'
     return ['submit', 'submit_outcome_unknown'] if reason == 'submit_outcome_unknown'
     return ['poll', 'timeout'] if reason == 'poll_timeout'

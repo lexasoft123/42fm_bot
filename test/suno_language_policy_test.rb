@@ -4,12 +4,7 @@ require_relative '../lib/agent/tools/_suno_language_rule'
 
 # Regression guards for two coordinated changes:
 #
-# 1. The `lyrics` chat_gpt setting points at Anthropic's claude-sonnet-5
-#    with thinking disabled to preserve the bounded Sonnet 4.6 behavior.
-#    DeepSeek was producing weaker rhyme/meter on creative songwriting in
-#    our testing; flipping to Sonnet trades cost (this path is rare —
-#    only fires when params['lyrics'] is empty, see suno_handler.rb's
-#    `unless p['lyrics']` branch) for materially better lyric quality.
+# 1. The `lyrics` setting pins the model, reasoning effort and completion cap.
 #
 # 2. The Suno-bound "genre-language rule" — the language of the SUNG text
 #    follows the GENRE'S native language, not the user's request language.
@@ -49,19 +44,19 @@ class SunoLanguagePolicyTest < BotTest
     @settings = YAML.load_file(File.join(ROOT, 'config/settings.common.yml'))
   end
 
-  # --- 1. lyrics setting → Sonnet ---
-
-  def test_lyrics_setting_uses_anthropic_sonnet_5_without_thinking
+  def test_lyrics_setting_uses_gpt_sol_with_bounded_reasoning
     lyrics = @settings.dig('chat_gpt', 'settings', 'lyrics')
     refute_nil lyrics, 'chat_gpt.settings.lyrics block must exist'
-    assert_equal 'anthropic',       lyrics['provider']
-    assert_equal 'claude-sonnet-5', lyrics['model']
-    assert_equal 'disabled',        lyrics.dig('thinking', 'type')
+    assert_equal 'openai', lyrics['provider']
+    assert_equal 'gpt-6.2-sol', lyrics['model']
+    assert_equal 'low', lyrics.dig('completion_options', 'openai', 'reasoning_effort')
+    assert_equal 16000, lyrics.dig('completion_options', 'openai', 'max_completion_tokens')
   end
 
   def test_lyrics_setting_has_pricing_entry
-    pricing = @settings.dig('chat_gpt', 'pricing', 'claude-sonnet-5')
-    refute_nil pricing, 'claude-sonnet-5 pricing must be wired'
+    model = @settings.dig('chat_gpt', 'settings', 'lyrics', 'model')
+    pricing = @settings.dig('chat_gpt', 'pricing', model)
+    refute_nil pricing, "Pricing must be configured for #{model}"
     %w[input output cache_read].each { |k| assert pricing[k], "pricing.#{k} missing" }
   end
 
@@ -91,13 +86,12 @@ class SunoLanguagePolicyTest < BotTest
   # verbatim in the source. We pin the constant's content separately
   # (test_canonical_rule_constant_carries_all_required_tokens above);
   # here we just verify the file imports + references the constant.
-  def test_compose_song_tool_carries_rule_in_description_and_lyrics_param
+  def test_compose_song_tool_carries_rule_and_keeps_verbatim_lyrics_separate
     src = File.read(File.join(ROOT, 'lib/agent/tools/suno.rb'))
     assert_match(/require_relative\s+['"]_suno_language_rule['"]/, src,
                  'compose_song must require the canonical rule file')
-    matches = src.scan(/SUNO_LANGUAGE_RULE_RU/).size
-    assert_operator matches, :>=, 2,
-                    "compose_song must apply the rule to both `description` and `lyrics` param (saw #{matches})"
+    assert_match(/SUNO_LANGUAGE_RULE_RU/, src)
+    assert_match(/'lyrics'.*дословный текст.*без изменений/i, src)
   end
 
   def test_add_vocals_tool_carries_rule_via_canonical_constant

@@ -46,9 +46,9 @@ class ComposeSongToolTest < BotTest
     @user = OpenStruct.new(uid: 999, role: 'member')
   end
 
-  def call_tool(args = {}, forum_thread_id: nil, **keyword_args)
+  def call_tool(args = {}, forum_thread_id: nil, context: {}, **keyword_args)
     args = keyword_args if args.empty? && !keyword_args.empty?
-    ctx = { chat_id: CHAT, user: @user, forum_thread_id: forum_thread_id }
+    ctx = { chat_id: CHAT, user: @user, forum_thread_id: forum_thread_id }.merge(context)
     @tool.handler.call(args, ctx)
   end
 
@@ -142,6 +142,58 @@ class ComposeSongToolTest < BotTest
     assert_match(/оставляй пустым|по умолчанию|optional/i, desc,
                  'lyrics description must instruct agent to leave empty by default')
   end
+
+  def test_lyrics_and_chorus_are_optional_in_both_provider_schemas
+    %w[anthropic openai].each do |provider|
+      definitions = Agent::ToolRegistry.definitions_for(user_role: 'member', api_type: provider)
+      schema = if provider == 'anthropic'
+        definitions.find { |item| item[:name] == 'compose_song' }[:input_schema]
+      else
+        definitions.find { |item| item.dig(:function, :name) == 'compose_song' }.dig(:function, :parameters)
+      end
+      %w[lyrics chorus instrumental music_requirements].each do |key|
+        assert schema[:properties].key?(key)
+        refute_includes schema[:required], key
+      end
+    end
+  end
+
+  def test_preserves_exact_chorus_original_brief_and_same_topic_context
+    request = 'Напиши трек в ре дорийском. Припев: Подожди меня!'
+    rows = [
+      { id: 3, thread: 41, msg: 'source' },
+      { id: 4, thread: 42, msg: 'other topic' },
+      { id: 7, thread: 41, msg: 'after this request' }
+    ]
+    call_tool({ 'chorus' => 'Подожди меня!', 'music_requirements' => 'D Dorian; D E F G A B C' },
+      forum_thread_id: 41, context: { request_text: request, message_id: 6, image_prompt_context: rows.to_json })
+    params = last_song_params
+    assert_nil params['lyrics']
+    assert_equal 'Подожди меня!', params['chorus']
+    assert_equal 'D Dorian; D E F G A B C', params['music_requirements']
+    assert_equal request, params['request']
+    assert_equal ['source'], JSON.parse(params['prompt_context']).map { |row| row['msg'] }
+  end
+
+  def test_revision_loads_the_replied_song_lyrics_in_the_same_topic
+    source = BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_generate', status: 'done',
+      external_id: 'prior-song', params: { lyrics: '[Verse] Original', forum_thread_id: 41 }.to_json)
+    Message.create!(chat_id: CHAT, role: 'bot', body: 'audio', message_id: 10,
+      bg_task_external_id: source.external_id, message_thread_id: 41)
+    Message.create!(chat_id: CHAT, role: 'bot', body: '[Verse] Original', message_id: 11,
+      reply_to_message_id: 10, message_thread_id: 41)
+
+    call_tool({ 'revision_feedback' => 'Исправь рифму', 'lyrics' => 'Unrequested rewrite' },
+      forum_thread_id: 41, context: { reply_to_message_id: 11 })
+    assert_equal '[Verse] Original', last_song_params['prior_lyrics']
+    assert_equal 'Исправь рифму', last_song_params['revision_feedback']
+    assert_nil last_song_params['lyrics']
+
+    result = call_tool({ 'revision_feedback' => 'Исправь рифму', 'revision_source_message_id' => 11 },
+      forum_thread_id: 42)
+    assert_equal 'failed', result.action_status
+    assert_equal 2, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
+  end
   def test_model_arg_persists_and_blank_means_default
     call_tool({ 'theme' => 'про море', 'title' => 'Море', 'model' => 'V5_5' })
     assert_equal 'V5_5', last_song_params['model']
@@ -211,15 +263,13 @@ class ComposeSongToolTest < BotTest
     assert_equal 'pending', result.delivery
   end
 
-  # Review #3: a rate-limited request keeps the model in the deferred intent,
-  # so the cron retry doesn't fall back to the default.
-  def test_rate_limited_deferral_keeps_the_requested_model
+  def test_rate_limit_does_not_create_a_lossy_scheduled_song
     with_rate_limited_suno do
-      result = call_tool({ 'theme' => 'про море', 'title' => 'Море', 'model' => 'V5_5' })
-      assert result.deferred?
-      assert_match(/model=V5_5/, result.deferred_intent)
-      result = call_tool({ 'theme' => 'про море', 'title' => 'Море' })
-      refute_match(/model=/, result.deferred_intent, 'no model suffix when none was asked for')
+      result = call_tool({ 'theme' => 'про море', 'title' => 'Море', 'model' => 'V5_5', 'instrumental' => true })
+      refute result.deferred?
+      assert_equal 'failed', result.action_status
+      assert_match(/Повтори полный запрос/, result.user_text)
+      assert_equal 0, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
     end
   end
 end

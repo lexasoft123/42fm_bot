@@ -6,6 +6,7 @@ module Settings
     'providers' => {
       'anthropic' => { 'api_key' => 'k', 'api_type' => 'anthropic' },
       'openai'    => { 'api_key' => 'k', 'api_type' => 'openai' },
+      'deepseek'  => { 'api_key' => 'k', 'api_type' => 'openai', 'api_url' => 'https://example.test/chat/completions' },
     },
     'settings' => {
       'main'    => { 'provider' => 'anthropic', 'model' => 'claude-sonnet-4-6', 'max_tokens' => 100 },
@@ -13,6 +14,10 @@ module Settings
       'legacy_thinking' => { 'provider' => 'anthropic', 'model' => 'claude-sonnet-4-6', 'max_tokens' => 100, 'thinking_budget' => 1600 },
       'adaptive_thinking' => { 'provider' => 'anthropic', 'model' => 'claude-opus-4-7', 'max_tokens' => 100, 'thinking' => { 'type' => 'adaptive' }, 'output_config' => { 'effort' => 'high' } },
       'openai'  => { 'provider' => 'openai',    'model' => 'gpt-4' },
+      'openai_reasoning' => { 'provider' => 'openai', 'model' => 'gpt-6.2-sol', 'max_tokens' => 768,
+                             'completion_options' => { 'openai' => { 'max_completion_tokens' => 2048, 'reasoning_effort' => 'low' } } },
+      'deepseek_override' => { 'provider' => 'deepseek', 'model' => 'deepseek-flash', 'max_tokens' => 768,
+                               'completion_options' => { 'openai' => { 'max_completion_tokens' => 2048, 'reasoning_effort' => 'low' } } },
       'deepseek_thinking' => { 'provider' => 'openai', 'model' => 'deepseek-v4-pro', 'thinking' => { 'type' => 'enabled' } },
       'deepseek_capped' => { 'provider' => 'openai', 'model' => 'deepseek-v4-pro', 'max_tokens' => 32000 },
     },
@@ -210,6 +215,109 @@ class GptMasterOpenAIUsageTest < BotTest
   end
 end
 
+class GptMasterTextOutcomeTest < BotTest
+  def test_text_and_provider_model_are_available_on_success
+    body = openai_body(content: 'Use a slogan that says "I cannot help it"')
+    body['model'] = 'actual-model'
+    result = outcome(FakeResponse.new(200, body))
+
+    assert_equal :ok, result.status
+    assert_equal 'Use a slogan that says "I cannot help it"', result.text
+    assert_equal 'actual-model', result.model
+    assert_equal 'stop', result.stop_reason
+  end
+
+  def test_openai_refusals_take_precedence_over_missing_or_partial_content
+    bodies = [
+      openai_body(content: nil, refusal: 'Provider declined'),
+      openai_body(content: 'partial content', stop: 'content_filter'),
+      { 'choices' => [{ 'finish_reason' => 'content_filter' }] },
+    ]
+    bodies.each do |body|
+      result = outcome(FakeResponse.new(200, body))
+      assert_equal :refused, result.status
+      assert_nil result.text
+    end
+  end
+
+  def test_anthropic_refusals_use_explicit_stop_and_content_metadata
+    [
+      { 'stop_reason' => 'refusal', 'content' => [{ 'type' => 'text', 'text' => 'partial' }] },
+      { 'content' => [{ 'type' => 'refusal' }] },
+    ].each do |body|
+      result = outcome(FakeResponse.new(200, body), setting: 'main')
+      assert_equal :refused, result.status
+      assert_nil result.text
+      assert_equal 'claude-sonnet-4-6', result.model
+    end
+  end
+
+  def test_structured_anthropic_result_preserves_multiple_text_blocks
+    body = { 'stop_reason' => 'end_turn', 'content' => [
+      { 'type' => 'text', 'text' => '<lyrics>First</lyrics>' },
+      { 'type' => 'text', 'text' => '<tags>Second</tags>' },
+    ] }
+    result = outcome(FakeResponse.new(200, body), setting: 'main')
+    assert_equal :ok, result.status
+    assert_equal '<lyrics>First</lyrics><tags>Second</tags>', result.text
+  end
+
+  def test_blank_malformed_and_truncated_responses_are_distinct
+    assert_equal :blank, outcome(FakeResponse.new(200, openai_body(content: '  '))).status
+    assert_equal :invalid, outcome(FakeResponse.new(200, { 'choices' => [] })).status
+    assert_equal :invalid, outcome(FakeResponse.new(200, openai_body(content: false))).status
+    result = outcome(FakeResponse.new(200, openai_body(content: 'partial', stop: 'length')))
+    assert_equal :invalid, result.status
+    assert_equal 'partial', result.text
+    assert_equal 'length', result.stop_reason
+  end
+
+  def test_http_policy_rejection_and_provider_errors_are_distinct
+    response = FakeResponse.new(400, { 'error' => { 'code' => 'content_policy_violation' } })
+    assert_equal :refused, outcome(response).status
+    response = FakeResponse.new(400, { 'error' => { 'type' => 'content_filter' } })
+    assert_equal :refused, outcome(response).status
+    assert_equal :provider_error, outcome(FakeResponse.new(503, { 'error' => 'unavailable' })).status
+  end
+
+  def test_structured_overload_returns_to_worker_without_sleeping
+    HTTPartyStub.with_responses([FakeResponse.new(529, 'overloaded')]) do
+      assert_equal :provider_error, client.call_with_outcome.status
+    end
+  end
+
+  def test_structured_transport_failure_does_not_change_legacy_exception_contract
+    HTTParty.define_singleton_method(:post) { |*_| raise Net::ReadTimeout }
+    assert_equal :transport_error, client.call_with_outcome.status
+    assert_raises(Net::ReadTimeout) { client.call }
+  ensure
+    HTTParty.singleton_class.remove_method(:post)
+  end
+
+  def test_legacy_call_still_returns_text_for_partial_and_sentinel_for_invalid_response
+    HTTPartyStub.with_response(FakeResponse.new(200, openai_body(content: 'partial', stop: 'length'))) do
+      assert_equal 'partial', client.call
+    end
+    HTTPartyStub.with_response(FakeResponse.new(200, { 'choices' => [] })) do
+      assert_equal 'жпт не жпт', client.call
+    end
+  end
+
+  private
+
+  def client(setting: 'openai')
+    GptMaster.new([{ role: 'user', content: 'hi' }], setting: setting)
+  end
+
+  def outcome(response, setting: 'openai')
+    HTTPartyStub.with_response(response) { client(setting: setting).call_with_outcome }
+  end
+
+  def openai_body(content:, refusal: nil, stop: 'stop')
+    { 'choices' => [{ 'message' => { 'content' => content, 'refusal' => refusal }, 'finish_reason' => stop }] }
+  end
+end
+
 class GptMasterBodyBuildingTest < BotTest
   def test_structured_dump_keeps_per_call_latency
     GPT_LOGGER.messages.clear
@@ -386,7 +494,7 @@ class GptMasterBodyBuildingTest < BotTest
 
   # max_tokens used to be sent only to Anthropic; OpenAI-compatible providers
   # fell back to their default (DeepSeek thinking: 65,536 incl. reasoning).
-  def test_openai_branch_sends_max_tokens_only_when_configured
+  def test_openai_branch_sends_the_configured_token_limit
     bodies = []
     HTTParty.define_singleton_method(:post) do |_url, opts|
       bodies << JSON.parse(opts[:body])
@@ -397,11 +505,20 @@ class GptMasterBodyBuildingTest < BotTest
     begin
       GptMaster.new([{ role: 'user', content: 'hi' }], setting: 'deepseek_capped', chat_id: 1, purpose: 'agent').call
       GptMaster.new([{ role: 'user', content: 'hi' }], setting: 'openai', chat_id: 1, purpose: 'agent').call
+      GptMaster.new([{ role: 'user', content: 'hi' }], setting: 'openai_reasoning', chat_id: 1, purpose: 'image_prompt').call
+      GptMaster.new([{ role: 'user', content: 'hi' }], setting: 'deepseek_override', chat_id: 1, purpose: 'image_prompt').call
     ensure
       HTTParty.singleton_class.remove_method(:post) rescue nil
     end
     assert_equal 32000, bodies[0]['max_tokens']
     refute bodies[1].key?('max_tokens'), 'no max_tokens configured → provider default, not a guessed value'
+    refute bodies[2].key?('max_tokens')
+    assert_equal 2048, bodies[2]['max_completion_tokens']
+    assert_equal 'low', bodies[2]['reasoning_effort']
+    assert_equal 'deepseek-flash', bodies[3]['model']
+    assert_equal 768, bodies[3]['max_tokens']
+    refute bodies[3].key?('max_completion_tokens')
+    refute bodies[3].key?('reasoning_effort')
   end
 
   def test_openai_branch_omits_thinking_when_not_set

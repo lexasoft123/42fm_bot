@@ -20,13 +20,14 @@ module ImageGen
       ''
     end
   end
+
 end
 
 Agent::ToolRegistry.register(
   name: 'generate_image',
   description: 'Создаёт картинку через AI image generator. Два режима:
 1) Text-to-image (по умолчанию) — генерация с нуля по тексту.
-2) Image editing — если пользователь прикрепил/ответил на фото и просит его изменить/дорисовать/переделать/применить стиль, укажи edit_source=true и картинка пользователя будет использована как исходник. Можно дополнительно подтянуть картинки из истории чата через source_message_ids (например, объединить с фото, присланным раньше другим участником).
+2) Image editing — если пользователь просит изменить картинку, включая замену надписи или заголовка, укажи edit_source=true. Используй прикреплённый или указанный исходник. Для однозначной правки надписи без ссылки инструмент может сам найти недавнюю картинку в этой теме. Можно дополнительно подтянуть картинки из истории чата через source_message_ids (например, объединить с фото, присланным раньше другим участником).
 
 КРИТИЧНО про prompt: передавай суть запроса пользователя ДОСЛОВНО НА ЕГО ЯЗЫКЕ. НЕ переводи на английский. НЕ добавляй технические детали (камеру, объектив, стиль, освещение, эпоху). Отдельный LLM-шаг делает enrichment после тебя — он прочтёт твой prompt + контекст чата и сам дополнит техникой. Если пользователь написал по-русски "нарисуй его портрет" — передай ровно "нарисуй его портрет", а не "photorealistic portrait, 85mm, Canon 5D...". Твоя роль — извлечь запрос, не оформить его.
 
@@ -54,8 +55,7 @@ Agent::ToolRegistry.register(
     request = ctx[:user_initiated] && !ctx[:request_text].to_s.empty? ? ctx[:request_text].to_s : args['prompt'].to_s
 
     photo_present = ctx[:photo_source_present] || ctx[:image].is_a?(Hash)
-    explicit_photo_edit = ImageGen::EditIntent.requested?(request) &&
-      request.match?(/(?:фото|фотографи|исходник|photo|source image|дорисуй|перерисуй|отредактируй)/i)
+    explicit_photo_edit = ImageGen::EditIntent.source_required?(request) || ImageGen::EditIntent.text_change?(request)
     edit_requested = !!args['edit_source'] || explicit_photo_edit || (photo_present && ImageGen::EditIntent.requested?(request))
     inline = (edit_requested && ctx[:image].is_a?(Hash) && !ctx[:image][:data].to_s.empty?) ? [ctx[:image]] : []
     inline_id = ctx[:photo_source_message_id].to_i
@@ -74,6 +74,10 @@ Agent::ToolRegistry.register(
     if ctx[:user_initiated] && inline.empty? && source_ids.empty? && ImageGen::EditIntent.find_photo_then_edit?(request)
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Сначала нужно найти фото. Ответь на выбранное фото, и я смогу его отредактировать.')
+    end
+    if edit_requested && inline.empty? && source_ids.empty? && !photo_present
+      source_id = ImageGen::EditSource.implicit_message_id(ctx, request)
+      source_ids << source_id if source_id
     end
     stale_deferred_edit = !ctx[:user_initiated] && request.match?(/\A\s*дорисовать через \d+ мин:/i)
     if (edit_requested || stale_deferred_edit) && inline.empty? && source_ids.empty?
@@ -149,6 +153,7 @@ Agent::ToolRegistry.register(
                missing_inline_source: !!(edit_requested && photo_present && inline.empty? && !inline_id.positive?),
                prompt_context: ImageGen::EnqueueSnapshot.capture(ctx[:image_prompt_context], limit: 8000, reply_to: ctx[:reply_to_message_id]),
                prompt_knowledge: ImageGen::EnqueueSnapshot.capture(ctx[:image_prompt_knowledge], limit: 4000, recent_first: false) }
+    params[:prompt_reply_to_message_id] = ctx[:reply_to_message_id] if ctx[:reply_to_message_id].to_i.positive?
     params[:forum_thread_id] = ctx[:forum_thread_id] if ctx[:forum_thread_id]
     params[:input_images] = inline.map { |i| { data: i[:data], media_type: i[:media_type], source_message_id: inline_id.positive? ? inline_id : nil }.compact } if inline.any?
     params[:source_message_ids] = source_ids if source_ids.any?

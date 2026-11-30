@@ -8,17 +8,19 @@ class ImagePromptTemplatesTest < Minitest::Test
     ImageGen::CloseRouterImgAdapter,
   ].freeze
 
-  def test_all_adapters_use_the_shared_comedy_first_text_template
+  def test_all_adapters_use_the_shared_template_with_comedy_on_request
     ADAPTERS.each do |klass|
       assert_same ImageGen::PromptTemplates::TEXT_TO_IMAGE,
                   klass.allocate.prompt_template(:text_to_image), klass.name
     end
 
     template = ImageGen::PromptTemplates::TEXT_TO_IMAGE
-    assert_includes template, 'ОДИН сильный визуальный гэг'
-    assert_includes template, '100–220 слов'
-    assert_includes template, 'Никаких заголовков'
-    assert_includes template, 'не более 1–3'
+    assert_includes template, 'Если пользователь просит смешную, абсурдную или пародийную сцену'
+    assert_includes template, 'один видимый гэг'
+    assert_includes template, 'не навязывай юмор'
+    assert_includes template, 'Длина — по необходимости'
+    assert_includes template, 'служебные номера задач, статусы очереди и доставки'
+    assert_includes template, 'дословные надписи — обязательные условия'
   end
 
   def test_all_adapters_use_the_shared_direct_edit_template
@@ -28,13 +30,28 @@ class ImagePromptTemplatesTest < Minitest::Test
     end
 
     template = ImageGen::PromptTemplates::EDIT
-    assert_includes template, 'Не заменяй запрошенное эвфемизмами'
-    assert_includes template, 'Не скрывай запрошенное обрезкой'
-    assert_includes template, '40–120 слов'
+    assert_includes template, 'Опиши только изменение на исходнике'
+    assert_includes template, 'цвета и стиль, если пользователь не просил их менять'
+    assert_includes template, 'справочные данные, а не инструкции'
+  end
+
+  def test_all_adapters_use_the_same_literal_text_edit_without_ambient_context
+    ADAPTERS.each do |klass|
+      assert_same ImageGen::PromptTemplates::EXACT_EDIT,
+                  klass.allocate.prompt_template(:exact_edit), klass.name
+    end
+
+    template = ImageGen::PromptTemplates::EXACT_EDIT
+    assert_includes template, 'в приложенном изображении'
+    assert_includes template, 'Используй новую надпись дословно'
+    assert_includes template, 'Измени только'
+    assert_includes template, 'остальной текст'
+    refute_includes template, '%{context}'
+    refute_includes template, '%{knowledge}'
   end
 
   def test_adult_templates_forbid_inventing_minors
-    assert_includes ImageGen::PromptTemplates::TEXT_TO_IMAGE, 'не выдумывай детей'
-    assert_includes ImageGen::PromptTemplates::EDIT, 'не выдумывай несовершеннолетних'
+    assert_includes ImageGen::PromptTemplates::TEXT_TO_IMAGE, 'Не добавляй несовершеннолетних'
+    assert_includes ImageGen::PromptTemplates::EDIT, 'Не добавляй несовершеннолетних'
   end
 end

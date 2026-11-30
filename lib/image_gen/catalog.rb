@@ -20,11 +20,58 @@ module ImageGen
     module_function
 
     VERB = /(?:измени(?:те)?|изменьте|меняй(?:те)?|передела(?:й|йте)|отредактиру(?:й|йте)|дорису(?:й|йте)|исправь(?:те)?|обработа(?:й|йте)|перерису(?:й|йте)|замени(?:те)?|заменьте|убери(?:те)?|добавь(?:те)?|сними(?:те)?|раздень(?:те)?|переодень(?:те)?|поменя(?:й|йте)|объедини(?:те)?|соедини(?:те)?|совмести(?:те)?|смеша(?:й|йте)|edit|modify|change|replace|remove|add|combine|merge)/i
+    TEXT_LOCATION = /(?:на\s+(?:афише|фото|картинке|изображении)|(?:on|in)\s+(?:the\s+)?(?:poster|photo|image))/i
+    TEXT_CHANGE = /
+      \A\s*(?:(?:пожалуйста|please)[,\s]+)?
+      (?:замени(?:те)?|поменя(?:й|йте)|измени(?:те)?|replace|change)\s+
+      (?:(?:только|only)\s+)?(?:#{TEXT_LOCATION}\s+)?
+      (?:the\s+)?(?:текст|надпись|заголовок|title|caption|text)
+      (?:\s+QUOTED)?(?:\s+(?:афиши|#{TEXT_LOCATION}))?
+      \s+(?:на|to|with)\s+(?<replacement>\S.*)\z
+    /ix
+    ADDITIONAL_EDIT = /
+      (?:\s+(?:и|а\s+также|and)\s+|[;,.!?]\s*)
+      (?:(?:ещ[её]|также|also|then)\s+)?
+      (?:
+        (?:#{VERB}|сделай(?:те)?|перекрась(?:те)?|make|set)(?![[:alpha:]])
+        |
+        (?:фон|цвет|шрифт|рамку|логотип)\s+(?:на|в)\s+
+        |
+        (?:the\s+)?(?:background|colou?r|font|border|logo)\s+(?:to|with)\s+
+      )
+    /ix
 
     def requested?(text)
       prose = text.to_s.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
       prose = prose.gsub(/(?<![[:alpha:]])(?:не|без|don't|do not)\s+(?:#{VERB})(?![[:alpha:]])/i, ' ')
       prose.match?(/(?<![[:alpha:]])(?:#{VERB})(?![[:alpha:]])/i)
+    end
+
+    def text_change?(text)
+      TEXT_CHANGE.match?(unquoted_prose(text))
+    end
+
+    def exact_text_change?(text)
+      replacement = TEXT_CHANGE.match(unquoted_prose(text))&.[](:replacement)
+      !replacement.nil? && !ADDITIONAL_EDIT.match?(replacement)
+    end
+
+    def literal_replacement?(text)
+      replacement = TEXT_CHANGE.match(unquoted_prose(text))&.[](:replacement).to_s
+      replacement.start_with?('QUOTED') ||
+        (!replacement.empty? && replacement[0].match?(/[[:upper:]\d]/))
+    end
+
+    def source_required?(text)
+      prose = unquoted_prose(text)
+      return false if prose.match?(/\A(?:нарисуй(?:те)?|рисуй(?:те)?|создай(?:те)?|сгенерируй(?:те)?|draw|create|generate)\s/i)
+
+      requested?(text) &&
+        prose.match?(/(?:фото|фотографи|исходник|афиш[а-яё]*|картинк|изображени|poster|photo|image|дорисуй|перерисуй|отредактируй)/i)
+    end
+
+    def unquoted_prose(text)
+      text.to_s.gsub(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/, ' QUOTED ').strip
     end
 
     def find_photo_then_edit?(text)
@@ -34,6 +81,46 @@ module ImageGen
       return false if prose.match?(/(?<![[:alpha:]])(?:нарису(?:й|йте)|сгенериру(?:й|йте)|draw|generate)(?![[:alpha:]])/i) &&
                       !prose.match?(/(?:на\s+(?:н[её]м|фото|картинк)|(?:дорису|отредактиру|измени)(?:й|йте)\s+(?:его|е[её]|фото))/i)
       prose.match?(/(?<![[:alpha:]])(?:найди|поищи|погугли|ищи|find|search|google)(?![[:alpha:]]).{0,100}(?:фото|фотограф|картинк|изображени|photo|image|picture)/im)
+    end
+  end
+
+  module EditSource
+    RECENT_WINDOW = 30 * 60
+    module_function
+
+    def implicit_message_id(ctx, request)
+      return unless ctx[:user_initiated]
+      reply_id = ctx[:reply_to_message_id].to_i
+      return unless reply_id.positive? || EditIntent.literal_replacement?(request)
+
+      scope = Message.where(chat_id: ctx[:chat_id], message_thread_id: ctx[:forum_thread_id])
+        .where.not(attachment_photo_file_id: [nil, ''])
+      return scope.where(message_id: reply_id).pick(:message_id) if reply_id.positive?
+
+      current_id = ctx[:message_id].to_i
+      scope = scope.where('message_id < ?', current_id) if current_id.positive?
+      photos = scope.where('created_at >= ?', Time.now - RECENT_WINDOW)
+        .where('message_id > 0').order(created_at: :desc).limit(2).pluck(:message_id, :role, :bg_task_external_id)
+      return unless photos.one?
+
+      message_id, role, correlation = photos.first
+      return unless role == 'bot' && correlation.present?
+      requester_id = ctx[:user]&.uid.to_i
+      return unless requester_id.positive?
+
+      intervening = Message.where(chat_id: ctx[:chat_id], message_thread_id: ctx[:forum_thread_id],
+                                  user_uid: requester_id, role: 'user').where('message_id > ?', message_id)
+      intervening = intervening.where('message_id < ?', current_id) if current_id.positive?
+      return if intervening.exists?
+
+      jobs = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'image_generate', status: 'done')
+      job = if (id = correlation[/\Aimage-task:(\d+)\z/, 1])
+        jobs.find_by(id: id, external_id: [nil, ''])
+      else
+        jobs.find_by(external_id: correlation)
+      end
+      params = job&.params_hash || {}
+      message_id if (params['origin_user_id'] || params['user_uid']).to_i == requester_id
     end
   end
 

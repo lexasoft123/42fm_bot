@@ -2259,6 +2259,38 @@ class RunnerTest < BotTest
     assert_equal 1, FakeGptMaster.calls.count { |call| call[:method] == :call_raw }
   end
 
+  def test_structured_image_refusal_does_not_dispatch_generation
+    Agent::ToolRegistry.register(
+      name: 'generate_image', description: 'draw',
+      handler: ->(_args, _ctx) { flunk 'a blocked request must not enqueue' }
+    )
+    FakeGptMaster.enqueue({ 'content' => [], 'stop_reason' => 'refusal' })
+
+    runner = build_runner(text: 'нарисуй кота', user: @user)
+    finalize = runner.method(:finalize_output)
+    finalized = []
+    runner.stub(:finalize_output, ->(text, **options) {
+      finalized << text
+      refute options.fetch(:correction_allowed)
+      finalize.call(text, **options)
+    }) do
+      assert_equal 'Модель отклонила запрос на изображение.', runner.run
+    end
+    assert_equal ['Модель отклонила запрос на изображение.'], finalized
+    assert_equal 1, FakeGptMaster.calls.count { |call| call[:method] == :call_raw }
+  end
+
+  def test_text_change_without_image_evidence_remains_a_text_turn
+    Agent::ToolRegistry.register(
+      name: 'generate_image', description: 'draw',
+      handler: ->(_args, _ctx) { flunk 'a prose revision must not enqueue an image' }
+    )
+    ['Поменяй текст на более вежливый', 'Change the title to Summer Interlude'].each do |request|
+      FakeGptMaster.enqueue(anthropic_text('Готовый текст.'))
+      assert_equal 'Готовый текст.', build_runner(text: request, user: @user).run
+    end
+  end
+
   def test_blank_retry_on_draw_request_forces_generation
     captured = nil
     Agent::ToolRegistry.register(

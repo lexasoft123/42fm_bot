@@ -13,7 +13,7 @@ class ModelSettingsTest < BotTest
     settings = @settings.dig('chat_gpt', 'settings')
     deepseek_roles = settings.select { |_name, cfg| cfg['provider'] == 'deepseek' }
 
-    assert_equal %w[agent agent_vision image_prompt knowledge knowledge_review], deepseek_roles.keys.sort
+    assert_equal %w[agent agent_vision knowledge knowledge_review], deepseek_roles.keys.sort
     deepseek_roles.each do |name, cfg|
       assert_equal 'deepseek-flash', cfg['model'], "#{name} must use the V4.1 Flash API id"
     end
@@ -24,17 +24,17 @@ class ModelSettingsTest < BotTest
 
     assert_equal 'disabled', settings.dig('agent', 'thinking', 'type')
     assert_equal 'disabled', settings.dig('agent_vision', 'thinking', 'type')
-    assert_equal 'disabled', settings.dig('image_prompt', 'thinking', 'type')
     assert_equal 4096, settings.dig('agent', 'max_tokens')
     assert_equal 4096, settings.dig('agent_vision', 'max_tokens')
-    assert_equal 768, settings.dig('image_prompt', 'max_tokens')
+    assert_equal 'low', settings.dig('image_prompt', 'completion_options', 'openai', 'reasoning_effort')
+    assert_equal 2048, settings.dig('image_prompt', 'completion_options', 'openai', 'max_completion_tokens')
   end
 
   def test_current_non_deepseek_roles_are_pinned
     settings = @settings.dig('chat_gpt', 'settings')
 
-    assert_equal 'claude-sonnet-5', settings.dig('lyrics', 'model')
-    assert_equal 'disabled', settings.dig('lyrics', 'thinking', 'type')
+    assert_equal 'openai', settings.dig('image_prompt', 'provider')
+    assert_equal 'gpt-6.2-sol', settings.dig('image_prompt', 'model')
     assert_equal 'text-embedding-3-small', settings.dig('embedder', 'model')
   end
 

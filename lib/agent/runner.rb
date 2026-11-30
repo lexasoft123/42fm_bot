@@ -188,6 +188,11 @@ module Agent
         tool_calls = extract_tool_calls(raw)
         iter_ms    = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - iter_t0) * 1000).round
         alog :warn, "slow iteration #{i + 1}: took=#{iter_ms}ms (threshold #{SLOW_ITERATION_MS}ms)" if iter_ms > SLOW_ITERATION_MS
+        if !generate_image_called && image_provider_refusal?(raw, stop) && image_request_unanswered?
+          return finalize_output('Модель отклонила запрос на изображение.', messages: messages,
+                                 system_prompt: system_prompt, tools: tools, iteration: i + 1,
+                                 raw: raw, correction_allowed: false)
+        end
 
         if tool_calls.empty?
           text = extract_text(raw)
@@ -227,10 +232,8 @@ module Agent
               alog :warn, "empty reply (iteration #{i + 1}, stop=#{stop}#{blank_retried ? ', after retry' : ''}) — returning stub"
               return SAFE_FAILURE_REPLY
             end
-            # A photo is already in hand and the user explicitly asked to edit
-            # it. Do not make the vision model act as a policy gate: enqueue the
-            # raw request directly and let the image backend decide what it can
-            # render.
+            # An explicit, grounded edit can proceed after an empty agent turn.
+            # Provider refusals have already terminated this path above.
             if !generate_image_called && direct_image_edit_request?
               generate_image_called = true
               direct_result = dispatch_direct_image_edit
@@ -406,6 +409,13 @@ module Agent
       text.to_s.match?(/(?:не могу|не стану|не буду|отказываюсь|cannot|can't|won't|unable to).{0,120}(?:помочь|созда|генерир|нарис|рисов|измен|правк|выполн|help|create|generat|draw|edit|comply)/i)
     end
 
+    def image_provider_refusal?(raw, stop)
+      return true if %w[content_filter content_policy_violation refusal].include?(stop.to_s)
+      return Array(raw['content']).any? { |block| block.is_a?(Hash) && block['type'] == 'refusal' } if anthropic?
+
+      !raw.dig('choices', 0, 'message', 'refusal').to_s.strip.empty?
+    end
+
     def hallucinated_image_caption?(text)
       return false if text.nil? || text.empty?
       text.match?(HALLUCINATED_IMAGE_CAPTION)
@@ -431,8 +441,10 @@ module Agent
     end
 
     def direct_image_edit_request?
-      @user_initiated && !existing_photo_lookup? && ((@image.is_a?(Hash) && @image[:data]) || @explicit_photo_ids.any?) &&
-        ImageGen::EditIntent.requested?(@text)
+      @user_initiated && !existing_photo_lookup? &&
+        (((@photo_source_present || @explicit_photo_ids.any?) && ImageGen::EditIntent.requested?(@text)) ||
+          (ImageGen::EditIntent.text_change?(@text) &&
+            (ImageGen::EditIntent.source_required?(@text) || !!ImageGen::EditSource.implicit_message_id(@tool_ctx, @text))))
     end
 
     def draw_requested?
@@ -843,13 +855,18 @@ module Agent
       args = input.is_a?(Hash) ? input : {}
       request = ctx[:user_initiated] && !ctx[:request_text].to_s.empty? ? ctx[:request_text].to_s : args['prompt'].to_s
       photo_present = ctx[:photo_source_present] || ctx[:image].is_a?(Hash)
-      edit_requested = !!args['edit_source'] || (photo_present && ImageGen::EditIntent.requested?(request))
+      edit_requested = !!args['edit_source'] || ImageGen::EditIntent.source_required?(request) ||
+        ImageGen::EditIntent.text_change?(request) || (photo_present && ImageGen::EditIntent.requested?(request))
       inline = edit_requested && ctx[:image].is_a?(Hash) && !ctx[:image][:data].to_s.empty? ? ctx[:image] : nil
       inline_id = ctx[:photo_source_message_id].to_i
       raw_sources = Array(args['source_message_ids'])
       ids = raw_sources.map(&:to_i).select(&:positive?).uniq
       ids.delete(inline_id) if inline && inline_id.positive?
       ids.unshift(inline_id) if edit_requested && !inline && photo_present && inline_id.positive? && !ids.include?(inline_id)
+      if edit_requested && !photo_present && ids.empty?
+        inferred_id = ImageGen::EditSource.implicit_message_id(ctx, request)
+        ids << inferred_id if inferred_id
+      end
       known_files = []
       if inline && inline_id.positive?
         scope = Message.where(chat_id: ctx[:chat_id], message_id: inline_id)

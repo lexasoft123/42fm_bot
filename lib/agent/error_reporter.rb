@@ -79,6 +79,9 @@ module Agent
 
       fresh = BackgroundTask.find_by(id: task.id) || task
       error = fresh.result_hash['error']
+      # The Suno handler gives this terminal outcome a deterministic notice.
+      return nil if fresh.status == 'failed' && fresh.task_type == 'suno_generate' && error == 'composer_refused'
+
       context = "task ##{fresh.id}, type=#{fresh.task_type}, attempts=#{fresh.attempts}/#{fresh.max_attempts}"
       report(chat_id: fresh.chat_id, source: source, error: error, parent_task: fresh, context: context)
     end
@@ -111,8 +114,8 @@ module Agent
             summary: sanitize(summary),
             user_notified: (true if user_notified),
             forum_thread_id: forum_thread_id,
-            failure_stage: allowlisted_failure_value(failure_stage, %w[submit poll delivery persistence]),
-            failure_reason: allowlisted_failure_value(failure_reason, %w[moderation provider_rejected submit_outcome_unknown timeout provider_unavailable telegram_failed persistence_failed model_source_conflict edit_sources_unavailable model_unavailable unknown]),
+            failure_stage: allowlisted_failure_value(failure_stage, %w[compose submit poll delivery persistence]),
+            failure_reason: allowlisted_failure_value(failure_reason, %w[moderation provider_rejected submit_outcome_unknown timeout provider_unavailable telegram_failed persistence_failed model_source_conflict edit_sources_unavailable drawing_context_unavailable prompt_unavailable model_unavailable unknown]),
           }.compact.to_json
         )
         parent_task&.update!(delivery_status: 'failed') if delivery_failure

@@ -81,6 +81,20 @@ class SunoClientTest < Minitest::Test
                     'negativeTags must be dropped from the POST body when empty'
   end
 
+  def test_generate_instrumental_sends_style_without_lyrics
+    captured = []
+    with_stubbed_post(captured: captured) do
+      SunoClient.new.submit(title: 'Dorian', lyrics: 'should never be sent',
+                            tags: 'instrumental, D Dorian, jazz', instrumental: true)
+    end
+    body = captured.last[:body]
+    assert_equal true, body['customMode']
+    assert_equal true, body['instrumental']
+    assert_equal 'instrumental, D Dorian, jazz', body['style']
+    refute body.key?('prompt')
+    refute body.key?('lyrics')
+  end
+
   # Custom mode (literal-lyrics path): user gave verbatim text → Suno sings
   # it as-is. Caller is responsible for choosing custom_mode=true; SunoClient
   # is a thin pass-through.

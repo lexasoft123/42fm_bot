@@ -1,12 +1,58 @@
+require 'json'
 require_relative '_suno_language_rule'
 require_relative '../../pending_audio_request'
 
+module SunoSongBrief
+  module_function
+
+  def context_snapshot(ctx)
+    rows = JSON.parse(ctx[:image_prompt_context].to_s)
+    return '[]' unless rows.is_a?(Array)
+
+    thread_id = ctx[:forum_thread_id]
+    message_id = ctx[:message_id].to_i
+    rows = rows.select do |row|
+      row.is_a?(Hash) && (!thread_id || row['thread'] == thread_id) &&
+        (!message_id.positive? || row['id'].to_i <= message_id)
+    end
+    reply = rows.find { |row| row['id'] == ctx[:reply_to_message_id] } if ctx[:reply_to_message_id]
+    selected = []
+    [reply, *rows.reverse].compact.uniq.each do |row|
+      candidate = selected + [row]
+      selected = candidate if JSON.generate(candidate).bytesize <= 8_000
+    end
+    JSON.generate(rows.select { |row| selected.include?(row) }.uniq)
+  rescue JSON::ParserError
+    '[]'
+  end
+
+  def source_lyrics(ctx, message_id)
+    scope = Message.where(chat_id: ctx[:chat_id], role: 'bot')
+    scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_thread_id]
+    source = scope.find_by(message_id: message_id)
+    return unless source
+
+    external_id = source.bg_task_external_id.presence
+    external_id ||= scope.find_by(message_id: source.reply_to_message_id)&.bg_task_external_id if source.reply_to_message_id
+    return unless external_id
+
+    task = BackgroundTask.find_by(chat_id: ctx[:chat_id], external_id: external_id,
+                                  task_type: 'suno_generate', status: 'done')
+    task&.params_hash&.fetch('lyrics', nil).presence
+  end
+end
+
 Agent::ToolRegistry.register(
   name: 'compose_song',
-  description: 'Генерирует песню через Suno AI. Песня будет отправлена в чат как аудио. ВАЖНО ПРО ТЕКСТ: по умолчанию ОСТАВЬ `lyrics` пустым и заполни `theme` — наш отдельный композитор (Sonnet) сочинит лучше тебя, со знанием контекста чата и фактов о юзерах. Заполняй `lyrics` ТОЛЬКО когда пользователь явно дал текст песни дословно или ты редактируешь ранее сгенерированный текст. Если пользователь просит "с обложкой" / "и обложку" — установи with_cover_art=true, после песни автоматически придёт арт. ' + SUNO_LANGUAGE_RULE_RU,
+  description: 'Генерирует песню через Suno AI. Заполни тему и передай точные музыкальные требования отдельным полем. Композитор напишет текст. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
-    'theme'  => { type: 'string', description: 'Тема/идея песни — короткое описание того, ПРО ЧТО песня (не про музыкальный стиль — стиль определяется через `genre`+`artist`). На русском или английском. Примеры: "про усталого программиста и его кота", "love and friday night", "про шефа, который продал всех". Используется отдельным композитором (Sonnet) для генерации текста с учётом контекста чата и знаний о юзерах. Заполняй ВСЕГДА (если только не передаёшь `lyrics` дословно).' },
-    'lyrics' => { type: 'string', description: 'ОПЦИОНАЛЬНО — оставляй пустым по умолчанию. Заполни ТОЛЬКО когда пользователь дал явный текст песни дословно или ты редактируешь ранее сгенерированный текст. Если заполнен — приоритет над `theme` (отдельный композитор не запускается). Тэги [Verse]/[Chorus]/[Outro]. ' + SUNO_LANGUAGE_RULE_RU },
+    'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
+    'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Отдельный припев передавай через chorus.' },
+    'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
+    'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Передай конкретные значения пользователя без округления и домыслов.' },
+    'instrumental' => { type: 'boolean', optional: true, description: 'true только для нового трека без вокала, не указывай lyrics или chorus.' },
+    'revision_feedback' => { type: 'string', optional: true, description: 'Что пользователь хочет поправить в прежнем тексте и какие строки или секции сохранить дословно.' },
+    'revision_source_message_id' => { type: 'integer', optional: true, description: 'ID сообщения с песней или текстом бота, если пользователь просит переработать эту песню. Для прямого ответа используется reply автоматически.' },
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
     'title'  => { type: 'string', description: 'Название песни' },
     'artist' => { type: 'string', description: 'Исполнитель/группа, если песня в их стиле (e.g. "Rammstein", "Цой"). Пустая строка если не указан.' },
@@ -20,36 +66,36 @@ Agent::ToolRegistry.register(
 
     role = ctx[:user]&.role
     if RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
-      mins  = RateLimiter.minutes_until_free(ctx[:chat_id], 'suno', role: role)
-      title = (args['title'] || args['lyrics'] || 'песню').to_s.slice(0, 80)
-      next Agent::ToolResult.deferred(
-        user_text:    RateLimiter.reply(ctx[:chat_id], 'suno', role: role),
-        intent:       "спеть через #{mins} мин: #{title}#{SunoToolModel.intent_suffix(model)}",
-        retry_in_min: mins
-      )
+      reply = RateLimiter.reply(ctx[:chat_id], 'suno', role: role)
+      next Agent::ToolResult.action(status: :failed, action: 'compose_song',
+        user_text: "#{reply} Повтори полный запрос на песню, когда освободится лимит.")
     end
-    # `theme` from the agent maps onto the existing `topic` slot the handler
-    # already reads (see SunoTaskHandler#compose_and_submit_generate). Leaving
-    # `lyrics` empty/nil routes composition through the dedicated Sonnet
-    # composer (`unless p['lyrics']` branch); non-empty short-circuits to
-    # Suno submission. `.strip.presence` on both makes whitespace == nil,
-    # so failure telemetry's `p['topic'] || p['request']` fallback in
-    # mark_failed_and_notify works for legacy direct-command tasks too.
-    inline_lyrics = args['lyrics'].to_s.strip.presence
-    inline_topic  = args['theme'].to_s.strip.presence
+    request = ctx[:request_text].to_s
+    instrumental = args['instrumental'] == true
+    revision_feedback = args['revision_feedback'].to_s.presence
+    revision_source_id = args['revision_source_message_id'] || ctx[:reply_to_message_id]
+    prior_lyrics = SunoSongBrief.source_lyrics(ctx, revision_source_id) if revision_feedback && revision_source_id
+    if revision_feedback && !prior_lyrics
+      next Agent::ToolResult.action(status: :failed, action: 'compose_song',
+        user_text: 'Не нашёл исходный текст для правки. Ответь на нужную песню или её текст.')
+    end
+    title = args['title'].to_s.presence || 'Песня от 42FM'
     PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
     task = BackgroundTask.create!(
       task_type: 'suno_generate',
       chat_id: ctx[:chat_id],
       max_attempts: 60,
-      # `tags` is intentionally NOT written here — the handler regenerates
-      # tags via TAGS_PROMPT on every gen (single source of truth for style
-      # emulation). The agent's job is intent extraction (artist/genre/theme);
-      # tag enrichment is handler-side. See docs/architecture.md.
       params: { negative_tags: args['negative_tags'].to_s,
-                title: args['title'] || 'Песня от 42FM',
-                lyrics: inline_lyrics,
-                topic: inline_topic,
+                title: title,
+                lyrics: instrumental || revision_feedback ? nil : args['lyrics'].to_s.presence,
+                chorus: instrumental ? nil : args['chorus'].to_s.presence,
+                topic: args['theme'].to_s.strip.presence,
+                request: request.presence,
+                music_requirements: args['music_requirements'].to_s.presence,
+                instrumental: instrumental,
+                prior_lyrics: prior_lyrics,
+                revision_feedback: revision_feedback,
+                prompt_context: SunoSongBrief.context_snapshot(ctx),
                 artist: args['artist'].to_s,
                 genre: args['genre'].to_s.presence || 'рок',
                 with_cover_art: args['with_cover_art'] == true,
@@ -63,7 +109,7 @@ Agent::ToolRegistry.register(
     Agent::ToolResult.action(
       status: :queued, action: 'compose_song', task_id: task.id, task_type: task.task_type,
       phase: :queued, delivery: :pending,
-      user_text: "Песня «#{args['title']}» поставлена в очередь генерации и скоро будет отправлена в чат#{suffix}"
+      user_text: "Песня «#{title}» поставлена в очередь генерации и скоро будет отправлена в чат#{suffix}"
     )
   }
 )

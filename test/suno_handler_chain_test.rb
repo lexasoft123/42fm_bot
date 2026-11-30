@@ -1,6 +1,7 @@
 require_relative 'test_helper'
 require 'ostruct'
 require 'tempfile'
+require 'minitest/mock'
 require 'telegram/bot'
 LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
 require_relative '../lib/agent/tool_result'
@@ -529,8 +530,8 @@ class SunoHandlerChainTest < BotTest
 
     captured_settings = []
     fake_gpt = Object.new
-    fake_gpt.define_singleton_method(:call) {
-      "<lyrics>\n[Verse]\nfake composed lyrics\n[Chorus]\nfor test\n</lyrics>\n\n<tags>\njazz, smooth, mellow, late night, lo-fi, brushed drums, upright bass, soft piano\n</tags>"
+    fake_gpt.define_singleton_method(:call_with_outcome) {
+      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n[Verse]\nfake composed lyrics\n[Chorus]\nfor test\n</lyrics>\n\n<tags>\njazz, smooth, mellow, late night, lo-fi, brushed drums, upright bass, soft piano\n</tags>")
     }
     GptMaster.singleton_class.send(:alias_method, :__new, :new)
     GptMaster.singleton_class.send(:define_method, :new) do |_msgs, **opts|
@@ -575,8 +576,8 @@ class SunoHandlerChainTest < BotTest
     } unless Settings.respond_to?(:suno)
 
     fake_gpt = Object.new
-    fake_gpt.define_singleton_method(:call) {
-      "<lyrics>\n[Verse]\ntest\n</lyrics>\n<tags>\nindustrial metal, theatrical, mid-tempo stomp, heavy riffs, German vocals, dark, powerful, glossy production\n</tags>"
+    fake_gpt.define_singleton_method(:call_with_outcome) {
+      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n[Verse]\ntest\n</lyrics>\n<tags>\nindustrial metal, theatrical, mid-tempo stomp, heavy riffs, German vocals, dark, powerful, glossy production\n</tags>")
     }
     captured_purposes = []
     GptMaster.singleton_class.send(:alias_method, :__new, :new)
@@ -617,7 +618,7 @@ class SunoHandlerChainTest < BotTest
 
     captured_purposes = []
     fake_gpt = Object.new
-    fake_gpt.define_singleton_method(:call) { 'jazz, smooth, brushed drums' }
+    fake_gpt.define_singleton_method(:call_with_outcome) { GptMaster::CallOutcome.new(status: :ok, text: 'jazz, smooth, brushed drums') }
     GptMaster.singleton_class.send(:alias_method, :__new, :new)
     GptMaster.singleton_class.send(:define_method, :new) do |_msgs, **opts|
       captured_purposes << opts[:purpose]
@@ -657,7 +658,7 @@ class SunoHandlerChainTest < BotTest
     } unless Settings.respond_to?(:suno)
 
     fake_gpt = Object.new
-    fake_gpt.define_singleton_method(:call) { '<lyrics>only lyrics, no tags block</lyrics>' }
+    fake_gpt.define_singleton_method(:call_with_outcome) { GptMaster::CallOutcome.new(status: :ok, text: '<lyrics>only lyrics, no tags block</lyrics>') }
     GptMaster.singleton_class.send(:alias_method, :__new, :new)
     GptMaster.singleton_class.send(:define_method, :new) { |_msgs, **_| fake_gpt }
 
@@ -688,8 +689,8 @@ class SunoHandlerChainTest < BotTest
     } unless Settings.respond_to?(:suno)
 
     fake_gpt = Object.new
-    fake_gpt.define_singleton_method(:call) {
-      "<lyrics>\n[Verse]\nfake\n[Chorus]\nfake\n</lyrics>\n<tags>\nrock, anthemic, mid-tempo, distorted guitars, male vocals, dark, powerful, glossy\n</tags>"
+    fake_gpt.define_singleton_method(:call_with_outcome) {
+      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n[Verse]\nfake\n[Chorus]\nfake\n</lyrics>\n<tags>\nrock, anthemic, mid-tempo, distorted guitars, male vocals, dark, powerful, glossy\n</tags>")
     }
     GptMaster.singleton_class.send(:alias_method, :__new, :new)
     GptMaster.singleton_class.send(:define_method, :new) { |_msgs, **_opts| fake_gpt }
@@ -719,6 +720,121 @@ class SunoHandlerChainTest < BotTest
     GptMaster.singleton_class.send(:remove_method, :__new)       rescue nil
     SunoClient.singleton_class.send(:alias_method, :new, :__new) rescue nil
     SunoClient.singleton_class.send(:remove_method, :__new)      rescue nil
+  end
+
+  def test_locked_chorus_and_music_requirements_survive_submit_retry_and_resubmit
+    Settings.singleton_class.send(:define_method, :suno) { { 'model' => 'V6_WILD' } } unless Settings.respond_to?(:suno)
+    chorus = 'Beware! The Dorian day is coming!'
+    requirement = 'D Dorian; melody and harmony: D E F G A B C'
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, max_attempts: 60,
+      params: { title: 'Dorian', genre: 'metal', topic: 'A celebration',
+                chorus: chorus, music_requirements: requirement, request: 'Write in D Dorian',
+                prompt_context: '[{"msg":"Same topic"}]' }.to_json)
+    lyrics = "[Verse]\nFirst line\n[Chorus]\n#{chorus}\n[Outro]\nLast line"
+    prompts = []
+    composer = ->(messages, **opts) do
+      prompts << [messages.first[:content], opts[:purpose]]
+      Object.new.tap do |stub|
+        stub.define_singleton_method(:call_with_outcome) do
+          GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>#{lyrics}</lyrics><tags>metal, cello</tags>")
+        end
+      end
+    end
+    submits = []
+    client = Object.new
+    client.define_singleton_method(:submit) do |**kwargs|
+      submits << kwargs
+      raise 'temporary submission failure' if submits.length == 1
+      "suno-submission-#{submits.length}"
+    end
+    client.define_singleton_method(:poll_once) { |_| :retry }
+    @handler.stub(:lyrics_prompt, 'Write {REQUEST}; context: {CONTEXT}') do
+      GptMaster.stub(:new, composer) do
+        SunoClient.stub(:new, client) do
+          assert_raises(RuntimeError) { @handler.call(task, silent_api) }
+          assert_equal :pending, @handler.call(task.reload, silent_api)
+          assert_equal :pending, @handler.call(task.reload, silent_api)
+          assert_equal :pending, @handler.call(task.reload, silent_api)
+        end
+      end
+    end
+    assert_equal ['suno_compose'], prompts.map(&:last)
+    assert_includes prompts.first.first, chorus
+    assert_includes prompts.first.first, requirement
+    assert_includes prompts.first.first, 'Same topic'
+    assert_equal 3, submits.length
+    assert_equal 1, submits.uniq.length
+    assert_equal lyrics, submits.first[:lyrics]
+    assert_includes submits.first[:tags], requirement
+  end
+
+  def test_instrumental_uses_style_only_and_ignores_provider_lyrics_at_delivery
+    Settings.singleton_class.send(:define_method, :suno) { { 'model' => 'V6_WILD' } } unless Settings.respond_to?(:suno)
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, max_attempts: 60,
+      params: { title: 'Dorian', genre: 'jazz', instrumental: true, lyrics: 'stale',
+                music_requirements: 'D Dorian only', request: 'Instrumental in D Dorian' }.to_json)
+    captured = {}
+    composer = ->(messages, **opts) do
+      captured[:prompt] = messages.first[:content]
+      captured[:purpose] = opts[:purpose]
+      Object.new.tap do |stub|
+        stub.define_singleton_method(:call_with_outcome) { GptMaster::CallOutcome.new(status: :ok, text: 'жпт не жпт') }
+      end
+    end
+    client = Object.new
+    client.define_singleton_method(:submit) do |**kwargs|
+      captured[:submission] = kwargs
+      'suno-instrumental'
+    end
+    GptMaster.stub(:new, composer) do
+      SunoClient.stub(:new, client) { assert_equal :pending, @handler.call(task, silent_api) }
+    end
+    assert_equal 'suno_tags', captured[:purpose]
+    assert_includes captured[:prompt], 'D Dorian only'
+    assert_equal true, captured[:submission][:instrumental]
+    assert_nil captured[:submission][:lyrics]
+    assert_includes captured[:submission][:tags], 'D Dorian only'
+    refute_includes captured[:submission][:tags], 'жпт не жпт'
+    assert_equal '', @handler.send(:resolve_delivery_lyrics, task.reload.params_hash, [{ 'lyrics' => 'Provider placeholder' }])
+  end
+
+  def test_explicit_composer_refusal_ends_with_one_notice_and_no_agent_event
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, max_attempts: 60,
+      params: { title: 'Song', genre: 'rock', instrumental: true, forum_thread_id: 73 }.to_json)
+    composer = Object.new
+    composer.define_singleton_method(:call_with_outcome) { GptMaster::CallOutcome.new(status: :refused) }
+    notices = []
+    api = Object.new
+    api.define_singleton_method(:sendMessage) do |**kwargs|
+      notices << kwargs
+      { 'result' => { 'message_id' => 123 } }
+    end
+    GptMaster.stub(:new, composer) do
+      SunoClient.stub(:new, -> { flunk 'refused request must not be submitted' }) do
+        TaskRunner.new(api).process_one(task)
+      end
+    end
+    assert_equal 'failed', task.reload.status
+    assert_equal 'composer_refused', task.result_hash['error']
+    assert_equal [{ chat_id: CHAT, text: 'Модель отклонила запрос на песню.', message_thread_id: 73 }], notices
+    assert_empty BackgroundTask.where(chat_id: CHAT, task_type: 'agent_event')
+  end
+
+  def test_long_lyrics_are_one_document_with_the_original_text
+    task = make_song_task(with_cover_art: false)
+    text = "Рифма\n" * 700
+    document = nil
+    api = Object.new
+    api.define_singleton_method(:sendMessage) { |**_| raise 'lyrics exceed text limit' }
+    api.define_singleton_method(:sendDocument) do |**kwargs|
+      document = kwargs
+      document[:content] = kwargs[:document].read
+      { 'result' => { 'message_id' => 123 } }
+    end
+    @handler.send(:send_song_lyrics, task, api, { 'forum_thread_id' => 17 }, 19, text)
+    assert_equal 17, document[:message_thread_id]
+    assert_equal 19, document[:reply_to_message_id]
+    assert_equal text, document[:content].force_encoding('UTF-8')
   end
   # --- Permanent submit rejections (SunoClient#submit_error renders 400/401/
   # 404/413/429 bare) must fail in the handler with an agent_event — NOT be

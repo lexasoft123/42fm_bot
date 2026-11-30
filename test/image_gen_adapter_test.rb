@@ -891,6 +891,7 @@ class HandlerAdapterIntegrationTest < BotTest
   # Captures the messages array passed at construct so tests can inspect what
   # template the handler picked. Returns a canned string from #call.
   class FakeGptMaster
+    Outcome = Struct.new(:status, :text, :model, :stop_reason, keyword_init: true)
     @@captured = []
     @@kwargs = []
     @@response = 'enriched prompt'
@@ -900,9 +901,18 @@ class HandlerAdapterIntegrationTest < BotTest
     def self.response=(value); @@response = value; end
     def self.reset!; @@captured = []; @@kwargs = []; @@response = 'enriched prompt'; end
     def initialize(messages, **kw); @@captured << messages; @@kwargs << kw; end
-    def call
+    def call_with_outcome
       raise @@response if @@response.is_a?(Exception)
-      @@response
+      return @@response if @@response.is_a?(Outcome)
+
+      status = if @@response == 'жпт не жпт'
+        :provider_error
+      elsif @@response.to_s.strip.empty?
+        :blank
+      else
+        :ok
+      end
+      Outcome.new(status: status, text: @@response, model: 'fake-composer')
     end
   end
 
@@ -1007,8 +1017,9 @@ class HandlerAdapterIntegrationTest < BotTest
   end
 
   def fresh_task(input_image: nil, input_images: nil, source_message_ids: nil, model: nil, award: false,
-                 forum_thread_id: nil)
-    params = { 'request' => 'кот в шляпе', 'user_uid' => 42 }
+                 forum_thread_id: nil, request: 'кот в шляпе', prompt_context: nil)
+    params = { 'request' => request, 'user_uid' => 42 }
+    params['prompt_context'] = prompt_context if prompt_context
     params['input_image']        = input_image if input_image
     params['input_media_type']   = 'image/jpeg' if input_image
     params['input_images']       = input_images if input_images
@@ -1064,16 +1075,39 @@ class HandlerAdapterIntegrationTest < BotTest
     assert_equal false, FakeGptMaster.kwargs.first[:report_errors]
   end
 
-  def test_prompt_composer_refusal_falls_back_to_raw_user_request
+  def test_explicit_prompt_composer_refusal_does_not_call_renderer
     task = fresh_task(input_image: Base64.strict_encode64('fakebytes'))
-    raw_request = task.params_hash['request']
-    FakeGptMaster.response = "I can't help create that image."
+    FakeGptMaster.response = FakeGptMaster::Outcome.new(status: :refused, model: 'fake-composer',
+                                                       stop_reason: 'content_filter')
 
-    ImageGenTaskHandler.new.call(task, @bot)
+    assert_equal :failed, ImageGenTaskHandler.new.call(task, @bot)
+    assert_empty @fake_adapter.submit_calls
+    assert_equal 'refused', task.reload.params_hash.dig('composer', 'status')
+    assert_equal 'content_filter', task.params_hash.dig('composer', 'stop_reason')
+    assert_equal 'compose', task.result_hash['failure_stage']
+    assert_equal 'moderation', task.result_hash['failure_reason']
+    event = BackgroundTask.where(parent_task_id: task.id).first
+    assert_equal 'compose', event.params_hash['failure_stage']
+  end
 
-    assert_equal raw_request, @fake_adapter.submit_calls.first[:prompt]
-    persisted = BackgroundTask.find(task.id).params_hash
-    assert_equal raw_request, persisted['prompt']
+  def test_truncated_stock_refusal_does_not_fall_back_to_the_renderer
+    task = fresh_task
+    FakeGptMaster.response = FakeGptMaster::Outcome.new(status: :invalid, text: "Sorry, I can’t help",
+                                                       stop_reason: 'length')
+
+    assert_equal :failed, ImageGenTaskHandler.new.call(task, @bot)
+    assert_empty @fake_adapter.submit_calls
+    assert_equal 'moderation', BackgroundTask.find(task.id).result_hash['failure_reason']
+  end
+
+  def test_explicitly_requested_literal_refusal_words_can_be_visible_signage
+    request = 'Нарисуй табличку «I can’t help» на стойке'
+    task = fresh_task(request: request, prompt_context: '[]')
+    FakeGptMaster.response = 'I can’t help'
+
+    assert_equal :pending, ImageGenTaskHandler.new.call(task, @bot)
+    assert_includes @fake_adapter.submit_calls.first[:prompt], request
+    assert_equal 'ok', BackgroundTask.find(task.id).params_hash.dig('composer', 'status')
   end
 
   def test_blank_prompt_composer_output_falls_back_to_raw_user_request
@@ -2302,7 +2336,113 @@ class HandlerAdapterIntegrationTest < BotTest
     params = { 'prompt_context' => '' }
     refute handler.send(:unsafe_composed_prompt?, 'Нарисуй #42 на стене', 'Нарисуй #42', params)
     assert handler.send(:unsafe_composed_prompt?, 'Нарисуй #42, задача #5134 В ОЧЕРЕДИ', 'Нарисуй #42', params)
-    assert handler.send(:unsafe_composed_prompt?, 'Смягчённая сцена', 'Нарисуй #42', params)
+    assert handler.send(:unsafe_composed_prompt?, 'Смягчённая сцена', 'Нарисуй «#42»', params)
+    assert handler.send(:unsafe_composed_prompt?, 'Один дракон над сценой', 'Нарисуй два дракона', params)
+    refute handler.send(:unsafe_composed_prompt?, 'Два дракона стоят в очереди за мороженым', 'Нарисуй двух драконов', params)
+  end
+
+  def test_bare_draw_reply_submits_contextual_composer_output_even_without_literal_verb
+    task = reply_drawing_task
+    scene = 'Китайские гребешки с рублеными вешенками на ночном рынке.'
+    FakeGptMaster.response = scene
+
+    assert_equal :pending, ImageGenTaskHandler.new.call(task, @bot)
+    assert_includes gpt_text(FakeGptMaster.captured.first), 'Китайские гребешки с вешенками'
+    refute_includes gpt_text(FakeGptMaster.captured.first), 'id=627782'
+    assert_equal "нарисуй\n#{scene}", @fake_adapter.submit_calls.first[:prompt]
+  end
+
+  def test_bare_draw_reply_with_refusal_or_invalid_composition_does_not_submit
+    ['Рынок, задача #5134 в очереди', 'Космическая буря', 'жпт не жпт', ''].each do |answer|
+      task = reply_drawing_task
+      FakeGptMaster.response = answer
+
+      assert_equal :failed, ImageGenTaskHandler.new.call(task, @bot)
+      assert_equal 'drawing_context_unavailable', BackgroundTask.find(task.id).result_hash['failure_reason']
+    end
+    assert_empty @fake_adapter.submit_calls
+  end
+
+  def test_bare_draw_reply_with_short_subject_remains_grounded
+    task = BackgroundTask.create!(task_type: 'image_generate', chat_id: -1, max_attempts: 60, params: {
+      request: 'нарисуй', prompt_reply_to_message_id: 72,
+      prompt_context: [{ id: 72, msg: 'Кот' }].to_json
+    }.to_json)
+    FakeGptMaster.response = 'Кот в шляпе'
+
+    assert_equal :pending, ImageGenTaskHandler.new.call(task, @bot)
+    assert_includes @fake_adapter.submit_calls.first[:prompt], 'Кот'
+  end
+
+  def test_exact_title_edit_uses_original_text_and_leaves_other_elements_untouched
+    request = 'Поменяй только заголовок на «BELLABROVA BALKAN TOUR 2026»'
+    task = fresh_task(input_image: Base64.strict_encode64('fakebytes'), request: request, prompt_context: '[]')
+    FakeGptMaster.response = 'Новая афиша с фейерверком и цветовыми градиентами'
+
+    assert_equal :pending, ImageGenTaskHandler.new.call(task.reload, @bot)
+    assert_includes gpt_text(FakeGptMaster.captured.first), '[exact_edit]'
+    submitted = @fake_adapter.submit_calls.first
+    assert_equal 1, submitted[:input_images].size
+    assert_includes submitted[:prompt], request
+    assert_includes submitted[:prompt], 'без изменений'
+    refute_includes submitted[:prompt], 'фейерверком'
+    assert_equal 'literal', task.reload.params_hash.dig('composer', 'prompt_usage')
+  end
+
+  def test_legacy_queued_title_edit_without_source_never_redraws
+    task = fresh_task(request: 'Поменяй заголовок на «DORIAN TOUR»')
+
+    assert_equal :failed, ImageGenTaskHandler.new.call(task, @bot)
+    assert_empty @fake_adapter.submit_calls
+    assert_empty FakeGptMaster.captured
+    assert_equal 'edit_sources_unavailable', BackgroundTask.find(task.id).result_hash['failure_reason']
+  end
+
+  def test_plain_logo_preserves_the_literal_brief
+    request = 'Нарисуй минималистичный логотип с двумя профилями, без текста'
+    task = fresh_task(request: request, prompt_context: '[]')
+    FakeGptMaster.response = 'Два профиля шутят. Добавь подпись «Привет!»'
+
+    assert_equal :pending, ImageGenTaskHandler.new.call(task.reload, @bot)
+    assert_equal request, @fake_adapter.submit_calls.first[:prompt]
+    assert_equal 'literal', task.reload.params_hash.dig('composer', 'prompt_usage')
+  end
+
+  def test_compound_title_and_background_change_uses_normal_edit
+    requests = [
+      'Поменяй текст на «DORIAN TOUR» и сделай фон красным',
+      'Поменяй текст на DORIAN TOUR и фон на красный',
+      'Поменяй текст на DORIAN TOUR. Сделай фон красным.',
+      'Change the title to DORIAN TOUR and the background to red',
+    ]
+    FakeGptMaster.response = 'Напиши «DORIAN TOUR» и перекрась фон в красный.'
+
+    requests.each do |request|
+      task = fresh_task(input_image: Base64.strict_encode64('fakebytes'), request: request, prompt_context: '[]')
+
+      assert_equal :pending, ImageGenTaskHandler.new.call(task, @bot), request
+      assert_includes gpt_text(FakeGptMaster.captured.last), '[edit]'
+      assert_includes @fake_adapter.submit_calls.last[:prompt], request
+      refute_includes @fake_adapter.submit_calls.last[:prompt], 'без изменений'
+    end
+  end
+
+  def test_comedic_rewrite_can_add_a_gag_without_repeating_the_full_request
+    request = 'Нарисуй смешной концерт двух драконов'
+    scene = 'Два дракона держатся за барабанную установку, которая взмывает в облака.'
+    task = fresh_task(request: request, prompt_context: '[]')
+    FakeGptMaster.response = scene
+
+    assert_equal :pending, ImageGenTaskHandler.new.call(task.reload, @bot)
+    assert_equal "#{request}\n#{scene}", @fake_adapter.submit_calls.first[:prompt]
+    assert_equal 'composed', task.reload.params_hash.dig('composer', 'prompt_usage')
+  end
+
+  def reply_drawing_task
+    BackgroundTask.create!(task_type: 'image_generate', chat_id: -1, max_attempts: 60, params: {
+      request: 'нарисуй', prompt_reply_to_message_id: 627782,
+      prompt_context: [{ id: 627782, msg: 'Китайские гребешки с вешенками' }].to_json
+    }.to_json)
   end
 
   # Edit was requested but NOTHING usable resolved → fail into the agent

@@ -11,6 +11,9 @@ class SunoTaskHandler
 
   MAX_PROMPT_FAILURES = 3
   MAX_SUBMIT_FAILURES = 3
+  MAX_STYLE_LENGTH = 1_000
+  MAX_LYRICS_LENGTH = 5_000
+  class ComposerRefused < StandardError; end
 
   # Tasks whose source is a user-supplied upload (not composed from scratch).
   UPLOAD_TASK_TYPES = %w[suno_cover_audio suno_add_vocals].freeze
@@ -151,48 +154,58 @@ class SunoTaskHandler
 
   def compose_and_submit_generate(task, api)
     p = task.params_hash
-
     artist = p['artist'].to_s.strip
     genre  = p['genre'].to_s.strip
-    title  = p['title'] || build_title(p)
-
-    # Branch on whether the user supplied verbatim lyrics:
-    # - Lyrics empty (common path): ONE Sonnet call produces both lyrics + tags
-    #   (compose_lyrics_and_tags). Same model holds the lyrical mood/pacing in
-    #   mind when picking style tags, which improves coherence over two
-    #   separate calls. ~50% Sonnet cost and ~5s latency saved.
-    # - Lyrics supplied verbatim: tags-only call (resolve_tags) since
-    #   composition is skipped.
-    if p['lyrics'].nil? || p['lyrics'].to_s.strip.empty?
-      begin
-        lyrics, tags = compose_lyrics_and_tags(p, task, genre: genre, artist: artist, title: title)
-      rescue => e
-        return bail_or_retry(task, api, p, 'prompt_failures', MAX_PROMPT_FAILURES, "compose: #{e.message}", raise_on_retry: e)
-      end
-      p['lyrics'] = lyrics
-      p['tags']   = tags
-    else
-      tags = resolve_tags(genre, artist, title, chat_id: task.chat_id, user_uid: p['user_uid'])
-      p['tags'] = tags
-    end
-
-    tags = SunoClient.resolve_genre(genre) || 'rock' if tags.empty?
-
-    LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: tags='#{tags}'"
+    title  = (p['title'].presence || build_title(p)).slice(0, 80)
+    instrumental = p['instrumental'] == true
 
     begin
-      suno_task_id = SunoClient.new.submit(title: title, lyrics: p['lyrics'], tags: tags,
+      prepare_song(task, p, genre: genre, artist: artist, title: title, instrumental: instrumental)
+    rescue ComposerRefused
+      mark_failed_and_notify(task, api, 'composer_refused')
+      return :failed
+    rescue StandardError => e
+      return bail_or_retry(task, api, p, 'prompt_failures', MAX_PROMPT_FAILURES, "compose: #{e.message}", raise_on_retry: e)
+    end
+
+    begin
+      suno_task_id = SunoClient.new.submit(title: p['title'], lyrics: p['lyrics'], tags: p['tags'],
                                            negative_tags: p['negative_tags'].to_s,
-                                           model: p['model'])
+                                           instrumental: instrumental, model: p['submit_model'])
     rescue => e
       return bail_or_retry(task, api, p, 'submit_failures', MAX_SUBMIT_FAILURES, "submit: #{e.message}", raise_on_retry: e)
     end
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submitted song generation"
 
     ActiveRecord::Base.connection_pool.with_connection do
-      task.update!(external_id: suno_task_id, params: p.merge('title' => title).to_json)
+      task.update!(external_id: suno_task_id)
     end
     :pending
+  end
+
+  def prepare_song(task, p, genre:, artist:, title:, instrumental:)
+    return if p['song_prepared'] == true
+
+    lyrics = p['lyrics'].presence unless instrumental
+    tags = p['tags'].presence if usable_style?(p['tags'])
+    if !instrumental && !lyrics
+      lyrics, tags = compose_lyrics_and_tags(p, task, genre: genre, artist: artist, title: title)
+    elsif !tags
+      tags = resolve_tags(genre, artist, title, brief: p, chat_id: task.chat_id, user_uid: p['user_uid'])
+    end
+    tags = constrain_style(tags, p, instrumental: instrumental)
+    raise 'Song lyrics exceed Suno length limit' if lyrics.to_s.length > MAX_LYRICS_LENGTH
+    if !instrumental && p['chorus'].present? && !includes_chorus?(lyrics, p['chorus'])
+      raise 'Song lyrics omitted requested chorus'
+    end
+
+    # Checkpoint the exact submission before the provider call. Both submit
+    # retries and post-poll resubmissions use these same fields.
+    prepared = p.merge('lyrics' => lyrics, 'tags' => tags, 'title' => title,
+                       'submit_model' => p['model'].presence || Settings.suno['model'] || SunoClient::DEFAULT_MODEL,
+                       'song_prepared' => true)
+    ActiveRecord::Base.connection_pool.with_connection { task.update!(params: prepared.to_json) }
+    p.replace(prepared)
   end
 
   # Increment a step-failure counter; if cap reached, fail+notify; otherwise re-raise so
@@ -359,7 +372,12 @@ class SunoTaskHandler
     scrub_terminal_delivery_result!(task)
     LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: Suno generation #{reason}#{error_detail ? " (#{error_detail})" : ''}"
     ActiveRecord::Base.connection_pool.with_connection { task.mark_failed!(reason) }
-    text = FAILURE_NOTICES.fetch(task.task_type, 'Не удалось сгенерировать песню')
+    composer_refused = reason == 'composer_refused'
+    text = if composer_refused
+      'Модель отклонила запрос на песню.'
+    else
+      FAILURE_NOTICES.fetch(task.task_type, 'Не удалось сгенерировать песню')
+    end
     begin
       resp = api.sendMessage(chat_id: task.chat_id, text: text, **forum_send_params(task.params_hash))
       Message.persist_bot_reply(chat_id: task.chat_id, body: text, response: resp,
@@ -367,6 +385,8 @@ class SunoTaskHandler
     rescue => e
       LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: failed to notify chat: #{e.class}: #{safe_suno_detail(e.message)}"
     end
+    return if composer_refused
+
     emit_agent_event(task, failure_event_type(task, reason), summary: failure_summary(task, reason, error_detail))
   end
 
@@ -398,41 +418,75 @@ class SunoTaskHandler
     parts.join(' | ')
   end
 
-  def resolve_tags(genre, artist, title = '', chat_id: nil, user_uid: nil)
-    # Try predefined genres first — only if no artist to describe
+  def resolve_tags(genre, artist, title = '', brief: {}, chat_id: nil, user_uid: nil)
     known = SunoClient.resolve_genre(genre)
-    return known if known && artist.empty? && title.empty?
-
-    prompt = TAGS_PROMPT % {
+    return known if known && artist.empty? && title.empty? && brief.empty?
+    prompt = (TAGS_PROMPT % {
       genre: genre.empty? ? 'рок' : genre,
       artist: artist.empty? ? 'не указан' : artist,
       title: title.empty? ? 'не указано' : title
-    }
-    response = GptMaster.new([{ role: 'user', content: prompt }], setting: 'lyrics',
-                             chat_id: chat_id, user_uid: user_uid, purpose: 'suno_tags').call
+    }) + song_brief_prompt(brief, include_lyrics: true)
+    if brief['instrumental'] == true
+      prompt += "\nЭто инструментальная пьеса. Опиши аранжировку и инструменты. Не указывай вокал или тексты.\n"
+    end
+    response = song_composer_response(prompt, chat_id: chat_id, user_uid: user_uid, purpose: 'suno_tags')
     tags = response.to_s.strip.gsub(/^["']|["']$/, '')
-    LOGGER.debug "[chat=#{chat_id}] #{self.class.name}: resolved tags → '#{tags}'"
-    tags.empty? ? (known || 'rock') : tags
-  rescue => e
-    LOGGER.warn "[chat=#{chat_id}] #{self.class.name} resolve_tags failed: #{safe_suno_detail(e.message)}"
-    known || 'rock'
+    return tags if usable_style?(tags)
+    return known || genre.presence || 'rock' if brief['request'].blank? || brief['music_requirements'].present?
+
+    raise 'Song composer returned unusable style with an explicit brief'
   end
 
-  # Combined Sonnet 4.6 call producing BOTH lyrics and tags in one round-trip.
-  # Returns [lyrics_text, tags_string]. Raises on malformed response so the
-  # caller can bail_or_retry through the same prompt_failures counter that
-  # previously gated the lyrics-only call.
-  #
-  # Response format pinned to XML: Sonnet 4.6 follows `<lyrics>...</lyrics>
-  # <tags>...</tags>` reliably and the parser is a trivial regex. Coherence
-  # win: same model holds the actual lyrical mood/pacing in context when
-  # picking style tags, instead of the previous tags-only call seeing only
-  # `genre + artist + title`.
+  def song_brief_prompt(brief, include_lyrics: false)
+    fields = brief.slice('request', 'topic', 'music_requirements', 'chorus', 'instrumental',
+                         'prior_lyrics', 'revision_feedback')
+    fields['lyrics'] = brief['lyrics'] if include_lyrics && brief['lyrics'].present?
+    <<~PROMPT
+
+      Данные заявки (JSON): #{JSON.generate(fields.compact)}
+      Запрос пользователя и точные музыкальные требования важнее жанровых шаблонов и примеров.
+      Передай все явные музыкальные требования в теги аранжировки, сохраняя точные ноты, лад, тональность и числа.
+      Если дан chorus, помести его целиком дословно в припев. Если даны prior_lyrics и revision_feedback, меняй
+      только то, о чём просит пользователь, и оставь остальные строки без изменений.
+    PROMPT
+  end
+
+  def song_composer_response(prompt, chat_id:, user_uid:, purpose:)
+    outcome = GptMaster.new([{ role: 'user', content: prompt }], setting: 'lyrics',
+                            chat_id: chat_id, user_uid: user_uid, purpose: purpose).call_with_outcome
+    raise ComposerRefused if outcome.status == :refused
+    outcome.text if outcome.status == :ok
+  end
+
+  def usable_style?(text)
+    text.is_a?(String) && text.strip.present? && text.strip != 'жпт не жпт' &&
+      !text.match?(/[\r\n<>]/) && !text.match?(/\A(?:sorry|i (?:can(?:not|'t)|won't)|извини|(?:я )?не могу|отказываюсь)(?=[[:space:],.!?]|\z)/i)
+  end
+
+  def constrain_style(tags, brief, instrumental:)
+    raise 'Song composer returned unusable style' unless usable_style?(tags)
+    requirements = brief['music_requirements'].to_s.gsub(/\s+/, ' ').strip
+    required = [instrumental ? 'instrumental' : nil, requirements.presence].compact.join(', ')
+    raise 'Musical requirements exceed Suno style length limit' if required.length > MAX_STYLE_LENGTH
+    bounded_tags = tags.slice(0, MAX_STYLE_LENGTH)
+    return bounded_tags if required.empty? || bounded_tags.include?(required)
+
+    [required, tags].join(', ').slice(0, MAX_STYLE_LENGTH)
+  end
+
+  def includes_chorus?(lyrics, chorus)
+    lyrics.to_s.scan(/^\[[^\]\n]*(?:chorus|hook)[^\]\n]*\][ \t]*\r?\n([^\[]*)/i).any? do |(section)|
+      section.include?(chorus)
+    end
+  end
+
+  # Compose lyrics and arrangement together so the tags reflect the actual song.
+  # A malformed response spends the bounded prompt retry budget.
   def compose_lyrics_and_tags(p, task, genre:, artist:, title:)
     topic   = p['topic'].to_s
     subject = topic.empty? ? genre : topic
-    context = get_chat_context(task.chat_id)
-    knowledge = get_relevant_knowledge(subject, task.chat_id)
+    context = p.fetch('prompt_context') { get_chat_context(task.chat_id, thread_id: p['forum_thread_id']) }
+    knowledge = p['forum_thread_id'] ? '' : get_relevant_knowledge(subject, task.chat_id)
     artist_line = artist.empty? ? '' : "Стиль исполнения: как #{artist}. Подражай манере, лексике и темам этого исполнителя."
 
     lyrics_part = lyrics_prompt
@@ -450,6 +504,8 @@ class SunoTaskHandler
 
     prompt = <<~PROMPT
       Тебе нужно сочинить песню И описать её стиль для Suno AI — в ОДНОМ ответе.
+
+      #{song_brief_prompt(p)}
 
       ## Часть 1 — Сочинение текста
       #{lyrics_part}
@@ -475,16 +531,10 @@ class SunoTaskHandler
 
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: composing lyrics+tags for '#{subject}' (#{genre}#{artist.empty? ? '' : ", artist: #{artist}"})"
 
-    response = GptMaster.new([{ role: 'user', content: prompt }],
-                             setting: 'lyrics',
-                             chat_id: task.chat_id, user_uid: p['user_uid'],
-                             purpose: 'suno_compose').call
+    response = song_composer_response(prompt, chat_id: task.chat_id, user_uid: p['user_uid'], purpose: 'suno_compose')
     raise "GPT compose returned empty" if response.nil? || response.strip.empty? || response.strip == 'жпт не жпт'
 
-    # Take the LAST matching block to be safe against the model echoing the
-    # XML exemplar from the prompt's "## Формат ответа" section before
-    # emitting the real answer (Sonnet rarely does this, but `scan.last`
-    # costs nothing and pins the invariant).
+    # Take the last matching block if the model echoes the format example.
     lyrics_blocks = response.scan(%r{<lyrics>(.+?)</lyrics>}m)
     tags_blocks   = response.scan(%r{<tags>(.+?)</tags>}m)
     raise "GPT compose missing <lyrics> block" if lyrics_blocks.empty?
@@ -637,8 +687,7 @@ class SunoTaskHandler
       return finalize_audio_delivery(task, params, title)
     end
 
-    response = api.sendMessage(chat_id: task.chat_id, text: lyrics,
-      reply_to_message_id: audio_receipts.first['message_id'], **forum_send_params(params))
+    response = send_song_lyrics(task, api, params, audio_receipts.first['message_id'], lyrics)
     message = telegram_messages(response, expected_count: 1)&.first
     unless message
       return :pending if retry_suno_delivery(task, 'lyrics_delivery_failures', delivery_status: 'pending')
@@ -665,6 +714,17 @@ class SunoTaskHandler
     emit_agent_event(task, 'song_delivery_failed',
       summary: "Песня «#{title}» доставлена, но текст отправить не удалось; не отправляй аудио повторно.")
     :failed
+  end
+
+  def send_song_lyrics(task, api, params, reply_id, lyrics)
+    send_params = { chat_id: task.chat_id, reply_to_message_id: reply_id, **forum_send_params(params) }
+    return api.sendMessage(**send_params, text: lyrics) if lyrics.encode('UTF-16LE').bytesize <= 8_192
+
+    Tempfile.create(['42fm-lyrics', '.txt']) do |file|
+      file.write(lyrics)
+      file.flush
+      api.sendDocument(**send_params, document: Faraday::UploadIO.new(file.path, 'text/plain', 'lyrics.txt'))
+    end
   end
 
   def finalize_audio_delivery(task, params, title)
@@ -733,6 +793,7 @@ class SunoTaskHandler
   # Without the fallback, those task types would silently skip the
   # follow-up text reply because `params['lyrics']` is nil for them.
   def resolve_delivery_lyrics(params, clips)
+    return '' if params['instrumental'] == true
     from_params = params['lyrics'].to_s.strip
     return from_params unless from_params.empty?
     return '' unless clips.is_a?(Array) && clips.first

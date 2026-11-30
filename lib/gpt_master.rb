@@ -4,9 +4,15 @@ require_relative 'agent/error_reporter'
 
 class GptMaster
   class BalanceError < StandardError; end
+  CallOutcome = Struct.new(:status, :text, :model, :stop_reason, keyword_init: true)
+
   MAX_RETRIES = 3
   RETRY_DELAYS = [5, 10, 20].freeze
   CACHE_BREAK_MARKER = '{CACHE_BREAK}'.freeze
+  TRANSPORT_ERRORS = [Timeout::Error, IOError, SocketError, SystemCallError, OpenSSL::SSL::SSLError,
+                      Net::HTTPBadResponse, Net::ProtocolError].freeze
+  REFUSAL_CODES = %w[content_filter content_policy_violation refusal].freeze
+  INCOMPLETE_STOPS = %w[length max_tokens model_context_window_exceeded tool_use tool_calls function_call pause_turn].freeze
 
   # Default API URLs per api_type (used when provider has no explicit api_url)
   DEFAULT_URLS = {
@@ -22,6 +28,8 @@ class GptMaster
     @api_type = cfg[:api_type]
     @model    = cfg[:model]
     @max_tokens      = cfg[:max_tokens]
+    @max_completion_tokens = cfg[:max_completion_tokens]
+    @reasoning_effort = cfg[:reasoning_effort]
     @thinking_budget = cfg[:thinking_budget]
     @thinking        = cfg[:thinking]
     @output_config   = cfg[:output_config]
@@ -35,35 +43,12 @@ class GptMaster
   end
 
   def call
-    body = build_body
-    LOGGER.debug("#{tag}#call [#{@model}]: request #{@messages.map { |m| m[:content].to_s.length }.sum} chars")
+    complete_text(structured: false)
+  end
 
-    retries = 0
-    loop do
-      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      response = HTTParty.post(@api_url, body: body.to_json, headers: headers, timeout: 300)
-      took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
-      if response.code == 200
-        parsed = usable_body(response, 'call', body: body, took_ms: took_ms)
-        return 'жпт не жпт' unless parsed
-        record_usage(parsed) if @record_usage
-        result = extract_content(parsed)
-        stop = stop_reason(parsed)
-        LOGGER.debug("#{tag}#call: stop=#{stop} reply=#{result.to_s.length} chars took=#{took_ms}ms")
-        dump_gpt(method: 'call', body: body, response: parsed, stop: stop, took_ms: took_ms)
-        return result
-      elsif response.code == 529 && retries < MAX_RETRIES
-        retries += 1
-        delay = RETRY_DELAYS[retries - 1]
-        LOGGER.warn "#{tag}#call: overloaded, retry #{retries}/#{MAX_RETRIES} in #{delay}s"
-        sleep delay
-      else
-        detail = error_message(response)
-        LOGGER.error "#{tag}#call: #{response.code} #{detail}"
-        report_provider_error('call', response.code, detail)
-        return 'жпт не жпт'
-      end
-    end
+  # Media workers handle retries and fallback using the provider's outcome.
+  def call_with_outcome
+    complete_text(structured: true)
   end
 
   def call_raw(tools: [])
@@ -120,6 +105,7 @@ class GptMaster
       setting = cfg['settings'][name] || raise("Unknown chat_gpt setting: #{name}")
       provider_name = setting['provider']
       provider = cfg['providers'][provider_name] || raise("Unknown chat_gpt provider: #{provider_name}")
+      completion_options = setting.dig('completion_options', provider_name) || {}
 
       {
         api_key:         provider['api_key'],
@@ -127,6 +113,8 @@ class GptMaster
         api_url:         provider['api_url'] || DEFAULT_URLS[provider['api_type'] || provider_name],
         model:           setting['model'],
         max_tokens:      setting['max_tokens'],
+        max_completion_tokens: completion_options['max_completion_tokens'],
+        reasoning_effort: completion_options['reasoning_effort'],
         thinking_budget: setting['thinking_budget'],
         thinking:        setting['thinking'],
         output_config:   setting['output_config'],
@@ -135,6 +123,97 @@ class GptMaster
   end
 
   private
+
+  def complete_text(structured:)
+    body = build_body
+    LOGGER.debug("#{tag}#call [#{@model}]: request #{@messages.map { |m| m[:content].to_s.length }.sum} chars")
+
+    retries = 0
+    loop do
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      begin
+        response = HTTParty.post(@api_url, body: body.to_json, headers: headers, timeout: 300)
+      rescue StandardError => e
+        raise unless structured && transport_error?(e)
+
+        LOGGER.warn "#{tag}#call: transport error #{e.class}"
+        report_provider_error('call', nil, "transport error #{e.class}")
+        return CallOutcome.new(status: :transport_error, model: @model)
+      end
+      took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
+
+      if response.code == 200
+        parsed = usable_body(response, 'call', body: body, took_ms: took_ms, keep_refusal: structured)
+        return structured ? CallOutcome.new(status: :invalid, model: @model) : 'жпт не жпт' unless parsed
+
+        record_usage(parsed) if @record_usage
+        stop = stop_reason(parsed)
+        result = structured ? text_call_outcome(parsed, stop) : extract_content(parsed)
+        text = structured ? result.text : result
+        LOGGER.debug("#{tag}#call: stop=#{stop} reply=#{text.to_s.length} chars took=#{took_ms}ms")
+        dump_gpt(method: 'call', body: body, response: parsed, stop: stop, took_ms: took_ms)
+        return result
+      elsif response.code == 529 && !structured && retries < MAX_RETRIES
+        retries += 1
+        delay = RETRY_DELAYS[retries - 1]
+        LOGGER.warn "#{tag}#call: overloaded, retry #{retries}/#{MAX_RETRIES} in #{delay}s"
+        sleep delay
+      else
+        error = error_payload(response)
+        if structured && response.code.between?(400, 499)
+          refusal = [error['code'], error['type']].find { |value| REFUSAL_CODES.include?(value) }
+          if refusal
+            LOGGER.warn "#{tag}#call: HTTP #{response.code} refused (#{refusal})"
+            return CallOutcome.new(status: :refused, model: @model, stop_reason: refusal)
+          end
+        end
+        detail = error['message'] || response.body
+        LOGGER.error "#{tag}#call: #{response.code} #{detail}"
+        report_provider_error('call', response.code, detail)
+        return structured ? CallOutcome.new(status: :provider_error, model: @model) : 'жпт не жпт'
+      end
+    end
+  end
+
+  def transport_error?(error)
+    TRANSPORT_ERRORS.any? { |type| error.is_a?(type) } ||
+      (defined?(SOCKSError) && error.is_a?(SOCKSError))
+  end
+
+  def text_call_outcome(parsed, stop)
+    model = parsed['model']
+    model = @model unless model.is_a?(String) && !model.empty?
+    if REFUSAL_CODES.include?(stop) || structured_refusal?(parsed)
+      return CallOutcome.new(status: :refused, model: model, stop_reason: stop)
+    end
+
+    if anthropic?
+      blocks = parsed['content']
+      valid_content = blocks.all? { |block| block.is_a?(Hash) && (block['type'] != 'text' || block['text'].is_a?(String)) }
+      text = blocks.filter_map { |block| block['text'] if block['type'] == 'text' }.join if valid_content
+    else
+      message = parsed.dig('choices', 0, 'message')
+      valid_content = message.key?('content')
+      text = message['content']
+    end
+    status = if !valid_content || INCOMPLETE_STOPS.include?(stop) || (!text.nil? && !text.is_a?(String))
+      :invalid
+    elsif text.to_s.strip.empty?
+      :blank
+    else
+      :ok
+    end
+    CallOutcome.new(status: status, text: text.is_a?(String) ? text : nil, model: model, stop_reason: stop)
+  end
+
+  def structured_refusal?(parsed)
+    if anthropic?
+      parsed['content'].any? { |block| block.is_a?(Hash) && block['type'] == 'refusal' }
+    else
+      refusal = parsed.dig('choices', 0, 'message', 'refusal')
+      refusal.is_a?(String) && !refusal.strip.empty?
+    end
+  end
 
   def anthropic?
     @api_type == 'anthropic'
@@ -192,7 +271,12 @@ class GptMaster
       # a reasoning loop burned all 65,536 with empty content, ~6.5 min of
       # blocked bot loop). xAI still accepts max_tokens (deprecated alias of
       # max_completion_tokens) but excludes reasoning from it.
-      body[:max_tokens] = @max_tokens if @max_tokens
+      if @max_completion_tokens
+        body[:max_completion_tokens] = @max_completion_tokens
+      elsif @max_tokens
+        body[:max_tokens] = @max_tokens
+      end
+      body[:reasoning_effort] = @reasoning_effort if @reasoning_effort
       # DeepSeek V4-Pro accepts the same `thinking: {type: enabled}` shape we
       # use for Anthropic. Vanilla OpenAI chat-completions and Grok ignore
       # unknown body keys, so a `thinking:` config on those providers is a
@@ -260,12 +344,15 @@ class GptMaster
   # under a JSON content-type blows up here too); swallow that and fall back to
   # the raw body so this log line can never crash the request it's reporting on.
   def error_message(response)
-    parsed = begin
-      response.parsed_response
-    rescue StandardError
-      nil
-    end
-    (parsed.is_a?(Hash) && parsed.dig('error', 'message')) || response.body
+    error_payload(response)['message'] || response.body
+  end
+
+  def error_payload(response)
+    parsed = response.parsed_response
+    error = parsed['error'] if parsed.is_a?(Hash)
+    error.is_a?(Hash) ? error : {}
+  rescue StandardError
+    {}
   end
 
   # A 200 isn't proof of a usable reply. Prod 2026-09-02: a call returned 200
@@ -273,7 +360,7 @@ class GptMaster
   # the agent turn. Returns the parsed Hash, or nil (logged) when the body is
   # unparseable, not a Hash, or lacks the provider's `content` / `choices`.
   # The rejected body also goes to gpt.log (truncated) with the request.
-  def usable_body(response, method, body:, took_ms:)
+  def usable_body(response, method, body:, took_ms:, keep_refusal: false)
     problem = nil
     parsed = begin
       response.parsed_response
@@ -282,6 +369,8 @@ class GptMaster
       nil
     end
     unless problem
+      return parsed if keep_refusal && parsed.is_a?(Hash) && REFUSAL_CODES.include?(stop_reason(parsed))
+
       usable = if anthropic?
         parsed.is_a?(Hash) && parsed['content'].is_a?(Array)
       else
@@ -312,7 +401,11 @@ class GptMaster
   end
 
   def stop_reason(parsed)
-    anthropic? ? parsed['stop_reason'] : parsed.dig('choices', 0, 'finish_reason')
+    return parsed['stop_reason'] if anthropic?
+
+    choices = parsed['choices']
+    choice = choices.first if choices.is_a?(Array)
+    choice['finish_reason'] if choice.is_a?(Hash)
   end
 
   def extract_content(response)

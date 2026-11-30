@@ -138,9 +138,10 @@ class SunoClient
   # `negative_tags` is omitted from the POST body when empty (as in
   # cover_audio; add_vocals is the exception — the field is required there).
   def submit(title:, lyrics:, tags:, negative_tags: '', instrumental: false, model: nil)
-    body = { customMode: true, prompt: lyrics, style: tags, title: title,
+    body = { customMode: true, style: tags, title: title,
              model: resolve_model(model), instrumental: instrumental,
              callBackUrl: 'https://example.com/noop' }
+    body[:prompt] = lyrics unless instrumental
     body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
     post_for_task_id('/api/v1/generate', **body)
   end

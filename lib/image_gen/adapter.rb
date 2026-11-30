@@ -2,8 +2,7 @@ require_relative 'prompt_templates'
 
 module ImageGen
   # Base class for image-generation backends. Concrete adapters own API client
-  # logic; all inherit the shared comedy-first prompt templates so model
-  # switching cannot silently restore conservative/boilerplate enrichment.
+  # logic; all inherit the shared image prompt templates.
   class Adapter
     # Submit a generation/edit job. Returns external task_id String.
     # input_images: array of { data: <base64 string, no data-URI prefix>,

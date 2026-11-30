@@ -199,6 +199,81 @@ class GenerateImageToolTest < BotTest
     assert_operator snapshot.bytesize, :<=, 100
   end
 
+  def test_drawing_snapshot_preserves_reply_target
+    ctx = { chat_id: CHAT, user: @user, user_initiated: true, request_text: 'нарисуй',
+            reply_to_message_id: 41, image_prompt_context: '[{"id":41,"msg":"Китайские гребешки"}]' }
+    @tool.handler.call({ 'prompt' => 'нарисуй' }, ctx)
+
+    assert_equal 41, last_params['prompt_reply_to_message_id']
+    assert_equal 'Китайские гребешки', JSON.parse(last_params['prompt_context']).first['msg']
+  end
+
+  def test_title_edit_infers_one_recent_generated_image_from_same_topic
+    source = add_generated_image(40, thread_id: 71)
+    add_generated_image(41, thread_id: 99)
+    ctx = { chat_id: CHAT, user: @user, user_initiated: true, forum_thread_id: 71, message_id: 90,
+            request_text: 'Поменяй заголовок на «BELLABROVA BALKAN TOUR 2026»' }
+
+    result = @tool.handler.call({ 'prompt' => 'новый плакат' }, ctx)
+
+    assert_equal 'queued', result.action_status
+    assert_equal true, last_params['edit_intended']
+    assert_equal [source.message_id], last_params['source_message_ids']
+  end
+
+  def test_title_edit_with_several_recent_images_asks_for_a_source_without_enqueuing
+    add_generated_image(40, thread_id: 71)
+    add_generated_image(41, thread_id: 71)
+    ctx = { chat_id: CHAT, user: @user, user_initiated: true, forum_thread_id: 71,
+            request_text: 'Поменяй текст на «НОВЫЙ ЗАГОЛОВОК»' }
+
+    result = @tool.handler.call({ 'prompt' => 'новый плакат' }, ctx)
+
+    assert_equal 'failed', result.action_status
+    assert_match(/Ответь на фото/, result.user_text)
+    assert_equal 0, BackgroundTask.where(chat_id: CHAT, status: 'pending').count
+  end
+
+  def test_title_edit_prefers_explicit_reply_to_implicit_recent_image
+    add_generated_image(41, thread_id: 71)
+    Message.create!(chat_id: CHAT, message_thread_id: 71, message_id: 40, role: 'user',
+                    attachment_photo_file_id: 'explicit-source')
+    ctx = { chat_id: CHAT, user: @user, user_initiated: true, forum_thread_id: 71,
+            reply_to_message_id: 40, request_text: 'Замени надпись на «НОВЫЙ ЗАГОЛОВОК»' }
+
+    result = @tool.handler.call({ 'prompt' => 'замени' }, ctx)
+
+    assert_equal 'queued', result.action_status
+    assert_equal [40], last_params['source_message_ids']
+  end
+
+  def test_title_edit_does_not_infer_another_requesters_image_or_override_a_text_reply
+    add_generated_image(40, thread_id: 71)
+    request = 'Change the title to Summer Interlude'
+    ctx = { chat_id: CHAT, user: OpenStruct.new(uid: 123, role: 'member'),
+            user_initiated: true, forum_thread_id: 71, request_text: request }
+    assert_equal 'failed', @tool.handler.call({ 'prompt' => request }, ctx).action_status
+
+    Message.create!(chat_id: CHAT, message_thread_id: 71, message_id: 41, role: 'bot', body: 'First draft')
+    ctx = ctx.merge(user: @user, reply_to_message_id: 41)
+    assert_equal 'failed', @tool.handler.call({ 'prompt' => request }, ctx).action_status
+    assert_equal 0, BackgroundTask.where(chat_id: CHAT, status: 'pending').count
+  end
+
+  def test_new_poster_with_additional_element_remains_text_to_image
+    ctx = { chat_id: CHAT, user: @user, user_initiated: true,
+            request_text: 'Нарисуй афишу и добавь красный фон' }
+    assert_equal 'queued', @tool.handler.call({}, ctx).action_status
+    assert_equal false, last_params['edit_intended']
+  end
+
+  def add_generated_image(message_id, thread_id:)
+    task = BackgroundTask.create!(chat_id: CHAT, task_type: 'image_generate', status: 'done',
+                                  params: { origin_user_id: @user.uid }.to_json)
+    Message.create!(chat_id: CHAT, message_thread_id: thread_id, message_id: message_id, role: 'bot',
+                    attachment_photo_file_id: "generated-#{message_id}", bg_task_external_id: "image-task:#{task.id}")
+  end
+
   def test_rate_limit_retains_original_directive
     ctx = { chat_id: CHAT, user: @user, user_initiated: true, request_text: 'Нарисуй «#42»!' }
     RateLimiter.stub(:exceeded?, true) do
