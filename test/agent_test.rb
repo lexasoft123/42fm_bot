@@ -688,8 +688,40 @@ class RunnerTest < BotTest
 
     reply = build_runner(text: 'Погугли режим работы Прадо и скажи гороскоп для Тельца', user: @user, message_id: 89).run
     assert_includes reply, 'Телец, сегодня хороший день для прогулки.'
-    assert_includes reply, 'Часть других действий не запускалась вместе с поиском.'
+    refute_includes reply, 'Часть других действий не запускалась вместе с поиском.'
     assert BackgroundTask.exists?(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_brave_acknowledgement_omits_a_skipped_internal_memory_tool
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'chat memory', handler: ->(*) { flunk 'executed a deferred tool' })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'memory', name: 'knowledge_search', input: { 'query' => 'Александр Пушкин' } },
+      { id: 'search', name: 'google_search', input: { 'query' => 'Александр Пушкин', 'media_type' => 'text' } }
+    ]))
+
+    reply = build_runner(text: 'Загугли кто такой Александр Пушкин', user: @user, message_id: 90).run
+
+    task = BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE)
+    assert_equal 'Александр Пушкин', task.params_hash['query']
+    assert_equal "Поиск поставлен в очередь (задача ##{task.id}).", reply
+  end
+
+  def test_brave_acknowledgement_reports_a_deferred_explicit_separate_action
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'set_rule', description: 'set chat rule', handler: ->(*) { flunk 'executed a deferred tool' })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'search', name: 'google_search', input: { 'query' => 'расписание Прадо', 'media_type' => 'text' } },
+      { id: 'rule', name: 'set_rule', input: { 'text' => 'По пятницам обсуждаем музыку' } }
+    ]))
+
+    request = 'Погугли расписание Прадо и установи правило чата: по пятницам обсуждаем музыку'
+    reply = build_runner(text: request, user: @user, message_id: 91).run
+
+    assert BackgroundTask.exists?(task_type: WebSearch::TASK_TYPE)
+    assert_includes reply, 'Часть других действий не запускалась вместе с поиском.'
   end
 
   def test_brave_defers_prose_based_on_search_results_without_repeating_model_output
@@ -3660,6 +3692,31 @@ class GptChatExecuteTest < BotTest
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 
+  def test_production_google_request_about_our_nanoded_stays_in_chat_without_a_prior_mention
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'chat memory', handler: ->(*) { flunk 'the local lookup already loaded the facts' })
+    fact = 'Нанодед — участник чата, который ведёт рубрику про старые синтезаторы.'
+    Knowledge.create!(chat_id: 100, topic: 'Нанодед и синтезаторы', content: fact)
+    ['', ',', ':'].each_with_index do |punctuation, index|
+      FakeGptMaster.reset!
+      FakeGptMaster.enqueue(
+        anthropic_multi_tool([
+          { id: 'memory', name: 'knowledge_search', input: { 'query' => 'нанодед nanoded кто такой' } },
+          { id: 'search', name: 'google_search', input: { 'query' => 'нанодед', 'media_type' => 'text' } }
+        ]),
+        anthropic_text('По фактам чата, Нанодед ведёт рубрику про старые синтезаторы.')
+      )
+
+      result = execute_lookup("бот загугли#{punctuation} кто такой наш нанодед", message_id: 11 + index)
+
+      assert_equal 'По фактам чата, Нанодед ведёт рубрику про старые синтезаторы.', result.payload
+      assert_includes FakeGptMaster.calls.first[:messages].first[:content], fact
+      assert_empty FakeGptMaster.calls.first[:tools]
+    end
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
   def test_implicit_nickname_lookup_needs_a_same_topic_mention_and_live_chat_memory
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     register_search_for_lookup_test
@@ -3732,7 +3789,9 @@ class GptChatExecuteTest < BotTest
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     register_search_for_lookup_test
 
-    requests = ['поищи новости NASA и найди прапора из фактов', 'поищи про прапора из фактов и погугли новости NASA']
+    requests = ['поищи новости NASA и найди прапора из фактов', 'поищи про прапора из фактов и погугли новости NASA',
+                'загугли кто такой наш нанодед, а потом найди расписание Прадо',
+                'загугли кто такой наш нанодед и потом найди расписание Прадо']
     requests.each do |request|
       result = execute_lookup("бот #{request}")
       assert_includes result.payload, 'отдельный запрос для интернета'

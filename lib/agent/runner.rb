@@ -60,6 +60,9 @@ module Agent
     SEARCH_INDEPENDENT_READ_TOOLS = %w[radio_current_track radio_queue radio_listeners radio_history radio_meta task_status].freeze
     SEARCH_COMPANION_OUTPUT_TOOLS = (SEARCH_INDEPENDENT_READ_TOOLS + %w[radio_search radio_request radio_remove weather horoscope get_random_phrase]).freeze
     SEARCH_COMPANION_ACTION_TOOLS = %w[generate_image make_award compose_song add_vocals cover_audio cover_art convert_to_wav separate_vocals cancel_task].freeze
+    SEARCH_CONTEXT_TOOLS = %w[load_messages knowledge_search fetch_page].freeze
+    SEARCH_ACTION_CONNECTOR = /(?:(?:и|а)\s+)?(?:потом|затем)|и|(?:and\s+)?then|and/i
+    SEARCH_SEPARATE_ACTION = /(?:#{SEARCH_FOLLOWUP_ACTION}|(?:установи|добавь|запомни|забудь|сохрани|сними|переозвучь|отдели|конвертируй|set|save|remember|forget|add|revoke|convert)(?![[:alpha:]]))/i
     SEARCH_COMPANION_LIMIT = 5
     SEARCH_COMPANION_MAX_CHARS = 600
     SEARCH_KIND_BY_MEDIA = { 'text' => :web, 'photo' => :photo, 'gif' => :gif }.freeze
@@ -836,7 +839,7 @@ module Agent
       end
       if name != 'google_search' && queued_search_enabled? && @queued_search_tool_seen &&
          (!search_companion_tool?(name) || @search_companion_outputs.size >= SEARCH_COMPANION_LIMIT)
-        @search_companion_deferred = true
+        @search_companion_deferred ||= !SEARCH_CONTEXT_TOOLS.include?(name) && separate_search_action_requested?
         return 'Это действие не запускалось вместе с веб-поиском.'
       end
 
@@ -1119,7 +1122,7 @@ module Agent
       return unless @user_initiated && !@local_chat_lookup
 
       original = @text.to_s
-      prose = original.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"|“[^”]*”|^\s*>[^\n]*/m) { |quoted| ' ' * quoted.length }
+      prose = search_request_prose
       search = prose.match(EXPLICIT_WEB_SEARCH)
       search ||= prose.match(SEARCH_REQUEST) if @queued_search_tool_seen || photo_lookup_requested?
       return unless search
@@ -1133,6 +1136,14 @@ module Agent
       return unless followup
 
       original[search.begin(0)...(search.end(0) + followup.begin(:start))].strip.sub(/[,;]\z/, '').strip
+    end
+
+    def separate_search_action_requested?
+      search_request_prose.match?(/(?:[,;.!?\n]\s*(?:#{SEARCH_ACTION_CONNECTOR}\s+)?|\s+#{SEARCH_ACTION_CONNECTOR}\s+)#{SEARCH_SEPARATE_ACTION}/i)
+    end
+
+    def search_request_prose
+      @text.to_s.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"|“[^”]*”|^\s*>[^\n]*/m) { |quoted| ' ' * quoted.length }
     end
 
     def record_search_companion(name, result, output)
