@@ -10,8 +10,9 @@ module Commands
     def get_chat_context
       # Telegram also assigns message_thread_id to reply roots in ordinary
       # supergroups. Only a confirmed forum chat turns it into a topic scope.
-      thread_id = message.message_thread_id if AudioAttachment.forum?(message)
-      super(chat_id, thread_id: thread_id)
+      forum_chat = AudioAttachment.forum?(message)
+      thread_id = message.message_thread_id if forum_chat
+      super(chat_id, thread_id: thread_id, forum_chat: forum_chat)
     end
 
     def get_relevant_knowledge(query)

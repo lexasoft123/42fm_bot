@@ -25,11 +25,10 @@ Agent::ToolRegistry.register(
     params = { request: request, user_uid: ctx[:user]&.uid,
                award: true, recipient: args['recipient'] }
     params[:forum_thread_id] = ctx[:forum_thread_id] if ctx[:forum_thread_id]
-    task = BackgroundTask.create!(
+    task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'image_generate',
-      chat_id: ctx[:chat_id],
       max_attempts: 60,
-      params: params.to_json
+      params: params
     )
     Agent::ToolResult.action(
       status: :queued, action: 'generate_image', task_id: task.id,

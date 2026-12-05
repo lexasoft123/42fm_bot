@@ -11,19 +11,73 @@ end
 require_relative '../lib/gogolmogol'
 
 class GogolmogolTest < BotTest
-  # Capture opts that get_search forwards into the gem.
+  def google_response(items: [], status: 200, error: nil)
+    payload = error ? { 'error' => error } : { 'items' => items }
+    OpenStruct.new(code: status, parsed_response: payload)
+  end
+
   def with_captured_opts
     captured = nil
-    GoogleCustomSearchApi.singleton_class.send(:alias_method, :__search, :search)
-    GoogleCustomSearchApi.singleton_class.send(:define_method, :search) { |q, o|
-      captured = { query: q, opts: o }
-      OpenStruct.new('error' => nil, 'items' => [], :items => [])
-    }
-    yield
+    get = ->(url, **options) do
+      assert_equal Gogolmogol::SEARCH_URL, url
+      captured = { query: options[:query][:q], opts: options[:query] }
+      google_response
+    end
+    HTTParty.stub(:get, get) { yield }
     captured
-  ensure
-    GoogleCustomSearchApi.singleton_class.send(:alias_method, :search, :__search)
-    GoogleCustomSearchApi.singleton_class.send(:remove_method, :__search)
+  end
+
+  def test_api_logs_http_status_and_reason_before_rotating_to_a_working_key
+    attempted = []
+    logged = []
+    instance = Gogolmogol.new('private search')
+    instance.instance_variable_set(:@access_idx, [0, 0])
+    responses = [
+      google_response(status: 403, error: {
+        'errors' => [{ 'reason' => 'dailyLimitExceeded' }],
+        'message' => 'raw upstream message with secret=key-123'
+      }),
+      google_response(items: [{ 'title' => 'Result', 'link' => 'https://example.com' }])
+    ]
+    LOGGER.stub(:warn, ->(message) { logged << message }) do
+      HTTParty.stub(:get, ->(_url, **options) {
+        attempted << options
+        responses.shift
+      }) do
+        assert_equal [{ title: 'Result', link: 'https://example.com', snippet: '' }], instance.search_results
+      end
+    end
+
+    assert_equal 2, attempted.size
+    assert_operator attempted.first[:timeout], :<=, Gogolmogol::SEARCH_TIMEOUT
+    assert_operator attempted.last[:timeout], :<=, attempted.first[:timeout]
+    assert_match(/media=text attempt=1 http_status=403 took=\d+ms reason=dailyLimitExceeded/, logged.fetch(0))
+    refute_match(/key-123|private search/, logged.join)
+  end
+
+  def test_all_api_errors_are_distinct_from_a_successful_empty_search
+    instance = Gogolmogol.new('test')
+    instance.instance_variable_set(:@access_idx, [0])
+    logger = []
+    response = OpenStruct.new(code: 502, parsed_response: 'Bad Gateway, sensitive response body')
+    LOGGER.stub(:warn, ->(message) { logger << message }) do
+      HTTParty.stub(:get, response) do
+        error = assert_raises(Gogolmogol::SearchError) { instance.search_results }
+        refute_includes error.message, 'sensitive response body'
+      end
+    end
+    assert_match(/http_status=502.+reason=unknown/, logger.fetch(0))
+    refute_includes logger.join, 'sensitive response body'
+    HTTParty.stub(:get, google_response) { assert_empty instance.search_results }
+  end
+
+  def test_backend_outage_does_not_repeat_the_request_on_all_keys
+    instance = Gogolmogol.new('test')
+    instance.instance_variable_set(:@access_idx, [0, 0, 0])
+    attempted = 0
+    upstream = ->(*) { attempted += 1; google_response(status: 503) }
+    HTTParty.stub(:get, upstream) { assert_raises(Gogolmogol::SearchError) { instance.search_results } }
+    assert_equal 1, attempted
   end
 
   def test_media_type_photo_sets_searchType_image_no_fileType
@@ -66,20 +120,16 @@ class GogolmogolTest < BotTest
 
   def test_download_results_returns_tempfiles_for_successful_links
     items = [
-      OpenStruct.new(title: 'a', link: 'http://example.com/a.jpg', snippet: ''),
-      OpenStruct.new(title: 'b', link: 'http://example.com/b.jpg', snippet: ''),
-      OpenStruct.new(title: 'c', link: 'http://example.com/c.jpg', snippet: '')
+      { 'title' => 'a', 'link' => 'http://example.com/a.jpg', 'snippet' => '' },
+      { 'title' => 'b', 'link' => 'http://example.com/b.jpg', 'snippet' => '' },
+      { 'title' => 'c', 'link' => 'http://example.com/c.jpg', 'snippet' => '' }
     ]
-    GoogleCustomSearchApi.singleton_class.send(:alias_method, :__search, :search)
-    GoogleCustomSearchApi.singleton_class.send(:define_method, :search) { |_q, _o|
-      OpenStruct.new('error' => nil, 'items' => items, :items => items)
-    }
     RestClient::Request.singleton_class.send(:alias_method, :__execute, :execute)
     RestClient::Request.singleton_class.send(:define_method, :execute) { |_opts|
       OpenStruct.new(headers: { content_type: 'image/jpeg' }, body: 'FAKE_JPEG_BYTES')
     }
 
-    results = Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 3)
+    results = HTTParty.stub(:get, google_response(items: items)) { Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 3) }
 
     assert_equal 3, results.size
     results.each do |r|
@@ -90,8 +140,6 @@ class GogolmogolTest < BotTest
       r[:tmp].close; r[:tmp].unlink
     end
   ensure
-    GoogleCustomSearchApi.singleton_class.send(:alias_method, :search, :__search)
-    GoogleCustomSearchApi.singleton_class.send(:remove_method, :__search)
     RestClient::Request.singleton_class.send(:alias_method, :execute, :__execute)
     RestClient::Request.singleton_class.send(:remove_method, :__execute)
   end
@@ -100,60 +148,48 @@ class GogolmogolTest < BotTest
   # Recorded fetches must be empty for every blocked scheme/host.
   def test_download_results_blocks_unsafe_schemes_and_private_hosts
     items = [
-      OpenStruct.new(title: 'ok',          link: 'https://example.com/ok.jpg',                snippet: ''),
-      OpenStruct.new(title: 'file',        link: 'file:///etc/passwd',                        snippet: ''),
-      OpenStruct.new(title: 'localhost',   link: 'http://localhost/admin',                    snippet: ''),
-      OpenStruct.new(title: 'loopback',    link: 'http://127.0.0.1/x.jpg',                    snippet: ''),
-      OpenStruct.new(title: 'private',     link: 'http://10.0.0.5/x.jpg',                     snippet: ''),
-      OpenStruct.new(title: 'linklocal',   link: 'http://169.254.169.254/latest/meta-data',   snippet: '')
+      { 'title' => 'ok',          'link' => 'https://example.com/ok.jpg',                'snippet' => '' },
+      { 'title' => 'file',        'link' => 'file:///etc/passwd',                        'snippet' => '' },
+      { 'title' => 'localhost',   'link' => 'http://localhost/admin',                    'snippet' => '' },
+      { 'title' => 'loopback',    'link' => 'http://127.0.0.1/x.jpg',                    'snippet' => '' },
+      { 'title' => 'private',     'link' => 'http://10.0.0.5/x.jpg',                     'snippet' => '' },
+      { 'title' => 'linklocal',   'link' => 'http://169.254.169.254/latest/meta-data',   'snippet' => '' }
     ]
     fetched_urls = []
-    GoogleCustomSearchApi.singleton_class.send(:alias_method, :__search, :search)
-    GoogleCustomSearchApi.singleton_class.send(:define_method, :search) { |_q, _o|
-      OpenStruct.new('error' => nil, 'items' => items, :items => items)
-    }
     RestClient::Request.singleton_class.send(:alias_method, :__execute, :execute)
     RestClient::Request.singleton_class.send(:define_method, :execute) { |opts|
       fetched_urls << opts[:url]
       OpenStruct.new(headers: { content_type: 'image/jpeg' }, body: 'OK')
     }
 
-    results = Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 6)
+    results = HTTParty.stub(:get, google_response(items: items)) { Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 6) }
 
     assert_equal ['https://example.com/ok.jpg'], fetched_urls,
                  'only the public https URL must reach RestClient'
     assert_equal 1, results.size
     results.each { |r| r[:tmp].close; r[:tmp].unlink }
   ensure
-    GoogleCustomSearchApi.singleton_class.send(:alias_method, :search, :__search)
-    GoogleCustomSearchApi.singleton_class.send(:remove_method, :__search)
     RestClient::Request.singleton_class.send(:alias_method, :execute, :__execute)
     RestClient::Request.singleton_class.send(:remove_method, :__execute)
   end
 
   def test_download_results_drops_failed_links
     items = [
-      OpenStruct.new(title: 'ok',    link: 'http://example.com/ok.jpg',    snippet: ''),
-      OpenStruct.new(title: 'fail',  link: 'http://example.com/fail.jpg',  snippet: ''),
-      OpenStruct.new(title: 'ok2',   link: 'http://example.com/ok2.jpg',   snippet: '')
+      { 'title' => 'ok',    'link' => 'http://example.com/ok.jpg',    'snippet' => '' },
+      { 'title' => 'fail',  'link' => 'http://example.com/fail.jpg',  'snippet' => '' },
+      { 'title' => 'ok2',   'link' => 'http://example.com/ok2.jpg',   'snippet' => '' }
     ]
-    GoogleCustomSearchApi.singleton_class.send(:alias_method, :__search, :search)
-    GoogleCustomSearchApi.singleton_class.send(:define_method, :search) { |_q, _o|
-      OpenStruct.new('error' => nil, 'items' => items, :items => items)
-    }
     RestClient::Request.singleton_class.send(:alias_method, :__execute, :execute)
     RestClient::Request.singleton_class.send(:define_method, :execute) { |opts|
       raise 'boom 403' if opts[:url] == 'http://example.com/fail.jpg'
       OpenStruct.new(headers: { content_type: 'image/jpeg' }, body: 'OK')
     }
 
-    results = Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 3)
+    results = HTTParty.stub(:get, google_response(items: items)) { Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 3) }
     assert_equal 2, results.size, 'failed link must be filtered out'
     refute results.any? { |r| r[:link] == 'http://example.com/fail.jpg' }
     results.each { |r| r[:tmp].close; r[:tmp].unlink }
   ensure
-    GoogleCustomSearchApi.singleton_class.send(:alias_method, :search, :__search)
-    GoogleCustomSearchApi.singleton_class.send(:remove_method, :__search)
     RestClient::Request.singleton_class.send(:alias_method, :execute, :__execute)
     RestClient::Request.singleton_class.send(:remove_method, :__execute)
   end

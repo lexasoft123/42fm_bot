@@ -52,8 +52,8 @@ class ModelSettingsTest < BotTest
   def test_agent_prompt_prioritizes_truth_and_admits_uncertainty
     prompt = @settings.dig('chat_gpt', 'agent_prompt')
 
-    assert_includes prompt, 'Сначала дай правильный и полезный ответ или выполни действие'
-    assert_includes prompt, 'никогда не ценой фактов, намерения пользователя или правдивого статуса действия'
+    assert_includes prompt, 'Сначала определи точную просьбу'
+    assert_includes prompt, 'Сравнение, причину или прежнее состояние добавляй только при наличии в тексте'
     assert_includes prompt, 'Если не уверен — прямо скажи, что именно неизвестно'
     assert_includes prompt, 'Не выдумывай факты, источники, причины ошибок, задержек или поведения сервисов'
     assert_includes prompt, 'проверь утверждение и явно исправь ошибку'
@@ -63,10 +63,10 @@ class ModelSettingsTest < BotTest
   def test_agent_prompt_defaults_to_concise_non_repetitive_humor
     prompt = @settings.dig('chat_gpt', 'agent_prompt')
 
-    assert_includes prompt, 'одну точную шутку или контекстную нелепость'
-    assert_includes prompt, 'Не пересказывай всех участников'
+    assert_includes prompt, 'одна точная контекстная нелепость'
+    assert_includes prompt, 'В переводе, пересказе, квитанции и сообщении об ошибке пиши прямо'
     assert_includes prompt, '1–3 предложения и примерно до 500 символов'
-    assert_includes prompt, 'не используй «в печь/печь», «выползет сам», «Дзен постигнут» и ритуальное ✌️'
+    assert_includes prompt, 'Избегай повторяющихся фраз'
   end
 
   def test_agent_prompt_limits_phrase_tool_to_explicit_requests
@@ -84,12 +84,12 @@ class ModelSettingsTest < BotTest
   def test_agent_prompt_has_bounded_fact_search_policy
     prompt = @settings.dig('chat_gpt', 'agent_prompt')
 
-    assert_includes prompt, 'Google-поиск обязателен для актуальных/изменчивых фактов'
-    assert_includes prompt, 'нишевых фактических утверждений, медицины и других вопросов с высокой ценой ошибки'
-    assert_includes prompt, 'когда пользователь явно просит найти, проверить или погуглить'
-    assert_includes prompt, 'В остальных случаях отвечай напрямую без поиска'
-    assert_includes prompt, 'не больше одного исходного поискового запроса и одной осмысленной переформулировки'
-    assert_includes prompt, 'честно обозначь неопределённость'
+    assert_includes prompt, 'Для явной просьбы исследовать интернет, актуального факта, медицины'
+    assert_includes prompt, 'вызови google_search с предметом и вопросом'
+    assert_includes prompt, 'Для частного разговора проверь историю чата'
+    assert_includes prompt, 'Веб-задача выполняет эту проверку сама'
+    assert_includes prompt, 'одного поиска и одной уточнённой попытки'
+    assert_includes prompt, 'Если проверенных сведений нет, не подставляй оценки из памяти'
   end
 
   def test_agent_prompt_preserves_translation_contract
@@ -99,12 +99,12 @@ class ModelSettingsTest < BotTest
     assert_includes prompt, 'для перевода отдавай ТОЛЬКО результат'
   end
 
-  def test_agent_prompt_does_not_make_chat_model_an_image_policy_gate
+  def test_agent_prompt_preserves_supported_creative_intent_and_provider_outcomes
     prompt = @settings.dig('chat_gpt', 'agent_prompt')
 
-    assert_includes prompt, 'Ты не являешься модератором image generator'
-    assert_includes prompt, 'не отказывайся вызывать generate_image'
-    assert_includes prompt, 'не смягчай намерение пользователя'
-    assert_includes prompt, 'не сохраняй такой запрет через remember'
+    assert_includes prompt, 'Сохраняй смысл и тон поддерживаемых творческих запросов'
+    assert_includes prompt, 'Для поддерживаемой просьбы нарисовать вызови generate_image'
+    assert_includes prompt, 'сообщи известный этап и только подтверждённую причину'
+    assert_includes prompt, 'Результат одной попытки действует для этой попытки'
   end
 end

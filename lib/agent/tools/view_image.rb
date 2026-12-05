@@ -22,7 +22,7 @@ Agent::ToolRegistry.register(
 
     mid = args['message_id'].to_i
     scope = Message.where(chat_id: ctx[:chat_id], message_id: mid)
-    scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_thread_id]
+    scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_chat] || ctx[:forum_thread_id]
     file_id = scope.pick(:attachment_photo_file_id)
     next "В сообщении #{mid} нет сохранённой картинки (либо сообщение не найдено, либо оно отправлено до того, как бот начал сохранять фото)." unless file_id
 

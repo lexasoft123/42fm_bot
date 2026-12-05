@@ -88,6 +88,7 @@ class MessageResponder
     return if message.edit_date
     return if stale_after_restart?
     return if already_saved && already_answered?
+    return if acknowledge_replayed_media
     return if maybe_handle_admin_input
     process_voice_message if message.voice && !super_admin_awaiting_input?
 
@@ -153,9 +154,10 @@ class MessageResponder
     false
   end
 
-  # A re-delivered message is skipped only if the bot already replied to it.
+  # A re-delivered message with an existing bot reply is skipped.
   # A turn killed mid-flight by the restart has its user row but no reply —
-  # it is dispatched again (stale_after_restart? still drops old ones).
+  # it can be dispatched again (stale_after_restart? still drops old ones).
+  # A committed paid media task has its own recovery path.
   # Replies without reply_to_message_id (plain command output) can't be
   # matched, so such a command may answer twice after a restart.
   def already_answered?
@@ -166,6 +168,20 @@ class MessageResponder
     raise unless db_locked?(e)
     LOGGER.error "[chat=#{@chat_id}] #{self.class.name}#already_answered? db_locked, dispatching: #{e.message}"
     false
+  end
+
+  def acknowledge_replayed_media
+    return false unless message.message_id.is_a?(Integer) && message.message_id.positive?
+
+    since = Time.at(message.date.to_i) - 60
+    tasks = BackgroundTask.agent_media_for_message(@chat_id, message.message_id)
+                          .where('created_at >= ?', since).pluck(:id)
+    return false if tasks.empty?
+
+    receipt = tasks.map { |task_id| "##{task_id}" }.join(', ')
+    deliver(CommandResult.text("Для этого запроса уже созданы задачи #{receipt}.",
+                               reply_to_message_id: message.message_id))
+    true
   end
 
   # SQLite "database is locked". The sqlite3 adapter raises it as a plain
@@ -232,11 +248,13 @@ class MessageResponder
     case result.type
     when :text
       return if result.payload.to_s.strip.empty?
-      sent_id = MessageSender.new(
+      sender = MessageSender.new(
         bot: @bot, chat: message.chat, text: result.payload,
         reply_to_message_id: result.meta[:reply_to_message_id],
         message_thread_id: @message.message_thread_id
-      ).send
+      )
+      sent_id = sender.send
+      raise sender.delivery_error if sender.delivery_error
       if sent_id
         Message.create(
           role: 'bot', chat_id: @chat_id, body: result.payload,
@@ -276,10 +294,13 @@ class MessageResponder
     when :none    then nil
     end
   rescue => e
-    LOGGER.error "[chat=#{@chat_id}] #{self.class.name}#deliver(#{result.type}): #{e.class}: #{e.message}\n\t#{e.backtrace&.first(5)&.join("\n\t")}"
+    error_message = Agent::ErrorReporter.sanitize(e.message)
+    LOGGER.error "[chat=#{@chat_id}] #{self.class.name}#deliver(#{result.type}): #{e.class}: #{error_message}\n\t#{e.backtrace&.first(5)&.join("\n\t")}"
+    stage = sent_id ? 'persist' : 'deliver'
     Agent::ErrorReporter.report(
-      chat_id: @chat_id, source: "message_responder.deliver.#{result.type}", error: e
-    ) if defined?(Agent::ErrorReporter)
+      chat_id: @chat_id, source: "message_responder.#{stage}.#{result.type}", error: e,
+      forum_thread_id: @message.message_thread_id
+    )
   end
 
   def save_message

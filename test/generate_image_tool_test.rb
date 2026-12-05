@@ -274,14 +274,16 @@ class GenerateImageToolTest < BotTest
                     attachment_photo_file_id: "generated-#{message_id}", bg_task_external_id: "image-task:#{task.id}")
   end
 
-  def test_rate_limit_retains_original_directive
+  def test_rate_limit_requires_an_explicit_retry_for_new_images
     ctx = { chat_id: CHAT, user: @user, user_initiated: true, request_text: 'Нарисуй «#42»!' }
     RateLimiter.stub(:exceeded?, true) do
       RateLimiter.stub(:minutes_until_free, 5) do
         RateLimiter.stub(:reply, 'лимит') do
           result = @tool.handler.call({ 'prompt' => 'смягчённый запрос' }, ctx)
-          assert_includes result.deferred_intent, 'Нарисуй «#42»!'
-          refute_includes result.deferred_intent, 'смягчённый'
+          refute result.deferred?
+          assert_equal 'failed', result.action_status
+          assert_includes result.user_text, 'Повтори запрос через 5 мин'
+          assert_empty BackgroundTask.where(chat_id: CHAT, task_type: 'image_generate')
         end
       end
     end

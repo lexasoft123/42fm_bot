@@ -8,6 +8,7 @@
 .claude
 .env
 .env.example
+config/settings.yml*
 
 # Runtime state — bind-mounted at runtime, doesn't belong in the image
 db

@@ -1,4 +1,6 @@
 module ChatContext
+  PROOF_FOLLOWUP = /\A\s*(?:пруфани|поищи источники|дай (?:пруфы|источники|ссылки)|подтверди это|погугли|загугли|иди гугли|prove it|find sources|check the sources)[.!?\s]*\z/i
+  EXPLICIT_SOURCE_REQUEST = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:перескажи|суммируй|кратко\s+объясни|объясни|summarize|explain)(?:\s+(?:следующее|этот текст|этот документ|this(?:\s+text)?))?\s*[:\n]\s*\S/i
   SELECT_COLS = 'messages.id, messages.message_id, messages.reply_to_message_id, ' \
                 'messages.message_thread_id, messages.forwarded, messages.edited_at, ' \
                 'messages.role, messages.body, messages.attachment_file_id, ' \
@@ -7,13 +9,14 @@ module ChatContext
                 'messages.attachment_photo_file_id, ' \
                 'users.uid, users.name, users.first_name, users.last_name'.freeze
 
-  def get_chat_context(chat_id, thread_id: nil)
+  def get_chat_context(chat_id, thread_id: nil, forum_chat: false)
     scope = Message.left_outer_joins(:user).select(ChatContext::SELECT_COLS).where(chat_id: chat_id)
     # Callers pass thread_id only after confirming that the live Telegram chat
     # is a forum. A nil value preserves the full-chat behavior needed by normal
     # groups, where Telegram may use message_thread_id for reply roots rather
-    # than forum topics.
-    scope = scope.where(message_thread_id: thread_id) if thread_id
+    # than forum topics. The General topic can also use nil.
+    scoped_topic = forum_chat || !thread_id.nil?
+    scope = scope.where(message_thread_id: thread_id) if scoped_topic
 
     rows = scope
       .order('messages.created_at DESC')
@@ -26,7 +29,7 @@ module ChatContext
 
     backfill_scope = Message.left_outer_joins(:user).select(ChatContext::SELECT_COLS)
       .where(chat_id: chat_id, message_id: missing)
-    backfill_scope = backfill_scope.where(message_thread_id: thread_id) if thread_id
+    backfill_scope = backfill_scope.where(message_thread_id: thread_id) if scoped_topic
     backfill = missing.empty? ? [] : backfill_scope.to_a
 
     (backfill + rows).map { |r| ChatContext.serialize_msg(r) }.to_json

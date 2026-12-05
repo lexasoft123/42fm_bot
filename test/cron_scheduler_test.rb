@@ -40,6 +40,20 @@ class CronSchedulerTest < BotTest
     assert_equal 1, BackgroundTask.where(chat_id: CHAT, task_type: 'agent_event').count
   end
 
+  def test_old_automatic_image_retries_are_retired_without_suppressing_other_intentions
+    legacy = Agent::Scratchpad.add(CHAT, category: 'intentions',
+                                   content: 'нарисовать через 4 мин: портрет', due_at: Time.now - 60)
+    remaining = Agent::Scratchpad.add(CHAT, category: 'intentions',
+                                      content: 'напомнить про эфир', due_at: Time.now - 60)
+
+    CronScheduler.tick
+
+    task = BackgroundTask.find_by!(chat_id: CHAT, task_type: 'agent_event')
+    assert_equal [remaining], task.params_hash['due_intent_ids']
+    refute_includes task.params_hash['summary'], legacy
+    assert_empty Agent::Scratchpad.due_intentions(CHAT)
+  end
+
   def test_tick_skips_chats_without_due
     Agent::Scratchpad.add(CHAT, category: 'intentions',
                           content: 'much later', due_at: Time.now + 3600)

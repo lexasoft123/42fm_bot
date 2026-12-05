@@ -56,6 +56,9 @@ TEST_FILES := \
 	test/pending_audio_request_test.rb \
 	test/gogolmogol_test.rb \
 	test/google_search_tool_test.rb \
+	test/web_search_provider_test.rb \
+	test/web_search_research_test.rb \
+	test/web_search_handler_test.rb \
 	test/radio_degradation_test.rb \
 	test/view_image_test.rb \
 	test/message_test.rb \
@@ -66,7 +69,8 @@ TEST_FILES := \
 	test/access_request_test.rb \
 	test/telegram_rich_client_test.rb \
 	test/message_sender_rich_test.rb \
-	test/gpt_chat_test.rb
+	test/gpt_chat_test.rb \
+	test/production_agent_quality_eval_test.rb
 
 test:
 	@for f in $(TEST_FILES); do \

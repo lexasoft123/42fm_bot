@@ -54,18 +54,27 @@ class ListenSupervisor
   # client. Its current offset and the completed startup work survive.
   def listen(bot)
     dispatching = false
-    bot.listen do |update|
-      dispatching = true
-      yield update
-      dispatching = false
-    end
-  rescue StandardError => e
-    raise if dispatching || !poll_retryable?(e)
+    fast_retry_at = 0
+    begin
+      bot.listen do |update|
+        dispatching = true
+        yield update
+        dispatching = false
+      end
+    rescue StandardError => e
+      raise if dispatching || !poll_retryable?(e)
 
-    delay = polling_delay(e)
-    @logger.warn "Telegram polling interrupted (#{e.class}); resuming offset=#{bot.options[:offset]} in #{delay}s"
-    sleep delay
-    retry
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      if now >= fast_retry_at && TaskDeliveryErrors.pre_send_connection_error?(e)
+        delay = 0
+        fast_retry_at = now + @retry_delay
+      else
+        delay = polling_delay(e)
+      end
+      @logger.warn "Telegram polling interrupted (#{e.class}); resuming offset=#{bot.options[:offset]} in #{delay}s"
+      sleep delay if delay.positive?
+      retry
+    end
   end
 
   private def poll_retryable?(error)

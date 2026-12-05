@@ -158,6 +158,34 @@ class GptMasterAnthropicUsageTest < BotTest
 end
 
 class GptMasterErrorReportingTest < BotTest
+  def test_search_call_keeps_queries_and_provider_echoes_out_of_debug_logs
+    before = GPT_LOGGER.messages.size
+    logs = []
+    client = GptMaster.new([{ role: 'user', content: 'search source content' }], setting: 'openai',
+                           debug_dump: false, report_errors: false)
+    LOGGER.stub(:error, ->(message) { logs << message }) do
+      HTTPartyStub.with_responses([
+        FakeResponse.new(503, { 'error' => { 'message' => 'search source content' } }),
+        FakeResponse.new(200, { 'choices' => [], 'echo' => 'search source content' })
+      ]) do
+        assert_equal :provider_error, client.call_with_outcome.status
+        assert_equal :invalid, client.call_with_outcome.status
+      end
+    end
+    assert_equal before, GPT_LOGGER.messages.size
+    assert_equal 2, logs.size
+    refute_includes logs.join, 'search source content'
+  end
+
+  def test_search_http_deadline_bounds_the_structured_call
+    client = GptMaster.new([{ role: 'user', content: 'x' }], setting: 'openai',
+                           timeout: 0.02, debug_dump: false, report_errors: false)
+    HTTParty.define_singleton_method(:post) { |*| Queue.new.pop }
+    assert_equal :transport_error, client.call_with_outcome.status
+  ensure
+    HTTParty.singleton_class.remove_method(:post)
+  end
+
   def test_non_200_response_enqueues_runtime_error_for_chat
     HTTPartyStub.with_response(FakeResponse.new(502, 'gateway failed')) do
       result = GptMaster.new([{ role: 'user', content: 'x' }], setting: 'openai',

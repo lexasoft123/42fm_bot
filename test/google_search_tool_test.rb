@@ -147,8 +147,10 @@ class GoogleSearchToolTest < BotTest
     @api = FakeApi.new(raise_on_send: RuntimeError.new('Bad Request: IMAGE_PROCESS_FAILED'))
     downloads = [{ tmp: make_tmp, mime: 'image/jpeg', link: 'http://example.com/a.jpg' },
                  { tmp: make_tmp, mime: 'image/jpeg', link: 'http://example.com/b.jpg' }]
+    fallback = []
     out = stub_gogolmogol(download: downloads) do
-      @tool.handler.call({ 'query' => 'cat', 'media_type' => 'photo' }, make_ctx)
+      @tool.handler.call({ 'query' => 'cat', 'media_type' => 'photo' },
+                         make_ctx.merge(record_search_fallback_links: ->(links) { fallback.concat(links) }))
     end
     assert_match(/status=failed/, out)
     assert_match(/sent_count=0/, out)
@@ -158,6 +160,7 @@ class GoogleSearchToolTest < BotTest
     assert_match(/Резервные URL \(это ссылки на медиа, которые НЕ были отправлены в чат\)/, out)
     assert_match(%r{http://example\.com/a\.jpg}, out)
     assert_match(%r{http://example\.com/b\.jpg}, out)
+    assert_equal downloads.map { |d| d[:link] }, fallback
     assert_empty Message.where(chat_id: CHAT, role: 'bot')
   end
 
@@ -177,7 +180,8 @@ class GoogleSearchToolTest < BotTest
       end
 
       out = stub_gogolmogol(download: downloads) do
-        @tool.handler.call({ 'query' => 'cat', 'media_type' => 'photo' }, make_ctx)
+        @tool.handler.call({ 'query' => 'cat', 'media_type' => 'photo' },
+                           make_ctx.merge(record_search_fallback_links: ->(_links) { flunk 'delivery was ambiguous' }))
       end
 
       assert_match(/status=sent_untracked/, out)

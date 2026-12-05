@@ -13,6 +13,19 @@ class ChatContextSerializeTest < BotTest
   end
   CHAT = -88
 
+  def test_forum_general_context_does_not_backfill_a_named_topic
+    Message.create!(chat_id: CHAT, message_id: 1, message_thread_id: 77, role: 'user', body: 'Named topic')
+    Message.create!(chat_id: CHAT, message_id: 2, reply_to_message_id: 1, role: 'user', body: 'General')
+    context = Object.new.extend(ChatContext)
+    defaults = { 'context_messages_size' => 10 }
+    Settings.define_singleton_method(:chat_gpt) { defaults } unless Settings.respond_to?(:chat_gpt)
+
+    Settings.stub(:chat_gpt, defaults) do
+      assert_equal [2], JSON.parse(context.get_chat_context(CHAT, forum_chat: true)).map { |row| row['id'] }
+      assert_equal [1, 2], JSON.parse(context.get_chat_context(CHAT)).map { |row| row['id'] }.sort
+    end
+  end
+
   # Minimal stub matching the shape serialize_msg expects from the
   # left-joined messages+users SELECT in get_chat_context. Avoids hitting
   # the DB schema at all — these tests are about the JSON shape, not

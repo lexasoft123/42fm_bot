@@ -39,6 +39,18 @@ class TelegramFileTest < Minitest::Test
     assert_nil TelegramFile.public_url(api, 'X')
   end
 
+  def test_get_file_recovers_from_a_transient_tls_handshake_failure
+    attempts = 0
+    api = FakeApi.new(lambda do |_|
+      attempts += 1
+      raise Faraday::SSLError, 'SSL_connect returned=1 state=error: unexpected eof' if attempts == 1
+      FileObj.new('photos/image.jpg')
+    end)
+
+    assert_match(%r{/photos/image\.jpg\z}, TelegramFile.public_url(api, 'PHOTO1'))
+    assert_equal 2, attempts
+  end
+
   def test_image_document_download_preserves_png_media_type
     png = "\x89PNG\r\n\x1a\n".b
     api = FakeApi.new(->(_) { FileObj.new('documents/generated.png') })

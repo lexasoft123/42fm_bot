@@ -44,6 +44,33 @@ module TaskDeliveryErrors
     code&.between?(400, 499) && code != 429
   end
 
+  def pre_send_connection_error?(error)
+    exception_chain(error).any? do |cause|
+      cause.is_a?(Net::OpenTimeout) ||
+        (defined?(SOCKSError) && cause.is_a?(SOCKSError)) ||
+        ((cause.is_a?(OpenSSL::SSL::SSLError) || cause.is_a?(Faraday::SSLError)) &&
+          cause.message.start_with?('SSL_connect '))
+    end
+  end
+
+  def telegram_markdown_rejection?(error)
+    exception_chain(error).any? do |cause|
+      telegram_error_code(cause) == 400 && cause.message.match?(/can't parse entities/i)
+    end
+  end
+
+  def with_connection_retry
+    retried = false
+    begin
+      yield
+    rescue StandardError => e
+      raise if retried || !pre_send_connection_error?(e)
+
+      retried = true
+      retry
+    end
+  end
+
   def structured_telegram_response?(error)
     exception_chain(error).any? { |candidate| telegram_response_error?(candidate) }
   end

@@ -19,6 +19,7 @@ module Agent
     # RULE_CONTENT_MAX + their own expiry.
     CATEGORIES = %w[intentions notes expectations rules].freeze
     EVICTABLE_CATEGORIES = %w[intentions notes expectations].freeze
+    LEGACY_IMAGE_RETRY = /\A\s*(?:на|до)рисовать через \d+ мин:/i
 
     MAX_RULES        = 20   # per-chat backstop (one-rule-per-citizen is primary)
     RULE_CONTENT_MAX = 200  # chars — rules render into every agent prompt

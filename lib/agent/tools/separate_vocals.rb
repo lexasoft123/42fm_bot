@@ -228,11 +228,10 @@ Agent::ToolRegistry.register(
     end
 
     PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
-    task = BackgroundTask.create!(
+    task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'suno_separate_vocals',
-      chat_id: ctx[:chat_id],
       max_attempts: 60,
-      params: params.to_json
+      params: params
     )
 
     title = source[:title].to_s.empty? ? 'трек' : "«#{source[:title]}»"

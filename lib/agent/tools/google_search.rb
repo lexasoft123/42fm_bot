@@ -1,3 +1,4 @@
+require 'uri'
 require_relative '../error_reporter'
 
 module Agent; module Tools; end; end
@@ -29,13 +30,7 @@ module Agent::Tools::GoogleSearch
   end
 
   def self.send_photo_group(downloads, api:, ctx:)
-    named  = downloads.each_with_index.map { |d, i| d.merge(name: "photo#{i}") }
-    params = { chat_id: ctx[:chat_id],
-               media: named.map { |d| { type: 'photo', media: "attach://#{d[:name]}" } }.to_json }
-    params[:message_thread_id] = ctx[:forum_thread_id] if ctx[:forum_thread_id]
-    named.each { |d| params[d[:name].to_sym] = Faraday::UploadIO.new(d[:tmp].path, d[:mime]) }
-
-    response = api.sendMediaGroup(**params)
+    response = send_photos(downloads, api: api, ctx: ctx)
     entries = media_group_entries(response, expected_count: downloads.size)
     if entries.empty?
       return delivery_result(
@@ -45,7 +40,8 @@ module Agent::Tools::GoogleSearch
       )
     end
     persisted = entries.count do |index, message|
-      persist_media_reply(chat_id: ctx[:chat_id], body: "[Google фото: #{downloads[index][:link]}]",
+      body = ctx[:persist_search_url] == false ? '[Поиск фото]' : "[Google фото: #{downloads[index][:link]}]"
+      persist_media_reply(chat_id: ctx[:chat_id], body: body,
                           response: message, message_thread_id: ctx[:forum_thread_id])
     end
     accepted = entries.size
@@ -55,10 +51,11 @@ module Agent::Tools::GoogleSearch
   rescue => e
     log_send_failure(e, ctx)
     if definite_telegram_rejection?(e)
+      links = record_fallback_links(downloads.map { |d| d[:link] }, ctx)
       delivery_result(status: 'failed', kind: :photo, requested: downloads.size,
                       accepted: 0, persisted: 0,
                       rejected: downloads.size, ambiguous: 0,
-                      detail: delivery_error_detail(e), links: downloads.map { |d| d[:link] })
+                      detail: delivery_error_detail(e), links: links)
     else
       delivery_result(
         status: 'sent_untracked', kind: :photo, requested: downloads.size,
@@ -67,6 +64,20 @@ module Agent::Tools::GoogleSearch
                 'доставка неизвестна, не отправляй медиа повторно автоматически'
       )
     end
+  end
+
+  def self.send_photos(downloads, api:, ctx:)
+    params = { chat_id: ctx[:chat_id] }
+    params[:message_thread_id] = ctx[:forum_thread_id] if ctx[:forum_thread_id]
+    if ctx[:single_photo] && downloads.one?
+      photo = downloads.first
+      return [api.sendPhoto(**params, photo: Faraday::UploadIO.new(photo[:tmp].path, photo[:mime]))]
+    end
+
+    named = downloads.each_with_index.map { |d, i| d.merge(name: "photo#{i}") }
+    params[:media] = named.map { |d| { type: 'photo', media: "attach://#{d[:name]}" } }.to_json
+    named.each { |d| params[d[:name].to_sym] = Faraday::UploadIO.new(d[:tmp].path, d[:mime]) }
+    api.sendMediaGroup(**params)
   end
 
   def self.send_animations(downloads, api:, ctx:)
@@ -85,8 +96,9 @@ module Agent::Tools::GoogleSearch
         response = api.sendAnimation(**params)
         if telegram_message?(response)
           accepted += 1
+          body = ctx[:persist_search_url] == false ? '[Поиск GIF]' : "[Google GIF: #{download[:link]}]"
           persisted += 1 if persist_media_reply(chat_id: ctx[:chat_id],
-                                                 body: "[Google GIF: #{download[:link]}]",
+                                                 body: body,
                                                  response: response,
                                                  message_thread_id: ctx[:forum_thread_id])
         else
@@ -109,9 +121,21 @@ module Agent::Tools::GoogleSearch
 
     status = delivery_status(requested: downloads.size, accepted: accepted, persisted: persisted,
                              ambiguous: ambiguous)
+    links = record_fallback_links(failed_links, ctx)
     delivery_result(status: status, kind: :gif, requested: downloads.size, accepted: accepted,
                     persisted: persisted, rejected: rejected, ambiguous: ambiguous,
-                    detail: errors.uniq.join('; '), links: failed_links)
+                    detail: errors.uniq.join('; '), links: links)
+  end
+
+  def self.record_fallback_links(links, ctx)
+    urls = links.filter_map do |link|
+      uri = URI.parse(link.to_s)
+      link if uri.is_a?(URI::HTTP) && uri.host && !uri.userinfo
+    rescue URI::InvalidURIError
+      nil
+    end.uniq
+    ctx[:record_search_fallback_links]&.call(urls) unless urls.empty?
+    urls
   end
 
   # Telegram documents sendMediaGroup as an all-at-once operation. Treat its
@@ -262,7 +286,7 @@ end
 
 Agent::ToolRegistry.register(
   name: 'google_search',
-  description: 'Ищет в Google. Для текстовых запросов возвращает несколько результатов с заголовком, сниппетом и ссылкой. Для изображений — находит и отправляет их прямо в чат. Используй, когда нужно найти существующие изображения/мемы/фото — в отличие от generate_image, который создаёт новые картинки через ИИ.',
+  description: 'Ищет в Google. Для текстовых запросов возвращает несколько результатов с заголовком, сниппетом и ссылкой. Для изображений — находит и отправляет их прямо в чат. Используй для поиска существующих изображений, мемов и фото. При поиске фото сохраняй все имена и отличительные признаки объекта на языке запроса пользователя, без перевода и подмены.',
   parameters: {
     'query'      => { type: 'string', description: 'Поисковый запрос (без слов "найди", "картинка" — пиши только суть)' },
     'media_type' => { type: 'string', enum: %w[text photo gif],

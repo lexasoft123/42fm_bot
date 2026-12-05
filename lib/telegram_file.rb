@@ -1,5 +1,6 @@
 require 'httparty'
 require 'base64'
+require_relative 'task_handlers/task_delivery_errors'
 
 module TelegramFile
   # Resolve a Telegram file_id to a publicly-fetchable URL via getFile.
@@ -12,14 +13,14 @@ module TelegramFile
   # URL produced by MessageResponder#process_voice_message — rotate via
   # @BotFather if you suspect leakage.
   def self.public_url(api, file_id, chat_id: nil)
-    file = api.getFile(file_id: file_id)
+    file = TaskDeliveryErrors.with_connection_retry { api.getFile(file_id: file_id) }
     file_path = file.respond_to?(:file_path) ? file.file_path : file.dig('result', 'file_path')
     return nil unless file_path
 
     token = Settings.telegram['token']
     "https://api.telegram.org/file/bot#{token}/#{file_path}"
   rescue => e
-    LOGGER.warn "[chat=#{chat_id}] TelegramFile.public_url failed: #{e.class}: #{e.message}" if defined?(LOGGER)
+    LOGGER.warn "[chat=#{chat_id}] TelegramFile.public_url failed: #{e.class}" if defined?(LOGGER)
     nil
   end
 
@@ -33,13 +34,13 @@ module TelegramFile
     url = public_url(api, file_id, chat_id: chat_id)
     return nil unless url
 
-    response = HTTParty.get(url, timeout: 30)
+    response = TaskDeliveryErrors.with_connection_retry { HTTParty.get(url, timeout: 30) }
     return nil unless response.code == 200
 
     LOGGER.debug "[chat=#{chat_id}] TelegramFile.download_image: downloaded #{response.body.bytesize} bytes" if defined?(LOGGER)
     { data: Base64.strict_encode64(response.body), media_type: image_mime_type(response.body) || 'image/jpeg' }
   rescue => e
-    LOGGER.warn "[chat=#{chat_id}] TelegramFile.download_image failed: #{e.class}: #{e.message}" if defined?(LOGGER)
+    LOGGER.warn "[chat=#{chat_id}] TelegramFile.download_image failed: #{e.class}" if defined?(LOGGER)
     nil
   end
 

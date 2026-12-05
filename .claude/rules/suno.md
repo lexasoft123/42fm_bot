@@ -19,6 +19,8 @@ paths:
 
 # Suno gotchas
 
+- Structured sheet music, pasted lyrics and appreciative replies can be context for discussion. Wait for a user request before starting a new composition, cover or Add Vocals. In genre revisions, distinguish the desired genre from a description of the current render.
+
 Trap knowledge for Suno song generation, add-vocals, cover-audio, cover-art, and WAV export. Reference: `docs/architecture.md` § SunoClient (+ its subsections).
 
 | Task | File |

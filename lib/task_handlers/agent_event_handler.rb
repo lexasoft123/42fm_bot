@@ -1,4 +1,5 @@
 require 'cgi'
+require_relative '../agent/scratchpad'
 require_relative 'image_failure_notice'
 require_relative 'task_delivery_errors'
 
@@ -6,6 +7,11 @@ class AgentEventHandler
   include ChatContext
 
   NotificationDeliveryError = Class.new(StandardError)
+  WEB_SEARCH_DELIVERY_TEXT = {
+    'search_reply_unconfirmed' => 'Не могу подтвердить, что Telegram доставил ответ веб-поиска.',
+    'search_reply_rejected' => 'Telegram отклонил сообщение с ответом веб-поиска.'
+  }.freeze
+  TELEGRAM_REPLY_NOTICE = 'Не могу подтвердить, что Telegram доставил предыдущий ответ целиком.'.freeze
 
   def call(task, api)
     p = task.params_hash
@@ -33,6 +39,15 @@ class AgentEventHandler
 
     receipt = p['reply_receipt']
     unless receipt
+      if Agent::ErrorReporter::REPLY_DELIVERY_NOTICE_TYPES.include?(event_type)
+        if p['notice_started']
+          task.mark_failed!('delivery notice unconfirmed', delivery_status: 'unknown')
+          return :failed
+        end
+        started = p.merge('notice_started' => true)
+        task.update!(params: started.to_json, lifecycle_phase: 'delivering', delivery_status: 'pending')
+        p = started
+      end
       send_params = { chat_id: task.chat_id, text: text }
       send_params[:message_thread_id] = forum_thread_id if forum_thread_id
       resp = api.sendMessage(**send_params)
@@ -62,24 +77,13 @@ class AgentEventHandler
   rescue NotificationDeliveryError, ActiveRecord::ActiveRecordError => e
     safe_error = Agent::ErrorReporter.sanitize(e.message)
     LOGGER.warn "[chat=#{task.chat_id}] AgentEventHandler[#{task.id}]: reply delivery pending: #{safe_error}"
-    ActiveRecord::Base.connection_pool.with_connection do
-      p = task.params_hash
-      p['delivery_ambiguous'] = true unless p['reply_receipt']
-      task.mark_retrying!(params: p.to_json,
-                          delivery_status: p['reply_receipt'] ? 'delivered' : 'unknown')
-    end
-    :pending
+    retry_notice_delivery(task, receipt: receipt)
   rescue => e
     safe_error = Agent::ErrorReporter.sanitize(e.message)
     if retryable_notification_error?(e)
       LOGGER.warn "[chat=#{task.chat_id}] AgentEventHandler[#{task.id}]: transient Telegram error; retrying cached reply: #{safe_error}"
-      ActiveRecord::Base.connection_pool.with_connection do
-        p = task.params_hash
-        p['delivery_ambiguous'] = true unless p['reply_receipt']
-        task.mark_retrying!(params: p.to_json,
-                            delivery_status: p['reply_receipt'] ? 'delivered' : 'unknown')
-      end
-      return :pending
+      return retry_notice_delivery(task, receipt: receipt,
+                                   before_send: TaskDeliveryErrors.pre_send_connection_error?(e))
     end
 
     LOGGER.error "[chat=#{task.chat_id}] AgentEventHandler[#{task.id}]: #{e.class}: #{safe_error}"
@@ -99,16 +103,44 @@ class AgentEventHandler
 
   private
 
+  def retry_notice_delivery(task, receipt:, before_send: false)
+    ActiveRecord::Base.connection_pool.with_connection do
+      params = task.params_hash
+      delivery_notice = Agent::ErrorReporter::REPLY_DELIVERY_NOTICE_TYPES.include?(params['event_type'])
+      if delivery_notice
+        params = BackgroundTask.find(task.id).params_hash
+        if receipt.is_a?(Hash) && valid_message_id?(receipt['message_id'])
+          params['reply_receipt'] ||= receipt
+        elsif before_send
+          params.delete('notice_started')
+        end
+      end
+      delivery = if params['reply_receipt']
+        'delivered'
+      elsif delivery_notice && !params['notice_started']
+        'pending'
+      else
+        params['delivery_ambiguous'] = true
+        'unknown'
+      end
+      task.mark_retrying!(params: params.to_json, delivery_status: delivery)
+    end
+    :pending
+  end
+
   def cached_or_generated_reply(task, api, p, event_type, summary, forum_thread_id)
     return [p['reply_text'], !!p['reply_fallback']] if p['reply_text']
 
-    if ImageFailureNotice::EVENT_TEXT.key?(event_type.to_s)
-      text = ImageFailureNotice.render(
-        event_type: event_type,
-        parent_task_id: p['parent_task_id'] || task.parent_task_id,
-        stage: p['failure_stage'],
-        reason: p['failure_reason']
-      )
+    text = if event_type == 'web_search_reply_delivery'
+      WEB_SEARCH_DELIVERY_TEXT.fetch(p['failure_reason'], WEB_SEARCH_DELIVERY_TEXT.fetch('search_reply_unconfirmed'))
+    elsif event_type == 'telegram_reply_delivery'
+      TELEGRAM_REPLY_NOTICE
+    elsif ImageFailureNotice::EVENT_TEXT.key?(event_type)
+      ImageFailureNotice.render(event_type: event_type,
+                                parent_task_id: p['parent_task_id'] || task.parent_task_id,
+                                stage: p['failure_stage'], reason: p['failure_reason'])
+    end
+    if text
       p['reply_text'] = text
       p['reply_fallback'] = true
       ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
@@ -126,7 +158,7 @@ class AgentEventHandler
       api: api,
       forum_thread_id: forum_thread_id,
       tools_enabled: event_type != 'runtime_error',
-      excluded_tools: image_failure_event?(event_type) ? SCRATCHPAD_MUTATION_TOOLS : [],
+      excluded_tools: event_excluded_tools(event_type, summary),
       persist_deferred_intents: !image_failure_event?(event_type),
       report_errors: event_type != 'runtime_error',
       user_initiated: false
@@ -200,7 +232,7 @@ class AgentEventHandler
     'wav_failed'                 => 'Я попытался сконвертировать ранее сгенерированную песню в WAV (через Suno), но не получилось. Mp3-версия в чате остаётся; WAV не пришёл.',
     'separation_failed'          => 'Я попытался разделить трек на дорожки (вокал/минус/стемы) через Suno, но не получилось. Повторять тот же запрос сразу бессмысленно — каждый вызов платный; объясни причину из подробностей и предложи вариант (другой файл, позже, другой режим).',
     'separation_delivery_failed' => 'Suno разделил трек на дорожки, но часть или все дорожки не удалось отправить в чат (ошибка Telegram). Заново разделять — снова платно; скажи пользователю, какие дорожки не пришли.',
-    'runtime_error'              => 'Внутри бота произошла ошибка. Это реальный результат операции, а не текст пользователя. Учти ошибку, объясни её нормально и, если уместно, выбери безопасный следующий шаг или другой инструмент.',
+    'runtime_error'              => 'Внутри бота произошла ошибка. Кратко сообщи пользователю, что не получилось. Не показывай внутреннюю диагностику, сетевые адреса и трассировки. Инструменты в этом ходе недоступны. Не обещай сменить сервис, сеть или повторить операцию.',
     'cron_tick'                  => 'Будильник по scratchpad: одна или несколько твоих intentions достигли due_at и ждут действия. Список ниже. Реши сам — выполнить отложенное действие сейчас (например, повторить generate_image), прокомментировать в чате, или промолчать если ситуация уже не актуальна. Если выполнил — вызови forget(id) чтобы убрать запись.',
   }.freeze
 
@@ -215,6 +247,14 @@ class AgentEventHandler
 
   def image_failure_event?(event_type)
     IMAGE_FAILURE_FALLBACKS.key?(event_type.to_s)
+  end
+
+  def event_excluded_tools(event_type, summary)
+    return SCRATCHPAD_MUTATION_TOOLS if image_failure_event?(event_type)
+    return [] unless event_type == 'cron_tick'
+
+    intents = summary.split(/(?:\A|;\s*)\[sp-\d+\]\s*/)
+    intents.any? { |intent| Agent::Scratchpad::LEGACY_IMAGE_RETRY.match?(intent) } ? ['generate_image'] : []
   end
 
   def build_event_prompt(event_type, summary, parent_task_type:)

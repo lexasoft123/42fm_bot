@@ -10,7 +10,7 @@ module Agent
 
     USER_FACING_TASK_TYPES = %w[
       image_generate suno_generate suno_add_vocals suno_cover_audio
-      suno_cover_art suno_wav_convert suno_separate_vocals
+      suno_cover_art suno_wav_convert suno_separate_vocals web_search
     ].freeze
 
     ACTION_BY_TASK_TYPE = {

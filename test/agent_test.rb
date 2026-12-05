@@ -534,9 +534,661 @@ class RunnerTest < BotTest
     assert runner.instance_variable_get(:@text_search_evidence)
   end
 
+  def test_factual_search_accepts_a_source_with_the_requested_fact_when_the_query_uses_the_subject
+    runner = build_runner(text: 'Подскажи мне, когда открывается музей Прадо, пожалуйста', user: @user)
+    runner.send(:record_text_search, 'Музей Прадо', [
+      { title: 'Музей Прадо — часы работы', snippet: 'Время работы и билеты', link: 'https://example.org/hours' }
+    ])
+    assert runner.send(:search_evidence_complete?)
+
+    unrelated = build_runner(text: 'Подскажи мне, когда открывается музей Прадо', user: @user)
+    unrelated.send(:record_text_search, 'Музей Прадо', [
+      { title: 'Музей Прадо — каталог произведений', link: 'https://example.org/catalog' },
+      { title: 'Музей Орсе — часы работы', link: 'https://example.org/other-hours' }
+    ])
+    refute unrelated.send(:search_evidence_complete?)
+  end
+
+  def test_unverified_first_query_can_be_reformulated_once
+    queries = []
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(args, ctx) {
+      queries << args['query']
+      if queries.size == 2
+        ctx[:record_text_search].call(args['query'], [{ title: 'Новости Марса', link: 'https://example.org/news' }])
+      end
+      'results'
+    })
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('google_search', { 'query' => 'Марс', 'media_type' => 'text' }),
+      anthropic_text('Не удалось проверить.'),
+      anthropic_tool_call('google_search', { 'query' => 'новости Марса', 'media_type' => 'text' }),
+      anthropic_text('Источник найден.')
+    )
+    assert_equal 'Источник найден.', build_runner(text: 'Проверь новости о Марсе', user: @user).run
+    assert_equal ['Марс', 'новости Марса'], queries
+  end
+
+  def test_photo_search_recovers_from_a_mismatched_query_without_losing_the_bound_subject
+    searches = []
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(args, _ctx) {
+      searches << args['query']
+      'sent'
+    })
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('google_search', { 'query' => 'Пушкова', 'media_type' => 'photo' }),
+      anthropic_tool_call('google_search', { 'query' => 'Артем Пушкин', 'media_type' => 'photo' }),
+      anthropic_text('Фото отправил.')
+    )
+    text = 'Найди фото Артёма Пушкина в интернете'
+    assert_equal 'Фото отправил.', build_runner(text: text, user: @user).run
+    assert_equal ['Артем Пушкин'], searches
+  end
+
+  def test_definitely_rejected_search_links_survive_an_empty_agent_followup
+    links = ['https://example.org/a.jpg', 'https://example.org/b.jpg']
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(_args, ctx) {
+      ctx[:record_search_fallback_links].call(links)
+      'Telegram rejected the images'
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'котика', 'media_type' => 'photo' }), nil)
+    result = build_runner(text: 'Найди фото котика', user: @user).run
+    assert_includes result, 'Telegram отклонил'
+    links.each { |link| assert_includes result.lines.map(&:strip), link }
+  end
+
+  def test_brave_routes_a_mixed_photo_and_fact_tool_batch_to_one_background_job
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'a', name: 'google_search', input: { 'query' => 'Александр Пушкин', 'media_type' => 'photo' } },
+      { id: 'b', name: 'google_search', input: { 'query' => 'Александр Пушкин дата рождения', 'media_type' => 'text' } },
+      { id: 'c', name: 'google_search', input: { 'query' => 'Когда родился Пушкин?', 'media_type' => 'text' } }
+    ]))
+    question = 'Найди фото Пушкина и когда он родился?'
+    runner = build_runner(text: question, user: @user, message_id: 71, forum_thread_id: 83)
+    reply = runner.run
+    tasks = BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 1, tasks.count
+    task = tasks.first
+    assert_equal({ 'kind' => 'photo', 'query' => 'Александр Пушкин',
+                   'question' => question, 'web_query' => 'Александр Пушкин дата рождения',
+                   'user_uid' => @user.uid, 'message_id' => 71, 'forum_thread_id' => 83 },
+                 task.params_hash.except('web_question'))
+    assert_match(/\Aкогда Пушкина родился\?\z/i, task.params_hash.fetch('web_question'))
+    assert_includes reply, "задача ##{task.id}"
+    assert_equal 'queued', runner.last_turn_metrics[:search_outcome]
+  end
+
+  def test_brave_keeps_radio_and_receipt_results_without_running_a_finalizer_tool
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'radio_current_track', description: 'current radio track', handler: ->(*_args) { 'Сейчас играет Massive Attack — Angel.' })
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*_args) {
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 278, task_type: 'image_generate',
+                               phase: :queued, delivery: :pending, user_text: 'Задача #278 поставлена в очередь.')
+    })
+    Agent::ToolRegistry.register(name: 'task_status', description: 'status', handler: ->(*_args) {
+      Agent::ToolResult.action(status: :queued, action: 'compose_song', task_id: 123, task_type: 'suno_generate',
+                               phase: :processing, delivery: :pending, user_text: '{}', display_text: 'Задача #123: выполняется.')
+    })
+    Agent::ToolRegistry.register(name: 'radio_request', description: 'queue', handler: ->(*_args) { 'Archive — Again [8]' })
+    Agent::ToolRegistry.register(name: 'radio_remove', description: 'remove order', handler: ->(*_args) { 'Удалено' })
+    FakeGptMaster.enqueue(
+      anthropic_multi_tool([
+        { id: 'song', name: 'radio_current_track', input: {} },
+        { id: 'search', name: 'google_search', input: { 'query' => 'режим работы Прадо', 'media_type' => 'text' } },
+        { id: 'image', name: 'generate_image', input: { 'prompt' => 'Котик' } },
+        { id: 'status', name: 'task_status', input: { 'task_id' => 123 } },
+        { id: 'queue', name: 'radio_request', input: { 'query' => 'Archive Again' } },
+        { id: 'remove', name: 'radio_remove', input: { 'ids' => [4] } }
+      ]),
+      anthropic_tool_call('unrequested_finalizer_tool', {})
+    )
+    Agent::ToolRegistry.register(name: 'unrequested_finalizer_tool', description: 'unsafe followup', handler: ->(*_args) { flunk 'executed a finalizer tool' })
+    question = 'Скажи, что играет на радио, погугли режим работы Прадо, нарисуй котика, проверь задачу #123, поставь Archive Again и удали заказ #4'
+    reply = build_runner(text: question, user: @user, message_id: 80).run
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_includes reply, "задача ##{task.id}"
+    assert_includes reply, 'Сейчас играет Massive Attack — Angel.'
+    assert_includes reply, 'Задача #278 поставлена в очередь.'
+    assert_includes reply, 'Задача #123: выполняется.'
+    assert_includes reply, 'Заказ на радио — Archive — Again [8]'
+    assert_includes reply, 'Удаление из очереди радио — Удалено'
+    assert_equal 1, FakeGptMaster.calls.size
+  end
+
+  def test_brave_does_not_run_result_dependent_tools_even_before_the_search_call
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'radio_request', description: 'queue a radio track', handler: ->(*_args) { flunk 'used a guessed search result' })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'radio', name: 'radio_request', input: { 'query' => 'вымышленный сингл' } },
+      { id: 'search', name: 'google_search', input: { 'query' => 'последний сингл Massive Attack', 'media_type' => 'text' } }
+    ]))
+    question = 'Погугли последний сингл «Massive Attack» и поставь его на радио'
+    reply = build_runner(text: question, user: @user, message_id: 81).run
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'Погугли последний сингл «Massive Attack»', task.params_hash['question']
+    assert_includes reply, 'Действия, которым нужны результаты поиска, ещё не выполнялись.'
+    assert_includes reply, 'укажи найденный результат или ссылку и нужное действие'
+    refute_includes reply, 'вымышленный сингл'
+    assert_equal 1, FakeGptMaster.calls.size
+  end
+
+  def test_brave_keeps_the_horoscope_and_defers_unsupported_companion_tools
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'horoscope', description: 'horoscope', handler: ->(*_args) { 'Телец, сегодня хороший день для прогулки.' })
+    Agent::ToolRegistry.register(name: 'load_messages', description: 'chat context', handler: ->(*_args) { flunk 'executed a deferred companion tool' })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'horoscope', name: 'horoscope', input: { 'sign' => 'Телец' } },
+      { id: 'messages', name: 'load_messages', input: {} },
+      { id: 'search', name: 'google_search', input: { 'query' => 'режим работы Прадо', 'media_type' => 'text' } }
+    ]))
+
+    reply = build_runner(text: 'Погугли режим работы Прадо и скажи гороскоп для Тельца', user: @user, message_id: 89).run
+    assert_includes reply, 'Телец, сегодня хороший день для прогулки.'
+    assert_includes reply, 'Часть других действий не запускалась вместе с поиском.'
+    assert BackgroundTask.exists?(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_brave_defers_prose_based_on_search_results_without_repeating_model_output
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_text('Стихотворение, основанное на вымышленных фактах.'))
+    question = 'Найди в интернете недавние факты об Энцеладе, затем напиши по ним стихотворение'
+    reply = build_runner(text: question, user: @user, message_id: 82).run
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'Найди в интернете недавние факты об Энцеладе', task.params_hash['question']
+    assert_includes reply, 'Действия, которым нужны результаты поиска, ещё не выполнялись.'
+    refute_includes reply, 'вымышленных'
+  end
+
+  def test_brave_keeps_an_explanation_in_the_research_question
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'причины лунного затмения', 'media_type' => 'text' }))
+    question = 'Погугли причины лунного затмения, затем объясни их'
+    reply = build_runner(text: question, user: @user, message_id: 82).run
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal question, task.params_hash['question']
+    refute_includes reply, 'ещё не выполнялись'
+  end
+
+  def test_brave_does_not_interpret_a_local_queue_check_as_web_search
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'radio_queue', description: 'queue', handler: ->(*_args) { 'Archive — Again [8]' })
+    removals = []
+    Agent::ToolRegistry.register(name: 'radio_remove', description: 'remove order', handler: ->(args, _ctx) {
+      removals.concat(args.fetch('ids'))
+      'Удалено'
+    })
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('radio_queue', {}),
+      anthropic_tool_call('radio_remove', { 'ids' => [8] }),
+      anthropic_text('Заказ удалён.')
+    )
+    question = 'Проверь очередь, потом отмени заказ #8'
+    reply = build_runner(text: question, user: @user, message_id: 83).run
+    assert_equal 'Заказ удалён.', reply
+    assert_equal [8], removals
+    assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_brave_binds_missing_web_query_to_photo_subject
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Ada Lovelace', 'media_type' => 'photo' }))
+    question = 'Find photos of Ada Lovelace and when was she born?'
+    reply = build_runner(text: question, user: @user, message_id: 72).run
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'photo', task.params_hash['kind']
+    assert_equal 'Ada Lovelace', task.params_hash['query']
+    assert_match(/Ada Lovelace/, task.params_hash.fetch('web_query'))
+    assert_match(/born/, task.params_hash.fetch('web_query'))
+    refute_match(/\bshe\b/i, task.params_hash.fetch('web_query'))
+    assert_equal task.params_hash.fetch('web_query'), task.params_hash.fetch('web_question')
+    assert_includes reply, "задача ##{task.id}"
+  end
+
+  def test_brave_recovers_the_full_photo_subject_after_a_mismatched_model_query
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('google_search', { 'query' => 'Ada', 'media_type' => 'photo' }),
+      anthropic_text('Уточни, кого искать.')
+    )
+    reply = build_runner(text: 'Find photos of Ada Lovelace', user: @user, message_id: 78).run
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'photo', task.params_hash['kind']
+    assert_equal 'Ada Lovelace', task.params_hash['query']
+    assert_includes reply, "задача ##{task.id}"
+  end
+
+  def test_brave_does_not_search_for_an_unresolved_photo_pronoun
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    reply = build_runner(text: 'Find photos of her', user: @user, message_id: 79).run
+    assert_match(/Уточни/, reply)
+    assert_empty FakeGptMaster.calls
+    assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_brave_hides_and_blocks_arbitrary_page_reads
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'fetch_page', description: 'fetch', handler: ->(*_args) { flunk 'ran arbitrary fetch' })
+    FakeGptMaster.enqueue(anthropic_tool_call('fetch_page', { 'url' => 'https://example.org' }), anthropic_text('Не удалось открыть.'))
+    runner = build_runner(text: 'Открой страницу', user: @user, message_id: 73)
+    assert_equal 'Не удалось открыть.', runner.run
+    assert_empty FakeGptMaster.calls.first[:tools]
+    assert_includes FakeGptMaster.calls.last[:messages].inspect, 'tool is unavailable for this turn'
+    assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_brave_explicit_web_search_runs_when_model_skips_the_tool
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_text('Я не могу поискать.'))
+    question = 'Погугли железнодорожные билеты в Казань'
+    reply = build_runner(text: question, user: @user, message_id: 74).run
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'web', task.params_hash['kind']
+    assert_equal question, task.params_hash['query']
+    assert_includes reply, "задача ##{task.id}"
+  end
+
+  def test_brave_queues_compact_photo_lookup_without_asking_the_model_to_draw_it
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+
+    reply = build_runner(text: 'фото скот за рулём', user: @user, message_id: 87).run
+
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'photo', task.params_hash['kind']
+    assert_equal 'скот за рулём', task.params_hash['query']
+    assert_empty FakeGptMaster.calls
+    assert_includes reply, "задача ##{task.id}"
+  end
+
+  def test_brave_photo_subject_excludes_an_independent_radio_order
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'radio_request', description: 'queue', handler: ->(*_args) { 'Кино — Группа крови' })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'photo', name: 'google_search', input: { 'query' => 'котика', 'media_type' => 'photo' } },
+      { id: 'order', name: 'radio_request', input: { 'query' => 'Кино' } }
+    ]))
+
+    reply = build_runner(text: 'фото котика и поставь Кино', user: @user, message_id: 89).run
+
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'котика', task.params_hash['query']
+    assert_includes reply, 'Заказ на радио — Кино — Группа крови'
+  end
+
+  def test_brave_checks_current_price_when_time_word_precedes_the_subject
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_text('Себестоимость около 87 тысяч долларов.'))
+    question = 'какая сейчас брек евен цена биткоина для майнеров'
+
+    reply = build_runner(text: question, user: @user, message_id: 88).run
+
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'web', task.params_hash['kind']
+    assert_equal question, task.params_hash['query']
+    assert_includes reply, "задача ##{task.id}"
+    refute_includes reply, '87 тысяч'
+  end
+
+  def test_brave_proof_followup_queues_the_replied_to_claim_when_the_model_skips_search
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_text('Источник не нужен.'))
+    context = JSON.generate([{
+      id: 502, role: 'bot', thread: 40, msg: 'По данным NASA: на Марсе самые большие пылевые бури.'
+    }])
+
+    reply = build_runner(text: 'пруфани', user: @user, message_id: 503,
+                         context: context, reply_to_message_id: 502, forum_thread_id: 40).run
+
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'По данным NASA: на Марсе самые большие пылевые бури.', task.params_hash['query']
+    assert_includes task.params_hash['question'], 'Проверь по источникам'
+    assert_includes reply, "задача ##{task.id}"
+  end
+
+  def test_brave_proof_followup_replaces_a_subjectless_tool_query
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'пруфани', 'media_type' => 'text' }))
+    context = JSON.generate([{ id: 502, role: 'bot', msg: 'Марс покрыт пылью (https://science.nasa.gov/mars/).' }])
+
+    build_runner(text: 'пруфани', user: @user, message_id: 503,
+                 context: context, reply_to_message_id: 502).run
+
+    assert_equal 'Марс покрыт пылью.', BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE).params_hash['query']
+  end
+
+  def test_brave_proof_prefers_selected_quote_and_keeps_private_attribution_in_chat
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    call = anthropic_tool_call('google_search', { 'query' => 'пруфани', 'media_type' => 'text' })
+    FakeGptMaster.enqueue(call, call, anthropic_text('Нужно найти точное сообщение в чате.'))
+    public_context = JSON.generate([{
+      id: 502, role: 'bot', msg: 'Луна заметна ночью. NASA сообщает: Марс покрыт пылью.', quote: 'Марс покрыт пылью.'
+    }])
+    private_context = JSON.generate([{ id: 504, role: 'bot', msg: 'Это сказал Иван в нашем чате.' }])
+
+    build_runner(text: 'пруфани', user: @user, message_id: 503,
+                 context: public_context, reply_to_message_id: 502).run
+    reply = build_runner(text: 'пруфани', user: @user, message_id: 505,
+                         context: private_context, reply_to_message_id: 504).run
+
+    search = BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+    assert_equal 1, search.count
+    assert_equal 'Марс покрыт пылью.', search.first.params_hash['query']
+    assert_includes reply, 'в чате'
+  end
+
+  def test_private_proof_acknowledges_the_selected_quote_when_the_model_denies_receiving_it
+    FakeGptMaster.enqueue(anthropic_text('В этой ветке я не нахожу ни сообщения, на которое ты ответил, ни цитаты.'))
+    context = JSON.generate([{
+      id: 501, role: 'bot', msg: 'Лена написала в нашем чате: «Я завтра иду к врачу».',
+      quote: 'Я завтра иду к врачу'
+    }])
+
+    answer = build_runner(text: 'пруфани', user: @user, message_id: 502,
+                          reply_to_message_id: 501, context: context).run
+
+    assert_match(/Вижу выделенную цитату/, answer)
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_proof_keeps_a_private_reply_local_when_the_selected_quote_hides_its_context
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    selection = 'Завтра я уезжаю на дачу.'
+    context = JSON.generate([{
+      id: 501, role: 'user', thread: 40,
+      msg: "В нашем чате Алексей написал: #{selection}", quote: selection
+    }])
+    %w[google_search fetch_page knowledge_search].each do |name|
+      Agent::ToolRegistry.register(name: name, description: 'external', handler: ->(*_args) { flunk "ran #{name}" })
+    end
+    history_topics = []
+    Agent::ToolRegistry.register(name: 'load_messages', description: 'history', handler: ->(_input, ctx) {
+      history_topics << ctx.fetch(:forum_thread_id)
+      'В этой теме нужно проверить исходную реплику.'
+    })
+    FakeGptMaster.enqueue(
+      anthropic_multi_tool([
+        { id: 'a', name: 'google_search', input: { 'query' => selection, 'media_type' => 'text' } },
+        { id: 'b', name: 'fetch_page', input: { 'url' => 'https://example.com' } },
+        { id: 'c', name: 'knowledge_search', input: { 'query' => selection } },
+        { id: 'd', name: 'load_messages', input: { 'anchor_id' => 501 } }
+      ]),
+      anthropic_text('Нужна исходная реплика в этой теме.')
+    )
+
+    reply = build_runner(text: 'пруфани', user: @user, message_id: 502,
+                         context: context, reply_to_message_id: 501, forum_thread_id: 40).run
+
+    assert_includes reply, 'Вижу выделенную цитату'
+    assert_equal ['load_messages'], FakeGptMaster.calls.first[:tools].map { |tool| tool[:name] }
+    assert_equal [40], history_topics
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_proof_clarifies_without_a_full_same_topic_referent
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    cases = [
+      [nil, []],
+      [501, [{ id: 501, thread: 41, msg: 'Утверждение из соседней темы.' }]],
+      [501, [{ id: 501, thread: 40, quote: 'Выделенный фрагмент без исходного текста.' }]]
+    ]
+
+    cases.each do |reply_to, rows|
+      reply = build_runner(text: 'пруфани', user: @user, message_id: 502,
+                           context: JSON.generate(rows), reply_to_message_id: reply_to, forum_thread_id: 40).run
+      assert_equal 'Уточни, какое утверждение или тему проверить.', reply
+    end
+    assert_empty FakeGptMaster.calls
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_proof_clarifies_unattributed_claims_and_ignores_a_public_link_in_another_sentence
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    quote = 'Завтра Маша уезжает в Каширу.'
+    cases = [
+      { id: 501, thread: 40, msg: "Алексей переслал это: #{quote}", quote: quote },
+      { id: 501, thread: 40, msg: "Материалы о Марсе (https://science.nasa.gov/mars/). #{quote}", quote: quote },
+      { id: 501, thread: 40, msg: 'Марс покрыт пылью.' },
+      { id: 501, thread: 40, msg: 'NASA сообщает: Марс покрыт пылью.', quote: quote },
+      { id: 501, thread: 40, msg: 'NASA сообщает: Марс покрыт пылью и посылку забрала Маша.', quote: 'посылку забрала Маша.' }
+    ]
+
+    cases.each do |row|
+      reply = build_runner(text: 'пруфани', user: @user, message_id: 502,
+                           context: JSON.generate([row]), reply_to_message_id: 501, forum_thread_id: 40).run
+      assert_equal 'Уточни, какое утверждение или тему проверить.', reply
+    end
+    assert_empty FakeGptMaster.calls
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_explicit_proof_uses_current_request_instead_of_an_unattributed_reply
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_text('Источник не нужен.'))
+    question = 'Пруфани, что Марс покрыт пылью.'
+    context = JSON.generate([{ id: 501, thread: 40, msg: 'Завтра Маша уезжает в Каширу.' }])
+
+    build_runner(text: question, user: @user, message_id: 502,
+                 context: context, reply_to_message_id: 501, forum_thread_id: 40).run
+
+    task = BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE)
+    assert_equal question, task.params_hash['query']
+    assert_equal question, task.params_hash['question']
+  end
+
+  def test_explicit_proof_about_a_local_conversation_cannot_send_the_user_request_to_search
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'external', handler: ->(*_args) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'load_messages', description: 'history', handler: ->(*_args) { 'Локальная история.' })
+    question = 'Пруфани, что Оля написала в нашем чате «я иду к врачу».'
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('google_search', { 'query' => question, 'media_type' => 'text' }),
+      anthropic_text('Нужно проверить это по истории темы.')
+    )
+
+    reply = build_runner(text: question, user: @user, message_id: 502, forum_thread_id: 40).run
+
+    assert_equal 'Нужно проверить это по истории темы.', reply
+    assert_equal ['load_messages'], FakeGptMaster.calls.first[:tools].map { |tool| tool[:name] }
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_selected_entry_code_cannot_borrow_nasa_attribution
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'external', handler: ->(*_args) { flunk 'ran synchronous search' })
+    quote = 'мой домофон 0000'
+    context = JSON.generate([{
+      id: 501, thread: 40, msg: "NASA сообщает: Марс покрыт пылью, а #{quote}.", quote: quote
+    }])
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('google_search', { 'query' => quote, 'media_type' => 'text' }),
+      anthropic_text('Проверь исходную реплику в чате.')
+    )
+
+    reply = build_runner(text: 'пруфани', user: @user, message_id: 502,
+                         context: context, reply_to_message_id: 501, forum_thread_id: 40).run
+
+    assert_includes reply, 'Вижу выделенную цитату'
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_translation_and_fictional_quotes_do_not_require_external_sources
+    [
+      ['Переведи дословно «The sky is blue».', 'Небо голубое.'],
+      ['Придумай смешную цитату про чайник.', '«У чайника тоже бывает точка кипения».']
+    ].each do |request, response|
+      FakeGptMaster.enqueue(anthropic_text(response))
+      assert_equal response, build_runner(text: request, user: @user).run
+    end
+  end
+
+  def test_user_supplied_lyrics_do_not_trigger_factual_quotation_search
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search',
+                                 handler: ->(*) { flunk 'lyrics do not need external sources' })
+    Agent::ToolRegistry.register(name: 'compose_song', description: 'compose', handler: ->(*) {
+      Agent::ToolResult.action(status: :queued, action: 'compose_song', task_id: 7,
+                               task_type: 'suno_generate', phase: :queued, user_text: 'В очереди')
+    })
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('compose_song', { 'lyrics' => 'Glass harbor calls us home.' }),
+      anthropic_text('Задача #7 поставлена в очередь.')
+    )
+
+    text = "Сочини новую песню. Спой дословно эти слова:\nGlass harbor calls us home."
+    assert_equal 'Задача #7 поставлена в очередь.', build_runner(text: text, user: @user).run
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_commands_inside_a_pasted_lyric_do_not_authorize_suno
+    Agent::ToolRegistry.register(name: 'compose_song', description: 'compose',
+                                 handler: ->(*) { flunk 'lyrics quoted for feedback are not consent' })
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('compose_song', { 'theme' => 'море' }),
+      anthropic_text('Припев звучит как обращение к собеседнику.')
+    )
+
+    text = "Оцени текст припева:\n[Припев]\nСпой мне песню про море,\nСпой мне песню про свет."
+    assert_equal 'Припев звучит как обращение к собеседнику.', build_runner(text: text, user: @user).run
+    assert_empty BackgroundTask.where(task_type: 'suno_generate')
+  end
+
+  def test_load_messages_cannot_follow_an_anchor_or_neighbors_into_another_forum_topic
+    load File.expand_path('../lib/agent/tools/load_messages.rb', __dir__)
+    handler = Agent::ToolRegistry.find('load_messages').handler
+    anchor_time = Time.now - 30
+    [
+      [201, 15, anchor_time - 4], [202, 16, anchor_time - 2],
+      [203, 15, anchor_time], [204, 16, anchor_time + 2], [205, 15, anchor_time + 4]
+    ].each do |id, topic, time|
+      Message.create!(chat_id: 100, message_id: id, message_thread_id: topic,
+                      role: 'user', body: "Message #{id}", created_at: time)
+    end
+    args = { 'anchor_id' => 203, 'direction' => 'around' }
+
+    scoped = JSON.parse(handler.call(args, { chat_id: 100, forum_thread_id: 15 }))
+    assert_equal [201, 203, 205], scoped.map { |row| row['id'] }
+    refute_includes handler.call(args.merge('anchor_id' => 202), { chat_id: 100, forum_thread_id: 15 }), 'Message 202'
+    assert_equal [201, 202, 203, 204, 205],
+                 JSON.parse(handler.call(args, { chat_id: 100 })).map { |row| row['id'] }
+  end
+
+  def test_brave_does_not_search_for_a_pasted_source_text_after_an_explanation_request
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search',
+                                 handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('google_search', { 'query' => 'актуальные правила', 'media_type' => 'text' }),
+      anthropic_text('В присланном тексте сказано, что комиссия изменила правила.')
+    )
+    context = JSON.generate([
+      { id: 502, role: 'user', who: { uid: @user.uid }, msg: 'обьясни че там написано' },
+      { id: 503, role: 'bot', reply_to: 502, msg: 'Страницу не удалось открыть.' }
+    ])
+    pasted = 'Сегодня комиссия объявила об изменении правил для участников. ' * 6
+
+    reply = build_runner(text: pasted, user: @user, context: context,
+                         reply_to_message_id: 503, message_id: 504).run
+
+    assert_includes reply, 'В присланном тексте'
+    assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_a_music_reference_does_not_authorize_an_add_vocals_task
+    Agent::ToolRegistry.register(name: 'add_vocals', description: 'vocals', handler: ->(*_args) { flunk 'unsolicited task' })
+    FakeGptMaster.enqueue(anthropic_tool_call('add_vocals', {}), anthropic_text('Понял структуру канона.'))
+    reference = "[Theme Statement] (lead synth enters)\n[Instrumental Bridge] (the canon starts)"
+
+    result = build_runner(text: reference, user: @user, audio: { file_id: 'track', source: :reply }).run
+
+    assert_equal 'Понял структуру канона.', result
+    assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Платная обработка требует просьбы'
+  end
+
+  def test_explicitly_declining_audio_work_blocks_other_paid_suno_tools
+    Agent::ToolRegistry.register(name: 'separate_vocals', description: 'split', handler: ->(*_args) { flunk 'unsolicited task' })
+    FakeGptMaster.enqueue(anthropic_tool_call('separate_vocals', {}), anthropic_text('Оставляю трек как есть.'))
+
+    result = build_runner(text: 'ничего не делай', user: @user, audio: { file_id: 'track', source: :reply }).run
+
+    assert_equal 'Оставляю трек как есть.', result
+    assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Платная обработка требует просьбы'
+  end
+
+  def test_brave_does_not_dispatch_a_quoted_photo_search_example
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    FakeGptMaster.enqueue(anthropic_text('Find a photo of a cat.'))
+    question = 'Переведи на английский «найди фото кота»'
+    assert_equal 'Find a photo of a cat.', build_runner(text: question, user: @user, message_id: 76).run
+    assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_brave_compound_photo_edit_queues_search_without_generating
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*_args) { flunk 'generated without selected photo' })
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Белка в шляпе' }))
+    reply = build_runner(text: 'Найди фото белки и добавь шляпу', user: @user, message_id: 75).run
+    task = BackgroundTask.find_by!(chat_id: 100, task_type: WebSearch::TASK_TYPE)
+    assert_equal 'photo', task.params_hash['kind']
+    assert_includes reply, 'ответь на выбранное изображение'
+    assert_empty BackgroundTask.where(chat_id: 100, task_type: 'image_generate')
+  end
+
+  def test_mixed_photo_and_date_question_verifies_the_named_person_only
+    runner = build_runner(text: 'Найди фото Пушкина и когда он родился?', user: @user)
+    runner.send(:record_text_search, 'Александр Пушкин', [
+      { title: 'Пётр Чайковский — дата рождения: 7 мая 1840 года', link: 'https://example.org/other' },
+      { title: 'Александр Пушкин — собрание стихотворений', link: 'https://example.org/verse' }
+    ])
+    refute runner.send(:search_evidence_complete?)
+    runner.send(:record_text_search, 'Александр Пушкин дата рождения', [
+      { title: 'Александр Пушкин — дата рождения: 6 июня 1799 года', link: 'https://example.org/birth' }
+    ])
+    assert runner.send(:search_evidence_complete?)
+  end
+
+  def test_definitely_rejected_search_links_are_outside_markdown_fences
+    link = 'https://example.org/rose.jpg'
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(_args, ctx) {
+      ctx[:record_search_fallback_links].call([link])
+      'Telegram rejected the images'
+    })
+    ["```text\n#{link}\n```", "```text\n#{link}", "~~~text\n#{link}"].each do |body|
+      FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'роза', 'media_type' => 'photo' }),
+                             anthropic_text(body))
+      reply = build_runner(text: 'Найди фото розы', user: @user).run
+      assert_match(/\AСсылки на медиа[^\n]*\n#{Regexp.escape(link)}\n\n(?:```|~~~)/, reply)
+    end
+  end
+
   def test_unbound_photo_lookup_asks_without_any_model_or_media_call
     assert_match(/Уточни/, build_runner(text: 'Просто погугли фото', user: @user).run)
     assert_empty FakeGptMaster.calls
+  end
+
+  def test_photo_lookup_requires_a_media_word
+    refute build_runner(text: 'Найди фотосинтез в школьной программе', user: @user).send(:photo_lookup_requested?)
+    assert_equal 'Ada Lovelace', build_runner(text: 'Find pictures of Ada Lovelace', user: @user).send(:photo_lookup_subject_text)
   end
 
   def test_photo_subject_rejects_unrelated_search_and_allows_compound_edit
@@ -780,7 +1432,8 @@ class RunnerTest < BotTest
     Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(_a, _c) {
       Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 7, task_type: 'image_generate', phase: :queued, user_text: 'В очереди')
     })
-    ['Я переписал промпт и поставил в очередь.', 'Задача в очереди. Рисую без лишних деталей.'].each do |answer|
+    ['Я переписал промпт и поставил в очередь.', 'Задача в очереди. Рисую без лишних деталей.',
+     'Задача #7 в очереди, художник уже рисует.'].each do |answer|
       FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'кот' }), anthropic_text(answer))
       assert_equal 'Задача #7 поставлена в очередь.', build_runner(text: 'Нарисуй кота', user: @user).run
     end
@@ -2364,6 +3017,23 @@ class RunnerTest < BotTest
     assert_equal 'Я не могу помочь с этой правкой.', result
     assert_nil captured
     assert_equal 1, FakeGptMaster.calls.count { |c| c[:method] == :call_raw }
+  end
+
+  def test_explicit_adult_target_age_is_bound_to_the_attached_photo
+    captured = nil
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', handler: ->(args, _ctx) {
+      captured = args
+      'Редактирование поставлено в очередь'
+    })
+    FakeGptMaster.enqueue(anthropic_text('Нужно изменить возраст.'))
+    image = { data: 'base64', media_type: 'image/jpeg' }
+
+    answer = build_runner(text: 'Повысь возраст до 103 лет', user: @user, image: image).run
+
+    assert_equal 'Редактирование поставлено в очередь', answer
+    assert_equal({ 'prompt' => 'Повысь возраст до 103 лет', 'edit_source' => true }, captured)
+    assert_equal 'Укажи конкретный взрослый возраст для правки фотографии.',
+                 build_runner(text: 'Понизь возраст', user: @user, image: image).run
   end
 
   def test_attached_image_direct_dispatch_error_returns_to_agent_loop

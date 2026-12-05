@@ -71,8 +71,10 @@ class MessageSenderRichTest < Minitest::Test
   # a classic re-send (would duplicate the message in the chat).
   def test_ambiguous_rich_does_not_fall_back
     rich = FakeRich.new(raise_with: 'read timeout', raise_class: TelegramRichClient::Ambiguous)
-    id = sender(rich: rich).send
+    message_sender = sender(rich: rich)
+    id = message_sender.send
     assert_nil id, 'no DB row when the id is unknown'
+    assert_instance_of TelegramRichClient::Ambiguous, message_sender.delivery_error
     assert_empty sent_messages, 'ambiguous (maybe-sent) must NOT duplicate via classic'
   end
 
@@ -111,6 +113,34 @@ class MessageSenderRichTest < Minitest::Test
     assert_empty rich.calls, 'rich must not be attempted when flag off'
     assert_equal 1, sent_messages.size
     assert_equal 111, id
+  end
+
+  def test_classic_retries_the_production_tls_handshake_failure_only_once
+    set_rich(false)
+    calls = []
+    @api.define_singleton_method(:sendMessage) do |params|
+      calls << params
+      raise Faraday::SSLError, 'SSL_connect returned=1 state=error: unexpected eof' if calls.one?
+      OpenStruct.new(message_id: 45)
+    end
+    @api.define_singleton_method(:sendChatAction) { |**| flunk 'sending text does not need a typing request' }
+
+    assert_equal 45, sender(rich: nil, message_thread_id: 8).send
+    assert_equal 2, calls.length
+    assert_equal calls.first, calls.last
+    assert_equal 8, calls.last[:message_thread_id]
+  end
+
+  def test_classic_does_not_repeat_an_ambiguous_send_as_plain_text
+    set_rich(false)
+    calls = []
+    @api.define_singleton_method(:sendMessage) do |params|
+      calls << params
+      raise Faraday::TimeoutError, 'response timed out'
+    end
+
+    assert_raises(Faraday::TimeoutError) { sender(rich: nil).send }
+    assert_equal 1, calls.length
   end
 
   def test_reply_keyboard_forces_classic

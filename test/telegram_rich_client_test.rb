@@ -85,10 +85,9 @@ class TelegramRichClientTest < Minitest::Test
     assert_includes e.message, 'boom'
   end
 
-  # Non-JSON body ⇒ never reached Telegram's API ⇒ Rejected (safe fallback).
-  def test_invalid_json_response_is_rejected
+  def test_invalid_json_response_keeps_delivery_unconfirmed
     c = TelegramRichClient.new(token: 'T', http_post: ->(_u, _j) { '<html>502</html>' })
-    assert_raises(TelegramRichClient::Rejected) { c.send_rich(chat_id: 1, markdown: 'x') }
+    assert_raises(TelegramRichClient::Ambiguous) { c.send_rich(chat_id: 1, markdown: 'x') }
   end
 
   def test_missing_token_raises

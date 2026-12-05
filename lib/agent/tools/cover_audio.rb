@@ -103,9 +103,8 @@ Agent::ToolRegistry.register(
     end
 
     PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
-    task = BackgroundTask.create!(
+    task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'suno_cover_audio',
-      chat_id: ctx[:chat_id],
       max_attempts: 60,
       params: {
         upload_url:       upload_url,
@@ -124,7 +123,7 @@ Agent::ToolRegistry.register(
         retry_of_task_id: retry_src&.id,
         forum_thread_id:  ctx[:forum_thread_id] || rp['forum_thread_id'],
         user_uid:         ctx[:user]&.uid,
-      }.to_json
+      }
     )
     suffix = args['with_cover_art'] == true ? ' (после трека придёт обложка)' : ''
     Agent::ToolResult.action(

@@ -56,20 +56,24 @@ module Commands
       # the Phrase collection.
       explicitly_addressed = !m.nil? || reply_to_bot?
       phrase = explicitly_addressed ? maybe_save_phrase(text) : nil
-      thread_id = message.message_thread_id if AudioAttachment.forum?(message)
-      photo_message, file_id = photo_source(thread_id)
+      forum_chat = AudioAttachment.forum?(message)
+      thread_id = message.message_thread_id if forum_chat
+      photo_message, file_id = photo_source(thread_id, forum_chat: forum_chat)
       replied_image = download_photo(file_id) if file_id
       audio = attached_audio
+      reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
+      history = context_with_live_reply(get_chat_context, reply_source)
+      lookup = knowledge_query(text, reply_source)
 
       reply = Agent::Runner.new(
-        text: text, original_request_text: original, context: get_chat_context,
-        knowledge: get_relevant_knowledge(text),
+        text: text, original_request_text: original, context: history,
+        knowledge: lookup ? get_relevant_knowledge(lookup) : '',
         radio: radio, chat_id: chat_id, user: user, api: bot&.api,
         image: replied_image, phrase: phrase, audio: audio,
         photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,
         reply_to_message_id: message.reply_to_message&.message_id,
         message_id: message.message_id,
-        forum_thread_id: thread_id,
+        forum_thread_id: thread_id, forum_chat: forum_chat,
         private_chat: message.chat&.type == 'private'
       ).run
       CommandResult.text(reply, reply_to_message_id: message.message_id)
@@ -77,17 +81,84 @@ module Commands
 
     private
 
-    def photo_source(thread_id)
+    def live_reply_context(thread_id, forum_chat:)
+      target = message.reply_to_message
+      return unless target&.message_id.is_a?(Integer) && target.message_id.positive?
+      return if target.chat && target.chat.id != chat_id
+      return if forum_chat && target.message_thread_id != thread_id
+
+      from = target.from
+      role = from&.id == Settings.telegram['token'].split(':').first.to_i ? 'bot' : 'user'
+      author = if role == 'bot'
+        { 'name' => 'Жзяцля' }
+      elsif from
+        { 'uid' => from.id, 'username' => from.username, 'first_name' => from.first_name, 'last_name' => from.last_name }.compact
+      else
+        { 'unknown' => true }
+      end
+      parent = target.reply_to_message if target.respond_to?(:reply_to_message)
+      quoted = message.quote if message.respond_to?(:quote)
+      forward = target.forward_origin if target.respond_to?(:forward_origin)
+      edited = target.edit_date if target.respond_to?(:edit_date)
+      { 'id' => target.message_id, 'thread' => thread_id, 'role' => role, 'who' => author,
+        'msg' => target.text.presence || target.caption.presence,
+        'quote' => quoted&.text, 'reply_to' => parent&.message_id,
+        'fwd' => (true if forward), 'edited' => (true if edited) }.compact
+    end
+
+    def context_with_live_reply(context, reply_source)
+      return context unless reply_source
+
+      rows = context.is_a?(Array) ? context : JSON.parse(context.to_s.presence || '[]')
+      rows = [] unless rows.is_a?(Array)
+      index = rows.index { |row| row.is_a?(Hash) && row['id'] == reply_source['id'] }
+      if index
+        stored = rows[index]
+        merged = stored.merge(reply_source)
+        live_body = reply_source['msg']
+        stored_body = stored['msg'].to_s
+        # A partial live representation must not shrink a stored source.
+        # An edited live message can intentionally remove the old suffix.
+        if !reply_source['edited'] && live_body && stored_body.start_with?(live_body)
+          merged['msg'] = stored_body
+        end
+        rows[index] = merged
+      else
+        rows << reply_source
+      end
+      JSON.generate(rows)
+    rescue JSON::ParserError
+      JSON.generate([reply_source])
+    end
+
+    def knowledge_query(text, reply_source)
+      return if text.to_s.match?(ChatContext::PROOF_FOLLOWUP) ||
+                text.to_s.match?(/\A\s*(?:(?:пожалуйста|please),?\s+)?(?:пруфани|проверь|подтверди|поищи|погугли|загугли|search|verify|look up)\b/i) ||
+                text.to_s.match?(/\A\s*(?:переведи|перескажи|суммируй|translate|summarize)\b/i) ||
+                text.to_s.match?(ChatContext::EXPLICIT_SOURCE_REQUEST) ||
+                (reply_source && text.to_s.length >= 240)
+
+      if text.to_s.match?(/\A\s*(?:а\s+)?(?:он|она|они|это|тот|та)[?!\s]*\z/i)
+        return reply_source&.values_at('quote', 'msg')&.find(&:present?)
+      end
+
+      text
+    end
+
+    def photo_source(thread_id, forum_chat: false)
       [message, message.reply_to_message].compact.each do |candidate|
+        next if forum_chat && candidate.message_thread_id != thread_id
+
         photos = candidate.photo
         return [candidate, photos.last.file_id] if photos.is_a?(Array) && !photos.empty?
       end
 
       reply = message.reply_to_message
       return unless reply&.respond_to?(:document) && reply.document && reply_to_bot?
+      return if forum_chat && reply.message_thread_id != thread_id
 
       scope = Message.where(chat_id: chat_id, message_id: reply.message_id, role: 'bot')
-      scope = scope.where(message_thread_id: thread_id) if thread_id
+      scope = scope.where(message_thread_id: thread_id) if forum_chat
       file_id = scope.pick(:attachment_photo_file_id)
       [reply, file_id] if file_id && file_id == reply.document.file_id
     end

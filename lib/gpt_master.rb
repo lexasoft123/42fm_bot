@@ -1,5 +1,6 @@
 require 'httparty'
 require 'json'
+require 'timeout'
 require_relative 'agent/error_reporter'
 
 class GptMaster
@@ -21,7 +22,7 @@ class GptMaster
   }.freeze
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true, record_usage: true)
+                 report_errors: true, record_usage: true, timeout: nil, debug_dump: true)
     cfg      = self.class.resolve_setting(setting)
     @api_key  = cfg[:api_key]
     @api_url  = cfg[:api_url]
@@ -40,6 +41,8 @@ class GptMaster
     @system_prompt   = system_prompt
     @report_errors   = report_errors
     @record_usage    = record_usage
+    @timeout         = timeout
+    @debug_dump      = debug_dump
   end
 
   def call
@@ -59,7 +62,7 @@ class GptMaster
     retries = 0
     loop do
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      response = HTTParty.post(@api_url, body: body.to_json, headers: headers, timeout: 300)
+      response = post_request(body)
       took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
       if response.code == 200
         parsed = usable_body(response, 'call_raw', body: body, took_ms: took_ms)
@@ -75,7 +78,7 @@ class GptMaster
         LOGGER.warn "#{tag}#call_raw: overloaded, retry #{retries}/#{MAX_RETRIES} in #{delay}s"
         sleep delay
       else
-        detail = error_message(response)
+        detail = @debug_dump ? error_message(response) : 'provider error'
         LOGGER.error "#{tag}#call_raw: #{response.code} #{detail}"
         raise BalanceError, 'LLM provider balance unavailable' if response.code == 402
         report_provider_error('call_raw', response.code, detail)
@@ -132,7 +135,7 @@ class GptMaster
     loop do
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       begin
-        response = HTTParty.post(@api_url, body: body.to_json, headers: headers, timeout: 300)
+        response = post_request(body)
       rescue StandardError => e
         raise unless structured && transport_error?(e)
 
@@ -167,7 +170,7 @@ class GptMaster
             return CallOutcome.new(status: :refused, model: @model, stop_reason: refusal)
           end
         end
-        detail = error['message'] || response.body
+        detail = @debug_dump ? (error['message'] || response.body) : 'provider error'
         LOGGER.error "#{tag}#call: #{response.code} #{detail}"
         report_provider_error('call', response.code, detail)
         return structured ? CallOutcome.new(status: :provider_error, model: @model) : 'жпт не жпт'
@@ -178,6 +181,11 @@ class GptMaster
   def transport_error?(error)
     TRANSPORT_ERRORS.any? { |type| error.is_a?(type) } ||
       (defined?(SOCKSError) && error.is_a?(SOCKSError))
+  end
+
+  def post_request(body)
+    request = -> { HTTParty.post(@api_url, body: body.to_json, headers: headers, timeout: @timeout || 300) }
+    @timeout ? Timeout.timeout(@timeout) { request.call } : request.call
   end
 
   def text_call_outcome(parsed, stop)
@@ -380,9 +388,10 @@ class GptMaster
       return parsed if usable
       problem = "no #{anthropic? ? 'content' : 'choices[0].message'}"
     end
-    raw = response.body.to_s
-    LOGGER.error "#{tag}##{method}: 200 with #{problem} took=#{took_ms}ms: #{raw[0, 300]}"
-    report_provider_error(method, 200, "#{problem}: #{raw[0, 300]}")
+    raw = @debug_dump ? response.body.to_s : ''
+    suffix = raw.empty? ? '' : ": #{raw[0, 300]}"
+    LOGGER.error "#{tag}##{method}: 200 with #{problem} took=#{took_ms}ms#{suffix}"
+    report_provider_error(method, 200, "#{problem}#{suffix}")
     dump_gpt(method: method, body: body, response: { 'unusable_200' => problem,
                                                      'body' => raw[0, 2000] }, stop: nil, took_ms: took_ms)
     nil
@@ -441,6 +450,7 @@ class GptMaster
   # Gated on Settings.chat_gpt['debug_log'] (default true). Safe no-op if
   # GPT_LOGGER isn't set (e.g. during tests / standalone scripts).
   def dump_gpt(method:, body:, response:, stop:, took_ms:)
+    return unless @debug_dump
     return unless defined?(GPT_LOGGER) && GPT_LOGGER
     return if Settings.chat_gpt.key?('debug_log') && !Settings.chat_gpt['debug_log']
     usage = extract_usage(response) || {}

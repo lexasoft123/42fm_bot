@@ -94,6 +94,27 @@ class SunoLanguagePolicyTest < BotTest
     assert_match(/'lyrics'.*дословный текст.*без изменений/i, src)
   end
 
+  def test_genre_correction_distinguishes_the_target_from_the_undesired_render
+    require_relative '../lib/agent/tool_registry'
+    require_relative '../lib/agent/tool_result'
+    require_relative '../lib/agent/tools/suno'
+    require_relative '../lib/rate_limiter'
+
+    brief = 'Слова пусть останутся. Это не хэви металл, а какой-то пауэр металл.'
+    assert_equal ['heavy metal', 'power metal'], SunoSongBrief.genre_correction(brief)
+    assert_nil SunoSongBrief.genre_correction('Сделай не хэви металл, а пауэр металл.')
+    args = { 'genre' => 'power metal', 'negative_tags' => 'heavy metal, хэви-металл, synth' }
+    SunoToolModel.stub(:resolve, ['V6_WILD', nil]) do
+      RateLimiter.stub(:exceeded?, false) do
+        outcome = Agent::ToolRegistry.find('compose_song').handler.call(args, { chat_id: 501, request_text: brief })
+        assert_equal 'queued', outcome.action_status
+      end
+    end
+    params = BackgroundTask.find_by!(chat_id: 501, task_type: 'suno_generate').params_hash
+    assert_equal 'heavy metal', params['genre']
+    assert_equal 'synth, power metal', params['negative_tags']
+  end
+
   def test_add_vocals_tool_carries_rule_via_canonical_constant
     src = File.read(File.join(ROOT, 'lib/agent/tools/add_vocals.rb'))
     assert_match(/SUNO_LANGUAGE_RULE_RU/, src,

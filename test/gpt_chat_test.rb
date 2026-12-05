@@ -171,6 +171,87 @@ class GptChatExecuteTest < BotTest
     assert_equal text, Agent::Runner.last_kwargs[:original_request_text]
   end
 
+  def test_a_pasted_explanation_does_not_send_text_for_memory_lookup
+    c = command("бот Объясни этот текст:\nКомиссия одобрила план.")
+    c.define_singleton_method(:get_relevant_knowledge) { |_q| raise 'unexpected embedding lookup' }
+
+    c.execute
+
+    assert_equal '', Agent::Runner.last_kwargs[:knowledge]
+  end
+
+  def test_general_forum_topic_remains_distinct_from_an_ordinary_group
+    c = command('бот пруфани', type: 'supergroup')
+    telegram_message = c.send(:message)
+    telegram_message.chat.is_forum = true
+    telegram_message.reply_to_message = OpenStruct.new(
+      message_id: 77, message_thread_id: 8, chat: OpenStruct.new(id: -100123),
+      from: OpenStruct.new(id: 88), text: 'Другой топик.'
+    )
+
+    c.execute
+
+    assert Agent::Runner.last_kwargs[:forum_chat]
+    assert_nil Agent::Runner.last_kwargs[:forum_thread_id]
+    assert_empty Agent::Runner.last_kwargs[:context]
+  end
+
+  def test_live_reply_and_selected_quote_are_available_without_a_stored_parent
+    c = command('бот пруфани', type: 'supergroup')
+    telegram_message = c.send(:message)
+    telegram_message.reply_to_message = OpenStruct.new(
+      message_id: 77, chat: OpenStruct.new(id: -100123), from: OpenStruct.new(id: 88),
+      text: 'Введение с другой темой. Выбранное утверждение.',
+      forward_origin: OpenStruct.new(type: 'hidden_user')
+    )
+    telegram_message.quote = OpenStruct.new(text: 'Выбранное утверждение.')
+    c.define_singleton_method(:get_relevant_knowledge) { |_q| raise 'proof follow-ups do not need RAG' }
+
+    c.execute
+
+    source = JSON.parse(Agent::Runner.last_kwargs[:context]).find { |row| row['id'] == 77 }
+    assert_equal 'Выбранное утверждение.', source['quote']
+    assert_equal 'Введение с другой темой. Выбранное утверждение.', source['msg']
+    assert source['fwd']
+    assert_equal 88, source.dig('who', 'uid')
+    assert_equal '', Agent::Runner.last_kwargs[:knowledge]
+  end
+
+  def test_live_reply_keeps_all_4096_characters_without_a_stored_parent
+    c = command('бот переведи это сообщение', type: 'supergroup')
+    telegram_message = c.send(:message)
+    final_sentence = 'Последняя строка тоже нужна.'
+    body = 'а' * (4_096 - final_sentence.length) + final_sentence
+    telegram_message.reply_to_message = OpenStruct.new(
+      message_id: 77, chat: OpenStruct.new(id: -100123), from: OpenStruct.new(id: 88), text: body
+    )
+    telegram_message.quote = OpenStruct.new(text: body[-1_024, 1_024])
+
+    c.execute
+
+    source = JSON.parse(Agent::Runner.last_kwargs[:context]).find { |row| row['id'] == 77 }
+    assert_equal body, source['msg']
+    assert_equal body[-1_024, 1_024], source['quote']
+  end
+
+  def test_short_live_reply_keeps_the_stored_3500_character_body
+    c = command('бот переведи это сообщение', type: 'supergroup')
+    telegram_message = c.send(:message)
+    final_sentence = 'Отдельное заключительное предложение.'
+    body = 'а' * (3_500 - final_sentence.length) + final_sentence
+    stored = Message.create!(chat_id: -100123, role: 'user', message_id: 77, body: body)
+    c.define_singleton_method(:get_chat_context) { JSON.generate([ChatContext.serialize_msg(stored)]) }
+    telegram_message.reply_to_message = OpenStruct.new(
+      message_id: 77, chat: OpenStruct.new(id: -100123), from: OpenStruct.new(id: 88), text: body[0, 3_000]
+    )
+
+    c.execute
+
+    source = JSON.parse(Agent::Runner.last_kwargs[:context]).find { |row| row['id'] == 77 }
+    assert_equal body, source['msg']
+    refute source.key?('quote')
+  end
+
   def test_photo_download_failure_retains_source_identity
     c = command('Бот Что на фото?', type: 'supergroup')
     c.send(:message).photo = [OpenStruct.new(file_id: 'photo')]

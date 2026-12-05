@@ -7,8 +7,24 @@ class BackgroundTask < ActiveRecord::Base
 
   LIFECYCLE_PHASES = %w[queued processing retrying delivering persisting_delivery completed failed cancelled].freeze
   DELIVERY_STATUSES = %w[unknown pending delivered failed].freeze
+  AGENT_MEDIA_TYPES = %w[image_generate suno_generate suno_add_vocals suno_cover_audio
+                         suno_cover_art suno_wav_convert suno_separate_vocals].freeze
 
   scope :pending, -> { where(status: 'pending') }
+
+  def self.enqueue_agent_media!(context, task_type:, max_attempts:, params:)
+    origin = context[:message_id]
+    if context[:user_initiated] && origin.is_a?(Integer) && origin.positive?
+      params = params.merge(origin_message_id: origin)
+    end
+    create!(chat_id: context[:chat_id], task_type: task_type, max_attempts: max_attempts, params: params.to_json)
+  end
+
+  def self.agent_media_for_message(chat_id, message_id)
+    where(chat_id: chat_id, task_type: AGENT_MEDIA_TYPES)
+      .where("CASE WHEN json_valid(params) THEN json_extract(params, '$.origin_message_id') END = ?", message_id)
+      .order(:id)
+  end
 
   def params_hash
     @params_hash ||= JSON.parse(params || '{}')

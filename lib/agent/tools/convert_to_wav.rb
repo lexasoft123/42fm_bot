@@ -56,9 +56,8 @@ Agent::ToolRegistry.register(
     source_title = source&.params_hash&.dig('title')
     source_performer = source&.params_hash&.dig('artist').to_s
 
-    task = BackgroundTask.create!(
+    task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'suno_wav_convert',
-      chat_id: ctx[:chat_id],
       max_attempts: 60,
       params: {
         source_task_id:    suno_task_id,
@@ -67,7 +66,7 @@ Agent::ToolRegistry.register(
         clip_index:        clip_index,
         forum_thread_id:   ctx[:forum_thread_id],
         user_uid:          ctx[:user]&.uid,
-      }.to_json
+      }
     )
     Agent::ToolResult.action(
       status: :queued, action: 'convert_to_wav', task_id: task.id, task_type: task.task_type,

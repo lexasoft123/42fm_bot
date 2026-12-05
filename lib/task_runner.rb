@@ -26,6 +26,8 @@ class TaskRunner
   @handlers = {}
   @thread = nil
   @mutex = Mutex.new
+  @poll_wakeup = ConditionVariable.new
+  @poll_requested = false
   @processing = Set.new
   @processing_mutex = Mutex.new
   @pool = nil
@@ -71,6 +73,13 @@ class TaskRunner
       )
     end
 
+    def wake
+      @mutex.synchronize do
+        @poll_requested = true
+        @poll_wakeup.signal
+      end
+    end
+
     def start(bot_api)
       @mutex.synchronize do
         if @thread&.alive?
@@ -82,7 +91,10 @@ class TaskRunner
         @thread = Thread.new do
           loop do
             @runner.poll_cycle
-            sleep POLL_INTERVAL
+            @mutex.synchronize do
+              @poll_wakeup.wait(@mutex, POLL_INTERVAL) unless @poll_requested
+              @poll_requested = false
+            end
           end
         end
       end
@@ -115,11 +127,12 @@ class TaskRunner
 
     tasks.each do |task|
       next unless self.class.claim(task.id)
-      self.class.pool.post do
+      posted = self.class.pool.post do
         ActiveRecord::Base.connection_pool.with_connection { process_one(task.id) }
       ensure
         self.class.release(task.id)
       end
+      self.class.release(task.id) unless posted
     end
   end
 
@@ -158,16 +171,14 @@ class TaskRunner
       task.increment_attempts!
       if task.reload.timed_out?
         LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}: task #{task.id} (#{task.task_type}) timed out after #{task.attempts} attempts"
-        if deterministic_image_failure_event?(task)
+        if deterministic_failure_event?(task)
           # A timeout cannot prove whether Telegram accepted a request whose
           # response was lost. Preserve the receipt when present; otherwise
           # leave delivery unknown instead of claiming it failed.
           delivery = task.params_hash['reply_receipt'] ? 'delivered' : 'unknown'
           task.mark_failed!('failure notice delivery exhausted', delivery_status: delivery)
         else
-          task.mark_failed!('timeout')
-          notify_chat(task.chat_id, "Задача не выполнена (таймаут)")
-          Agent::ErrorReporter.report_task_failure(task, source: 'task_runner.timeout')
+          fail_task(task, 'timeout', notice: 'Задача не выполнена (таймаут)', source: 'task_runner.timeout')
         end
       end
     when :failed
@@ -200,17 +211,24 @@ class TaskRunner
     permanent = TaskDeliveryErrors.definitive_telegram_rejection?(e) ||
                 (!structured_telegram && e.message.match?(PERMANENT_ERROR_RE))
     if task.reload.timed_out? || permanent
-      task.mark_failed!(safe_message)
-      notify_chat(task.chat_id, "Ошибка: #{safe_message.truncate(200)}")
-      Agent::ErrorReporter.report_task_failure(task, source: "task_handler.#{task.task_type}")
+      if deterministic_failure_event?(task)
+        delivery = task.params_hash['reply_receipt'] ? 'delivered' : 'unknown'
+        task.mark_failed!(safe_message, delivery_status: delivery)
+      else
+        fail_task(task, safe_message, notice: "Ошибка: #{safe_message.truncate(200)}",
+                  source: "task_handler.#{task.task_type}")
+      end
     elsif task.status == 'pending' && task.lifecycle_phase != 'retrying'
       task.mark_retrying!
     end
   end
 
-  def deterministic_image_failure_event?(task)
-    return false unless task.task_type == 'agent_event' && defined?(ImageFailureNotice)
-    ImageFailureNotice::EVENT_TEXT.key?(task.params_hash['event_type'].to_s)
+  def deterministic_failure_event?(task)
+    return false unless task.task_type == 'agent_event'
+
+    type = task.params_hash['event_type'].to_s
+    Agent::ErrorReporter::REPLY_DELIVERY_NOTICE_TYPES.include?(type) ||
+      (defined?(ImageFailureNotice) && ImageFailureNotice::EVENT_TEXT.key?(type))
   rescue JSON::ParserError
     false
   end
@@ -227,9 +245,30 @@ class TaskRunner
     nil
   end
 
-  def notify_chat(chat_id, text)
-    resp = @api.sendMessage(chat_id: chat_id, text: text)
-    Message.persist_bot_reply(chat_id: chat_id, body: text, response: resp)
+  def fail_task(task, reason, notice:, source:)
+    # Re-read delivery checkpoints instead of trusting the handler's memoized
+    # params, which may have changed immediately before an unsuccessful write.
+    task = BackgroundTask.find(task.id) if task.task_type == 'web_search'
+    if task.task_type == 'web_search' && task.params_hash['reply_started']
+      if task.params_hash['reply_receipt']
+        task.mark_failed!('search_reply_persistence_failed', delivery_status: 'delivered')
+      else
+        task.mark_failed!('search_reply_unconfirmed', delivery_status: 'unknown')
+      end
+    else
+      task.mark_failed!(reason)
+      unless task.task_type == 'web_search'
+        notify_chat(task.chat_id, notice, forum_thread_id: Agent::ErrorReporter.task_forum_thread_id(task))
+      end
+    end
+    Agent::ErrorReporter.report_task_failure(task, source: source)
+  end
+
+  def notify_chat(chat_id, text, forum_thread_id: nil)
+    params = { chat_id: chat_id, text: text }
+    params[:message_thread_id] = forum_thread_id if forum_thread_id
+    resp = @api.sendMessage(**params)
+    Message.persist_bot_reply(chat_id: chat_id, body: text, response: resp, message_thread_id: forum_thread_id)
   rescue => e
     LOGGER.warn "[chat=#{chat_id}] #{self.class.name}: failed to notify chat: #{e.class}: #{e.message}"
   end

@@ -133,6 +133,23 @@ class ListenSupervisorTest < Minitest::Test
     assert_equal 2, attempts
   end
 
+  def test_first_handshake_failure_reconnects_immediately_then_applies_backoff
+    bot = FakeClient.new({ offset: 42 })
+    attempts = 0
+    bot.define_singleton_method(:listen) do |&block|
+      attempts += 1
+      raise Faraday::SSLError, 'SSL_connect returned=1 state=error: unexpected eof' if attempts <= 2
+      block.call(:update)
+    end
+    runner = ListenSupervisor.new('t', logger: Logger.new(IO::NULL), retry_delay: 5)
+    sleeps = []
+    runner.stub(:sleep, ->(delay) { sleeps << delay }) do
+      runner.listen(bot) { |update| assert_equal :update, update }
+    end
+    assert_equal [5], sleeps
+    assert_equal 42, bot.options[:offset]
+  end
+
   def test_dispatch_exception_is_left_to_outer_supervisor
     bot = FakeClient.new({ offset: 42 })
     bot.define_singleton_method(:listen) { |&block| block.call(:update) }

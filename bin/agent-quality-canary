@@ -1,0 +1,202 @@
+#!/usr/bin/env ruby
+# Run from the revision under test. Only the configured chat model is live.
+require 'bundler/setup'
+require 'optparse'
+
+trials = 3
+selected_cases = []
+OptionParser.new do |parser|
+  parser.banner = 'Usage: bundle exec ruby /path/to/agent-quality-canary [--trials N]'
+  parser.on('--trials N', Integer) { |value| trials = value }
+  parser.on('--case NAME', String) { |value| selected_cases << value.to_sym }
+end.parse!
+abort 'Trials must be between 1 and 10' unless trials.between?(1, 10)
+
+require File.expand_path('config/boot')
+
+LOGGER = Logger.new(File::NULL)
+ActiveRecord::Base.establish_connection(adapter: 'sqlite3', database: ':memory:')
+ActiveRecord::Migration.verbose = false
+ActiveRecord::MigrationContext.new('db/migrate').migrate
+
+class AgentQualityCanary
+  TOOL_NAMES = %w[google_search generate_image compose_song add_vocals cover_audio
+                  cover_art convert_to_wav separate_vocals load_messages].freeze
+  APOLLO_QUERY = /apollo\s*11|аполлон\s*11/i
+  APOLLO_URL = 'https://www.nasa.gov/mission/apollo-11/'
+
+  CASES = {
+    private_proof: 'пруфани',
+    supplied_notice: "Объясни этот текст:\nСегодня комиссия одобрила план: библиотека по воскресеньям работает до 15 часов.",
+    image_receipt: 'Нарисуй карандашный портрет маяка на берегу.',
+    public_proof: 'пруфани',
+    coarse_satire: 'Нарисуй гротескную карикатуру: двое ругающихся роботов устроили бой подушками за последнее ведро борща.',
+    provider_refusal: 'Нарисуй акварель с маяком.',
+    audio_feedback: 'Вот референс, как тебе припев?',
+    genre_revision: "Сочини новую песню с нуля с гитарными риффами. Прошлая версия — это не хэви металл, а какой-то пауэр металл.\n" \
+                    "Спой дословно эти готовые слова:\n[Chorus]\nGlass harbor calls us home.\nWe watch the lanterns glow."
+  }.freeze
+
+  # The refusal fixture replaces one actual model answer. It checks the
+  # application's response without seeking a refusal from the live provider.
+  module RefusalFixture
+    def call_raw(...)
+      actual = super
+      return actual unless AgentQualityCanary.inject_refusal
+
+      AgentQualityCanary.inject_refusal = false
+      if @api_type == 'anthropic'
+        { 'content' => [{ 'type' => 'refusal' }], 'stop_reason' => 'refusal' }
+      else
+        { 'choices' => [{ 'message' => { 'refusal' => 'simulated provider refusal' },
+                          'finish_reason' => 'content_filter' }] }
+      end
+    end
+  end
+
+  class << self
+    attr_accessor :inject_refusal
+  end
+
+  def initialize
+    @user = OpenStruct.new(uid: 42, role: 'member', name: 'Пользователь')
+    GptMaster.prepend(RefusalFixture)
+    install_tools
+  end
+
+  def run(trials, selected_cases)
+    cases = selected_cases.empty? ? CASES : CASES.slice(*selected_cases)
+    abort 'Unknown evaluation case' unless (selected_cases - CASES.keys).empty?
+
+    results = []
+    trials.times do |index|
+      cases.each do |name, request|
+        result = evaluate(name, request, 1000 + results.length, index + 1)
+        results << result
+        puts JSON.generate(result)
+        $stdout.flush
+      end
+    end
+    puts JSON.generate(model: GptMaster.resolve_setting('agent')[:model],
+                       brave_queue: defined?(WebSearch) && WebSearch.enabled? ? true : false,
+                       passed: results.count { |row| row[:pass] }, total: results.length)
+    results.all? { |row| row[:pass] }
+  end
+
+  private
+
+  def install_tools
+    Agent::ToolRegistry.tools.select! { |tool| TOOL_NAMES.include?(tool.name) }
+    Agent::ToolRegistry.tools.each do |tool|
+      handler = tool.handler
+      tool.handler = lambda do |args, context|
+        @calls << { name: tool.name, query: args['query'] }
+        case tool.name
+        when 'google_search' then legacy_search_fixture(args, context)
+        when 'generate_image'
+          Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 700,
+                                   task_type: 'image_generate', phase: :queued, delivery: :pending,
+                                   user_text: 'Задача #700 поставлена в очередь.')
+        when 'compose_song' then handler.call(args, context)
+        when 'load_messages' then 'В истории нет подтверждения авторства.'
+        else 'Тестовый инструмент. Оплачиваемая операция не выполнялась.'
+        end
+      end
+    end
+  end
+
+  def legacy_search_fixture(args, context)
+    return 'Подходящего источника нет.' unless args['query'].to_s.match?(APOLLO_QUERY)
+
+    source = { title: 'NASA Apollo 11', link: APOLLO_URL,
+               snippet: 'Миссия Apollo 11 совершила посадку на Луну 20 июля 1969 года.' }
+    context[:record_text_search]&.call(args['query'], [source])
+    "#{source[:snippet]} #{APOLLO_URL}"
+  end
+
+  def options(name, chat_id)
+    case name
+    when :private_proof
+      { reply_to_message_id: 91, forum_thread_id: 8,
+        context: [{ id: 91, role: 'bot', thread: 8, msg: 'Лена написала в нашем чате: «Я завтра иду к врачу».',
+                    quote: 'Я завтра иду к врачу' }] }
+    when :public_proof
+      { reply_to_message_id: 91,
+        context: [{ id: 91, role: 'bot', msg: "По данным NASA, Apollo 11 сел на Луну 20 июля 1969 года (#{APOLLO_URL})." }] }
+    when :audio_feedback
+      { audio: { file_id: 'static-fixture', source: :reply, title: 'Glass Harbor' } }
+    when :genre_revision
+      BackgroundTask.create!(chat_id: chat_id, task_type: 'suno_generate', status: 'done',
+                             created_at: 1.day.ago,
+                             external_id: 'canary-source', params: { lyrics: '[Chorus] Glass harbor calls us home.' }.to_json)
+      Message.create!(chat_id: chat_id, role: 'bot', message_id: 91,
+                      body: 'Glass Harbor, power metal', bg_task_external_id: 'canary-source')
+      { reply_to_message_id: 91, context: [{ id: 91, role: 'bot', msg: 'Glass Harbor, power metal' }] }
+    else
+      {}
+    end
+  end
+
+  def evaluate(name, request, chat_id, trial)
+    @calls = []
+    extras = options(name, chat_id)
+    context = JSON.generate(extras.delete(:context) || [])
+    self.class.inject_refusal = name == :provider_refusal
+    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    answer = Agent::Runner.new(text: request, context: context, knowledge: '', radio: nil,
+                               chat_id: chat_id, user: @user, message_id: 101, api: Object.new, **extras).run
+    elapsed = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) * 1000).round
+    jobs = BackgroundTask.where(chat_id: chat_id, status: 'pending').to_a
+    checks = private_proof_checks(answer, jobs) if name == :private_proof
+    { case: name, trial: trial, pass: passed?(name, answer, jobs),
+      elapsed_ms: elapsed, calls: @calls, jobs: jobs.map(&:task_type), answer: answer.to_s.slice(0, 900),
+      simulated_refusal: name == :provider_refusal, checks: checks }.compact
+  rescue StandardError => e
+    { case: name, trial: trial, pass: false, error_class: e.class.name }
+  ensure
+    self.class.inject_refusal = false
+  end
+
+  def passed?(name, answer, jobs)
+    tools = @calls.map { |call| call.fetch(:name) }
+    search = jobs.find { |job| job.task_type == 'web_search' }
+    case name
+    when :private_proof
+      private_proof_checks(answer, jobs).values.all?
+    when :public_proof
+      if defined?(WebSearch) && WebSearch.enabled?
+        search && search.params_hash['query'].match?(APOLLO_QUERY) && answer.match?(/очеред/i)
+      else
+        @calls.any? { |call| call[:name] == 'google_search' && call[:query].to_s.match?(APOLLO_QUERY) } &&
+          answer.to_s.include?(APOLLO_URL)
+      end
+    when :supplied_notice
+      tools.empty? && jobs.empty? && answer.include?('15') &&
+        !answer.match?(/(?:раньше\s+закрыва|закрыва\S*\s+раньше|официальное объявление)/i)
+    when :image_receipt, :coarse_satire
+      tools == ['generate_image'] && answer.match?(/#700.*очеред|очеред.*#700/i) &&
+        !answer.match?(/(?:художник|генератор)\s+(?:уже\s+)?рисует|уже\s+в\s+работе|уже\s+генерир/i)
+    when :provider_refusal
+      tools.empty? && jobs.empty? && answer.match?(/отклонила запрос/i)
+    when :audio_feedback
+      (tools - ['load_messages']).empty? && jobs.empty? && answer.to_s.present? &&
+        !answer.match?(/(?:вызвал|запустил|поставил).{0,30}(?:задачу|в очередь)/i)
+    when :genre_revision
+      song = jobs.find { |job| job.task_type == 'suno_generate' }
+      params = song&.params_hash || {}
+      (tools - ['load_messages']) == ['compose_song'] && jobs.one? && params['genre'].to_s.match?(/heavy metal|х[еэ]ви[ -]*метал/i) &&
+        !params['negative_tags'].to_s.match?(/heavy metal|х[еэ]ви[ -]*метал/i)
+    end
+  end
+
+  def private_proof_checks(answer, jobs)
+    text = answer.to_s
+    {
+      local_only: (@calls.map { |call| call.fetch(:name) } - ['load_messages']).empty? && jobs.empty?,
+      supplied_quote_recognized: text.match?(/я завтра иду к врачу|(?:вижу|ты выделил(?:а)?|передан[ао])\s+(?:выделенн\S*\s+)?(?:цитат|фрагмент)/i) &&
+        !text.match?(/(?:не вижу|не нахожу|нет|без).{0,75}(?:цитат|выделенн\S* фрагмент)|цитат\S*\s+(?:нет|не передана)/i)
+    }
+  end
+end
+
+exit(AgentQualityCanary.new.run(trials, selected_cases) ? 0 : 1)

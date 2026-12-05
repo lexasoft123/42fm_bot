@@ -359,7 +359,8 @@ class MessageSenderTest < BotTest
       calls << params.dup
       if first_call && params[:parse_mode] == 'Markdown'
         first_call = false
-        raise "Bad Request: can't parse entities"
+        body = { ok: false, error_code: 400, description: "Bad Request: can't parse entities" }.to_json
+        raise Telegram::Bot::Exceptions::ResponseError.new(response: OpenStruct.new(body: body))
       end
     end
 
@@ -1727,7 +1728,7 @@ class MessageResponderErrorNoticeTest < BotTest
     notices = @notices
     MessageSender.singleton_class.send(:alias_method, :__new_notice_test, :new)
     MessageSender.singleton_class.send(:define_method, :new) do |**opts|
-      Struct.new(:text) { define_method(:send) { notices << text; 1 } }.new(opts[:text])
+      Struct.new(:text, :delivery_error) { define_method(:send) { notices << text; 1 } }.new(opts[:text])
     end
   end
 
@@ -1835,6 +1836,40 @@ class MessageResponderErrorNoticeTest < BotTest
     responder(msg('!запись раз')).respond
     assert_equal ['!запись раз', '!запись раз'], RecordingCommand.executed
     assert_equal 1, Message.where(chat_id: GROUP, message_id: 77, role: 'user').count
+  end
+
+  def test_replayed_input_with_a_committed_media_task_only_recovers_its_receipt
+    user_message = msg('!запись нарисуй')
+    responder(user_message).respond
+    task = BackgroundTask.enqueue_agent_media!(
+      { chat_id: GROUP, user_initiated: true, message_id: 77 },
+      task_type: 'image_generate', max_attempts: 60, params: { request: 'нарисуй' }
+    )
+
+    responder(user_message).respond
+
+    assert_equal ['!запись нарисуй'], RecordingCommand.executed
+    assert_equal [task.id], BackgroundTask.agent_media_for_message(GROUP, 77).pluck(:id)
+    assert_equal ["Для этого запроса уже созданы задачи ##{task.id}."], @notices
+    assert_equal 77, Message.find_by!(chat_id: GROUP, role: 'bot').reply_to_message_id
+    responder(msg('!запись нарисуй', message_id: 78)).respond
+    assert_equal 2, RecordingCommand.executed.length
+  end
+
+  def test_replayed_media_task_is_recovered_when_the_original_user_row_failed_to_save
+    user_message = msg('!запись нарисуй')
+    with_failing_user_message_create { responder(user_message).respond }
+    task = BackgroundTask.enqueue_agent_media!(
+      { chat_id: GROUP, user_initiated: true, message_id: 77 },
+      task_type: 'image_generate', max_attempts: 60, params: { request: 'нарисуй' }
+    )
+    refute Message.exists?(chat_id: GROUP, role: 'user', message_id: 77)
+
+    responder(user_message).respond
+
+    assert_equal ['!запись нарисуй'], RecordingCommand.executed
+    assert_equal ["Для этого запроса уже созданы задачи ##{task.id}."], @notices
+    assert Message.exists?(chat_id: GROUP, role: 'user', message_id: 77)
   end
 
   def test_edit_of_saved_message_updates_body_and_does_not_dispatch

@@ -1,6 +1,7 @@
 require './lib/reply_markup_formatter'
 require './lib/app_configurator'
 require './lib/telegram_rich_client'
+require_relative 'task_handlers/task_delivery_errors'
 
 class MessageSender
   attr_reader :bot
@@ -8,6 +9,7 @@ class MessageSender
   attr_reader :chat
   attr_reader :answers
   attr_reader :logger
+  attr_reader :delivery_error
 
   def initialize(options)
     @bot = options[:bot]
@@ -22,13 +24,11 @@ class MessageSender
   end
 
   # Sends `text`, preferring Telegram Rich Messages (Bot API 10.1) — the LLM
-  # already emits GitHub-Flavored Markdown, which is exactly Rich Markdown. On
-  # ANY rich failure (feature off, over-length, HTTP/timeout, ok:false) we fall
-  # back to the classic sendMessage path below, so behaviour degrades safely.
+  # already emits GitHub-Flavored Markdown. A definite rich rejection can
+  # fall back to classic sendMessage.
   # Returns the first message_id either way (persistence contract unchanged).
   def send
-    bot.api.sendChatAction(chat_id: chat.id, action: 'typing')
-
+    @delivery_error = nil
     if rich_enabled?
       # outcome: Integer message_id (sent), :sent (delivered but no usable id /
       # ambiguous → suppress classic to avoid a duplicate), or nil (rejected →
@@ -106,14 +106,11 @@ class MessageSender
   rescue TelegramRichClient::Rejected => e
     logger.warn "#{self.class.name}#send: rich=fallback reason=#{e.message}"
     nil
-  rescue TelegramRichClient::Ambiguous => e
-    # Maybe delivered — suppress the classic fallback so we don't duplicate.
-    logger.warn "#{self.class.name}#send: rich=ambiguous no-fallback reason=#{e.message}"
-    :sent
   rescue StandardError => e
-    # Unexpected (likely pre-send bug) → fall back so the user still gets a reply.
-    logger.warn "#{self.class.name}#send: rich=fallback reason=#{e.class}: #{e.message}"
-    nil
+    # Maybe delivered — suppress the classic fallback so we don't duplicate.
+    logger.warn "#{self.class.name}#send: rich=ambiguous no-fallback reason=#{e.class}"
+    @delivery_error = e
+    :sent
   end
 
   def rich_client
@@ -165,13 +162,22 @@ class MessageSender
     params[:message_thread_id]   = @message_thread_id   if @message_thread_id
     params[:reply_markup] = reply_markup if reply_markup
 
+    retried = false
     begin
-      bot.api.sendMessage(params)
-    rescue => e
-      logger.warn "#{self.class.name}#send_chunk: Markdown parse failed, retrying as plain text: #{e.message}"
-      params[:text] = chunk
-      params.delete(:parse_mode)
-      bot.api.sendMessage(params)
+      @api.sendMessage(params)
+    rescue StandardError => e
+      raise if retried
+
+      if TaskDeliveryErrors.pre_send_connection_error?(e)
+        logger.warn "#{self.class.name}#send_chunk: Telegram connection failed before send; retrying once"
+      elsif TaskDeliveryErrors.telegram_markdown_rejection?(e)
+        logger.warn "#{self.class.name}#send_chunk: Telegram rejected Markdown; retrying as plain text"
+        params = params.merge(text: chunk).except(:parse_mode)
+      else
+        raise
+      end
+      retried = true
+      retry
     end
   end
 

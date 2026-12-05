@@ -1,6 +1,7 @@
 require 'net/http'
 require 'json'
 require 'uri'
+require_relative 'task_handlers/task_delivery_errors'
 
 # Minimal client for Telegram's Rich Messages API (Bot API 10.1, June 2026):
 # sends a message via `sendRichMessage` using the Rich Markdown field (GitHub
@@ -16,7 +17,7 @@ require 'uri'
 # automatically, same as every other outbound request.
 class TelegramRichClient
   class Error < StandardError; end
-  # Definitely NOT delivered (over-length, ok:false, connect/write failure) —
+  # Definitely NOT delivered (over-length, ok:false, connection failure) —
   # the caller may safely fall back to a classic sendMessage.
   class Rejected < Error; end
   # Possibly delivered: the request went out but the response never arrived
@@ -57,11 +58,10 @@ class TelegramRichClient
     parsed =
       begin
         JSON.parse(raw)
-      rescue JSON::ParserError => e
-        # A non-JSON body means the request never reached Telegram's API layer
-        # (proxy/gateway error) → the message was not created → safe to fall back.
-        raise Rejected, "non-JSON response: #{e.message}"
+      rescue JSON::ParserError
+        raise Ambiguous, 'unreadable Telegram response'
       end
+    raise Ambiguous, 'unexpected Telegram response' unless parsed.is_a?(Hash) && [true, false].include?(parsed['ok'])
     raise Rejected, "not ok: #{parsed['description']}" unless parsed['ok']
     parsed['result']
   end
@@ -72,8 +72,8 @@ class TelegramRichClient
   # {ok:false,description} body on bad requests, so 4xx isn't a transport error
   # here — send_rich parses the body and checks `ok`. Transport failures are
   # classified: a read timeout AFTER the request was sent is Ambiguous (Telegram
-  # may have created the message → no classic fallback); a connect/write failure
-  # means it never went out → Rejected (safe to fall back).
+  # may have created the message → no classic fallback); a failure establishing
+  # the connection is Rejected (safe to fall back).
   def request(method, body)
     url  = "#{@base_url}/bot#{@token}/#{method}"
     json = body.to_json
@@ -85,16 +85,18 @@ class TelegramRichClient
     http.open_timeout  = @timeout
     http.write_timeout = @timeout
     http.read_timeout  = @timeout
+    http.max_retries   = 0
     req = Net::HTTP::Post.new(uri.request_uri, 'Content-Type' => 'application/json')
     req.body = json
     http.request(req).body
   rescue Net::ReadTimeout => e
     raise Ambiguous, "read timeout after send: #{e.class}"
-  rescue Net::OpenTimeout, Net::WriteTimeout, SocketError, SystemCallError => e
-    raise Rejected, "connect/write failed: #{e.class}: #{e.message}"
   rescue Rejected, Ambiguous
     raise
   rescue => e
+    if TaskDeliveryErrors.pre_send_connection_error?(e) || e.is_a?(SocketError)
+      raise Rejected, "connection failed before send: #{e.class}"
+    end
     # Unknown transport state → conservatively treat as maybe-sent.
     raise Ambiguous, "transport error: #{e.class}: #{e.message}"
   end

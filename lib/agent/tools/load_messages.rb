@@ -12,7 +12,10 @@ Agent::ToolRegistry.register(
     count     = args['count'].to_i
     count     = count < 1 ? 10 : [count, 50].min
 
-    anchor_ts = Message.where(chat_id: ctx[:chat_id], message_id: anchor_id).pluck(:created_at).first
+    anchor = Message.where(chat_id: ctx[:chat_id], message_id: anchor_id)
+    scoped_topic = ctx[:forum_chat] || !ctx[:forum_thread_id].nil?
+    anchor = anchor.where(message_thread_id: ctx[:forum_thread_id]) if scoped_topic
+    anchor_ts = anchor.pick(:created_at)
     unless anchor_ts
       next "Сообщение с id=#{anchor_id} не найдено в базе — возможно это картинка/аудио/стикер без сохранённого текста, или сообщение пришло до того как бот начал сохранять message_id. Посмотри ближайшие сообщения в контексте по времени."
     end
@@ -20,6 +23,7 @@ Agent::ToolRegistry.register(
     scope = Message.left_outer_joins(:user)
       .select(ChatContext::SELECT_COLS + ', messages.created_at')
       .where(chat_id: ctx[:chat_id])
+    scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if scoped_topic
 
     rows = case direction
     when 'before'

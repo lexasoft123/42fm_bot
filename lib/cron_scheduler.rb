@@ -38,6 +38,8 @@ class CronScheduler
       ActiveRecord::Base.connection_pool.with_connection do
         ChatState.where("scratchpad LIKE ?", '%due_at%').find_each do |state|
           due = Agent::Scratchpad.due_intentions(state.chat_id)
+          legacy, due = due.partition { |intent| Agent::Scratchpad::LEGACY_IMAGE_RETRY.match?(intent['content'].to_s) }
+          Agent::Scratchpad.mark_acted(state.chat_id, legacy.map { |e| e['id'] }) if legacy.any?
           next if due.empty?
           dispatched = dispatch(state.chat_id, due)
           if dispatched

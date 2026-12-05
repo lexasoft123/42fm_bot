@@ -97,11 +97,8 @@ Agent::ToolRegistry.register(
         next Agent::ToolResult.action(status: :failed, action: 'generate_image',
           user_text: "#{RateLimiter.reply(ctx[:chat_id], 'image', role: role)} Повтори запрос ответом на нужное фото через #{mins} мин.")
       end
-      next Agent::ToolResult.deferred(
-        user_text:    RateLimiter.reply(ctx[:chat_id], 'image', role: role),
-        intent:       "нарисовать через #{mins} мин: #{request}",
-        retry_in_min: mins
-      )
+      next Agent::ToolResult.action(status: :failed, action: 'generate_image',
+        user_text: "#{RateLimiter.reply(ctx[:chat_id], 'image', role: role)} Повтори запрос через #{mins} мин.")
     end
 
 
@@ -110,12 +107,12 @@ Agent::ToolRegistry.register(
     known_files = []
     if inline.any? && inline_id.positive?
       scope = Message.where(chat_id: ctx[:chat_id], message_id: inline_id)
-      scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_thread_id]
+      scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_chat] || ctx[:forum_thread_id]
       known_files << scope.pick(:attachment_photo_file_id)
     end
     if source_ids.any?
       scope = Message.where(chat_id: ctx[:chat_id], message_id: source_ids)
-      scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_thread_id]
+      scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_chat] || ctx[:forum_thread_id]
       files = scope.pluck(:message_id, :attachment_photo_file_id).to_h
       if source_ids.any? { |id| files[id].to_s.empty? }
         next Agent::ToolResult.action(status: :failed, action: 'generate_image',
@@ -158,11 +155,10 @@ Agent::ToolRegistry.register(
     params[:input_images] = inline.map { |i| { data: i[:data], media_type: i[:media_type], source_message_id: inline_id.positive? ? inline_id : nil }.compact } if inline.any?
     params[:source_message_ids] = source_ids if source_ids.any?
 
-    task = BackgroundTask.create!(
+    task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'image_generate',
-      chat_id: ctx[:chat_id],
       max_attempts: 60,
-      params: params.to_json
+      params: params
     )
     user_text = edit_intended ? 'Редактирование картинки поставлено в очередь' \
                                 : 'Картинка поставлена в очередь генерации'

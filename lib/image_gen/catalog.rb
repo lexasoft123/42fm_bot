@@ -21,6 +21,7 @@ module ImageGen
 
     VERB = /(?:измени(?:те)?|изменьте|меняй(?:те)?|передела(?:й|йте)|отредактиру(?:й|йте)|дорису(?:й|йте)|исправь(?:те)?|обработа(?:й|йте)|перерису(?:й|йте)|замени(?:те)?|заменьте|убери(?:те)?|добавь(?:те)?|сними(?:те)?|раздень(?:те)?|переодень(?:те)?|поменя(?:й|йте)|объедини(?:те)?|соедини(?:те)?|совмести(?:те)?|смеша(?:й|йте)|edit|modify|change|replace|remove|add|combine|merge)/i
     TEXT_LOCATION = /(?:на\s+(?:афише|фото|картинке|изображении)|(?:on|in)\s+(?:the\s+)?(?:poster|photo|image))/i
+    AGE_CHANGE = /\A\s*(?:повысь(?:те)?|понизь(?:те)?|измени(?:те)?|raise|lower|change)\s+(?:the\s+)?(?:возраст|age)(?:\s+(?:до|to)\s+(?<age>\d{1,3})(?:\s+(?:лет|год(?:а)?|years?(?:\s+old)?))?)?[.!]?\s*\z/i
     TEXT_CHANGE = /
       \A\s*(?:(?:пожалуйста|please)[,\s]+)?
       (?:замени(?:те)?|поменя(?:й|йте)|измени(?:те)?|replace|change)\s+
@@ -42,9 +43,20 @@ module ImageGen
     /ix
 
     def requested?(text)
+      return true if age_change?(text)
+
       prose = text.to_s.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
       prose = prose.gsub(/(?<![[:alpha:]])(?:не|без|don't|do not)\s+(?:#{VERB})(?![[:alpha:]])/i, ' ')
       prose.match?(/(?<![[:alpha:]])(?:#{VERB})(?![[:alpha:]])/i)
+    end
+
+    def age_change?(text)
+      AGE_CHANGE.match?(text.to_s)
+    end
+
+    def explicit_adult_age?(text)
+      age = AGE_CHANGE.match(text.to_s)&.[](:age)
+      age && age.to_i >= 18
     end
 
     def text_change?(text)

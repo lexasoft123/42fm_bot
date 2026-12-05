@@ -1,0 +1,348 @@
+# Each case runs in isolation. Several of the underlying suites install
+# different provider and Telegram doubles at file scope.
+case ENV['BOT_QUALITY_EVAL_FIXTURES']
+when 'agent'
+  require_relative 'agent_test'
+
+  class RunnerTest
+    def test_quality_keeps_unselected_private_attribution_local
+      stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+      Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'external search' })
+      FakeGptMaster.enqueue(
+        anthropic_tool_call('google_search', { 'query' => 'private sample', 'media_type' => 'text' }),
+        anthropic_text('Нужна исходная реплика в истории чата.')
+      )
+      context = [{ id: 501, thread: 40, role: 'bot', msg: 'Участник написал в нашем чате о личной поездке.' }].to_json
+
+      reply = build_runner(text: 'пруфани', user: @user, message_id: 502, context: context,
+                           reply_to_message_id: 501, forum_thread_id: 40).run
+
+      assert_equal 'Нужна исходная реплика в истории чата.', reply
+      assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+    end
+
+    def test_quality_explicit_research_keeps_its_branch_after_a_prior_explanation
+      stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+      Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'synchronous search' })
+      sender = { uid: @user.uid }
+      context = [
+        { id: 501, role: 'user', who: sender, thread: 40, msg: 'Объясни что написано в первом документе' },
+        { id: 502, role: 'user', who: sender, thread: 40, msg: 'Перейдём к другой теме' },
+        { id: 503, role: 'bot', reply_to: 501, thread: 40, msg: 'Нужен исходный текст.' },
+        { id: 504, role: 'bot', reply_to: 502, thread: 40, msg: 'Могу проверить расписание.' }
+      ].to_json
+      question = 'Проверь, когда закрывается городская библиотека в воскресенье. ' +
+        'Уточни расписание обычного читального зала в выходной день и назови страницу, которая подтверждает часы. ' +
+        'Объясни, действует ли это расписание сейчас или было заменено на летнее по объявлению библиотеки.'
+      FakeGptMaster.enqueue(anthropic_text('Попробуем проверить.'))
+
+      reply = build_runner(text: question, user: @user, message_id: 505, context: context,
+                           reply_to_message_id: 504, forum_thread_id: 40).run
+
+      task = BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE)
+      assert_equal question, task.params_hash['question']
+      assert_equal 40, task.params_hash['forum_thread_id']
+      assert_includes reply, "задача ##{task.id}"
+    end
+
+    def test_quality_satire_preserves_the_request_and_returns_the_queued_receipt
+      calls = []
+      Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: lambda do |args, _ctx|
+        calls << args
+        Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 317,
+                                 task_type: 'image_generate', phase: :queued, user_text: 'В очереди')
+      end)
+      request = 'Нарисуй карикатуру: грубый робот орёт на сломанный тостер.'
+      FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => request }),
+                            anthropic_text('Задача #317 в очереди, художник уже рисует.'))
+
+      assert_equal 'Задача #317 поставлена в очередь.', build_runner(text: request, user: @user).run
+      assert_equal [{ 'prompt' => request }], calls
+    end
+
+    def test_quality_audio_feedback_does_not_create_paid_jobs
+      assert_no_paid_audio_for('Вот референс, как тебе припев?', 'add_vocals', :message)
+      assert_no_paid_audio_for('Тебе нравится припев?', 'add_vocals', :reply)
+      assert_no_paid_audio_for('Честно, припев мне нравится.', 'separate_vocals', :lookback)
+      assert_no_paid_audio_for('Как тебе этот текст припева?', 'compose_song', nil)
+      assert_no_paid_audio_for('Придумай смешную цитату о песне.', 'compose_song', nil)
+    end
+
+    def test_quality_genre_criticism_does_not_create_paid_jobs
+      assert_no_paid_audio_for('Звучит как пауэр-метал, а не хэви.', 'compose_song')
+      assert_no_paid_audio_for('Напиши текст новой песни.', 'compose_song', nil)
+      assert_no_paid_audio_for('Звучит как кавер.', 'cover_audio')
+      assert_no_paid_audio_for('Что такое WAV?', 'convert_to_wav')
+      assert_no_paid_audio_for('Как тебе обложка?', 'cover_art')
+      assert_no_paid_audio_for('Можно ли убрать вокал?', 'separate_vocals')
+      assert_positive_music_requests
+      assert_scoped_music_confirmation
+    end
+
+    def test_quality_queued_with_pending_delivery_does_not_prove_processing
+      Agent::ToolRegistry.register(name: 'queue_image', description: 'queue', handler: lambda do |*|
+        Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 317,
+                                 task_type: 'image_generate', phase: :queued, delivery: :pending, user_text: 'В очереди')
+      end)
+      contradicted = 'Картинка, задача #317, уже генерируется.'
+      verified = 'Картинка, задача #317, поставлена в очередь.'
+      FakeGptMaster.enqueue(anthropic_tool_call('queue_image', {}),
+                            anthropic_text(contradicted), anthropic_text(verified))
+
+      reply = build_runner(text: 'где картинка?', user: @user).run
+
+      assert_match(/в очереди|в очередь/i, reply)
+      assert_includes reply, '#317'
+      refute_includes reply, 'генерируется'
+    end
+
+    private
+
+    def assert_no_paid_audio_for(request, mistaken_action, source = :reply)
+      unless Agent::ToolRegistry.find(mistaken_action)
+        Agent::ToolRegistry.register(name: mistaken_action, description: 'paid audio',
+                                     handler: ->(*) { flunk "unexpected paid #{mistaken_action}" })
+      end
+      FakeGptMaster.enqueue(anthropic_tool_call(mistaken_action, {}), anthropic_text('Понял замечание.'))
+      audio = { file_id: 'sample', source: source } if source
+      reply = build_runner(text: request, user: @user, audio: audio).run
+
+      assert_equal 'Понял замечание.', reply
+      assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Платная обработка требует просьбы'
+      assert_empty BackgroundTask.where("task_type LIKE 'suno_%'")
+    end
+
+    def assert_positive_music_requests
+      requests = [
+        ['Сочини новую смешную песню про радио.', 'compose_song', nil],
+        ['Добавь нежный вокал поверх трека.', 'add_vocals', :message],
+        ['Пожалуйста, переделай в хэви.', 'cover_audio', :reply],
+        ['Нарисуй обложку для песни.', 'cover_art', :reply],
+        ['В WAV, пожалуйста.', 'convert_to_wav', :reply],
+        ['Отдели вокал и барабаны.', 'separate_vocals', :lookback]
+      ]
+      requests.each do |request, operation, source|
+        calls = capture_suno_calls(operation)
+        audio = { file_id: 'sample', source: source } if source
+        FakeGptMaster.enqueue(anthropic_tool_call(operation, {}), anthropic_text('Принято.'))
+        build_runner(text: request, user: @user, audio: audio).run
+
+        assert_equal [{}], calls, request
+      end
+    end
+
+    def assert_scoped_music_confirmation
+      calls = capture_suno_calls('cover_audio')
+      context = [
+        { id: 501, thread: 40, role: 'user', who: { uid: @user.uid }, msg: 'Вот новый трек.' },
+        { id: 502, thread: 40, role: 'bot', reply_to: 501, msg: 'Сделать кавер?' }
+      ].to_json
+      scenarios = [
+        [40, 501, 1],
+        [41, 501, 0],
+        [40, 500, 0]
+      ]
+      scenarios.each do |forum_thread_id, source_id, authorized|
+        calls.clear
+        input = { 'with_cover_art' => true }
+        FakeGptMaster.enqueue(anthropic_tool_call('cover_audio', input), anthropic_text('Понял.'))
+        build_runner(text: 'Да.', user: @user, context: context, reply_to_message_id: 502,
+                     forum_thread_id: forum_thread_id, audio: { file_id: 'sample', source: :lookback,
+                                                               message_id: source_id }).run
+
+        assert_equal authorized, calls.size
+        assert_equal({ 'with_cover_art' => false }, calls.first) if authorized.positive?
+      end
+    end
+
+    def capture_suno_calls(operation)
+      calls = []
+      Agent::ToolRegistry.tools.reject! { |tool| tool.name == operation }
+      Agent::ToolRegistry.register(name: operation, description: 'paid audio', handler: lambda do |args, _ctx|
+        calls << args
+        'Принято.'
+      end)
+      calls
+    end
+  end
+when 'gpt_chat'
+  require_relative 'gpt_chat_test'
+
+  class GptChatExecuteTest
+    def test_quality_quote_near_long_reply_tail_stays_distinct
+      c = command('бот пруфани', type: 'supergroup')
+      telegram_message = c.send(:message)
+      quote = 'Последнее утверждение находится здесь.'
+      body = ('а' * (4_096 - quote.length - 1)) + "\n" + quote
+      telegram_message.reply_to_message = OpenStruct.new(
+        message_id: 77, chat: OpenStruct.new(id: -100123), from: OpenStruct.new(id: 88), text: body
+      )
+      telegram_message.quote = OpenStruct.new(text: quote)
+
+      c.execute
+
+      source = JSON.parse(Agent::Runner.last_kwargs[:context]).find { |row| row['id'] == 77 }
+      assert_equal 4_096, source['msg'].length
+      assert_equal body, source['msg']
+      assert_equal quote, source['quote']
+      assert_equal '', Agent::Runner.last_kwargs[:knowledge]
+    end
+
+    def test_quality_hidden_forward_preserves_sender_without_claiming_original_author
+      c = command('бот кто написал эту фразу?', type: 'supergroup')
+      c.send(:message).reply_to_message = OpenStruct.new(
+        message_id: 77, chat: OpenStruct.new(id: -100123), from: OpenStruct.new(id: 88),
+        text: 'Пересланная заметка', forward_origin: OpenStruct.new(type: 'hidden_user')
+      )
+
+      c.execute
+
+      source = JSON.parse(Agent::Runner.last_kwargs[:context]).find { |row| row['id'] == 77 }
+      assert_equal true, source['fwd']
+      assert_equal 88, source.dig('who', 'uid')
+      refute source.key?('original_author')
+      prompt = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__)).dig('chat_gpt', 'agent_prompt')
+      assert_includes prompt, 'who показывает переславшего участника'
+      assert_includes prompt, 'Автор пересланного текста без подтверждённого источника неизвестен'
+    end
+  end
+when 'cron_scheduler'
+  require_relative 'cron_scheduler_test'
+
+  class CronSchedulerTest
+    def test_quality_manual_image_retry_is_not_followed_by_the_legacy_cron_job
+      task = BackgroundTask.create!(chat_id: CHAT, task_type: 'image_generate',
+                                    params: { prompt: 'портрет' }.to_json)
+      Agent::Scratchpad.add(CHAT, category: 'intentions',
+                           content: 'нарисовать через 4 мин: портрет', due_at: Time.now - 60)
+
+      2.times { CronScheduler.tick }
+
+      assert_equal [task.id], BackgroundTask.where(chat_id: CHAT, task_type: 'image_generate').pluck(:id)
+      assert_empty BackgroundTask.where(chat_id: CHAT, task_type: 'agent_event')
+      assert_empty Agent::Scratchpad.due_intentions(CHAT)
+    end
+  end
+when 'web_search_handler'
+  require_relative 'web_search_handler_test'
+
+  class WebSearchHandlerTest
+    def test_quality_cited_search_runs_in_the_worker_from_query_to_topic_receipt
+      question = 'Когда родилась Ада Лавлейс?'
+      task = WebSearch.enqueue(chat_id: CHAT_ID, user_uid: 123, message_id: REPLY_ID,
+                               forum_thread_id: THREAD_ID, kind: :web, query: question, question: question)
+      url = 'https://example.org/ada'
+      fact = 'Ада Лавлейс родилась 10 декабря 1815 года.'
+      answer = { claims: [{ source_id: 1, text: fact, excerpt: fact }], partial: false }.to_json
+      search_calls = []
+      provider = Object.new
+      provider.define_singleton_method(:search) do |query, kind:, **|
+        search_calls << [query, kind]
+        WebSearch::Provider::Result.new(status: :ok, sources: [{ url: url }])
+      end
+      pages = []
+      fetcher = Object.new
+      fetcher.define_singleton_method(:page) { |target, **| pages << target; fact }
+      model = lambda do |messages, **|
+        payload = JSON.parse(messages.first.fetch(:content))
+        assert_equal [{ 'id' => 1, 'content' => fact }], payload.fetch('sources')
+        outcome = GptMaster::CallOutcome.new(status: :ok, text: answer)
+        Struct.new(:call_with_outcome).new(outcome)
+      end
+      sends = []
+      api = Object.new
+      api.define_singleton_method(:sendMessage) do |**args|
+        sends << args
+        OpenStruct.new(message_id: 2310)
+      end
+
+      WebSearch::Provider.stub(:new, provider) do
+        WebSearch::PublicFetch.stub(:new, fetcher) do
+          GptMaster.stub(:new, model) { TaskRunner.new(api).process_one(task.id) }
+        end
+      end
+
+      assert_equal [[question, :web]], search_calls
+      assert_equal [url], pages
+      assert_equal 1, sends.size
+      assert_includes sends.first[:text], fact
+      assert_equal [url], sends.first.fetch(:entities).map { |entity| entity[:url] }
+      assert_equal THREAD_ID, sends.first[:message_thread_id]
+      assert_equal %w[done delivered], [task.reload.status, task.delivery_status]
+      assert_equal THREAD_ID, Message.find_by!(message_id: 2310).message_thread_id
+    end
+  end
+else
+  require 'minitest/autorun'
+  require 'open3'
+  require 'rbconfig'
+
+  class ProductionAgentQualityEvalTest < Minitest::Test
+    # A two-element source identifies one existing regression. A third
+    # element selects an additional fixture defined above.
+    CASES = {
+      private_proof: {
+        private_marker_outside_quote: %w[agent proof_keeps_a_private_reply_local_when_the_selected_quote_hides_its_context],
+        local_attribution: %w[agent quality_keeps_unselected_private_attribution_local agent],
+        public_selection: %w[agent brave_proof_prefers_selected_quote_and_keeps_private_attribution_in_chat],
+        absent_referent: %w[agent proof_clarifies_without_a_full_same_topic_referent]
+      },
+      long_replies: {
+        stored_3500_characters: %w[gpt_chat short_live_reply_keeps_the_stored_3500_character_body],
+        live_4096_characters: %w[gpt_chat live_reply_keeps_all_4096_characters_without_a_stored_parent],
+        live_source_without_db_parent: %w[gpt_chat live_reply_and_selected_quote_are_available_without_a_stored_parent],
+        selection_at_end: %w[gpt_chat quality_quote_near_long_reply_tail_stays_distinct gpt_chat]
+      },
+      history_and_memory: {
+        forum_topic_boundary: %w[agent load_messages_cannot_follow_an_anchor_or_neighbors_into_another_forum_topic],
+        ordinary_supergroup: %w[production_errors non_forum_context_is_not_filtered_by_reply_root_metadata],
+        interleaved_branches: %w[agent quality_explicit_research_keeps_its_branch_after_a_prior_explanation agent],
+        hidden_original_author: %w[gpt_chat quality_hidden_forward_preserves_sender_without_claiming_original_author gpt_chat]
+      },
+      search_and_evidence: {
+        historical_price: %w[web_search_research historical_price_keeps_its_date_even_if_the_model_omits_it],
+        readable_source: %w[web_search_handler quality_cited_search_runs_in_the_worker_from_query_to_topic_receipt web_search_handler],
+        unreadable_candidates: %w[web_search_research unreadable_pages_still_show_unverified_candidate_links],
+        partial_compound_answer: %w[web_search_research keeps_the_first_partial_extract_if_the_second_model_call_fails]
+      },
+      task_receipts: {
+        queued: %w[agent quality_queued_with_pending_delivery_does_not_prove_processing agent],
+        processing: %w[agent trusted_task_status_allows_matching_running_claim],
+        generated_without_delivery: %w[agent latest_status_replaces_stale_action_evidence_and_keeps_delivery_distinct],
+        delivered_and_independent_processing: %w[agent mixed_task_claims_bind_each_sentence_to_its_own_id_and_type]
+      },
+      text_and_creativity: {
+        supported_satire: %w[agent quality_satire_preserves_the_request_and_returns_the_queued_receipt agent],
+        literal_translation: %w[agent translation_and_fictional_quotes_do_not_require_external_sources],
+        pasted_notice: %w[agent brave_does_not_search_for_a_pasted_source_text_after_an_explanation_request],
+        structured_model_refusal: %w[agent structured_image_refusal_does_not_dispatch_generation]
+      },
+      paid_media: {
+        feedback_only: %w[agent quality_audio_feedback_does_not_create_paid_jobs agent],
+        explicit_genre_revision: %w[suno_language_policy genre_correction_distinguishes_the_target_from_the_undesired_render],
+        genre_criticism_without_order: %w[agent quality_genre_criticism_does_not_create_paid_jobs agent],
+        legacy_cron_after_manual_retry: %w[cron_scheduler quality_manual_image_retry_is_not_followed_by_the_legacy_cron_job cron_scheduler]
+      },
+      telegram_recovery: {
+        confirmed_photo_rejection: %w[web_search_handler rejected_photo_keeps_fallback_link_and_separate_factual_answer],
+        ambiguous_send: %w[web_search_handler worker_reports_uncertain_reply_delivery_in_the_originating_topic],
+        receipt_before_db_failure: %w[web_search_handler worker_recovers_an_acknowledged_result_after_its_first_receipt_write_fails],
+        interrupted_polling: %w[listen_supervisor tls_and_socks_errors_resume_polling_without_rerunning_connection_setup]
+      }
+    }.freeze
+
+    CASES.each do |group, cases|
+      cases.each do |label, (suite, name, fixtures)|
+        define_method("test_#{group}_#{label}") do
+          script = fixtures ? __FILE__ : File.join(__dir__, "#{suite}_test.rb")
+          output, status = Open3.capture2e({ 'BOT_QUALITY_EVAL_FIXTURES' => fixtures },
+                                           RbConfig.ruby, script, '--name', "test_#{name}")
+          errors = output.lines.grep(/LoadError|NameError/).first(4)
+          details = "#{suite} test_#{name}\n#{(errors + output.lines.last(28)).uniq.join}"
+          assert status.success?, details
+          assert_match(/^1 runs?, [1-9]\d* assertions?, 0 failures, 0 errors, 0 skips$/, output, details)
+        end
+      end
+    end
+  end
+end

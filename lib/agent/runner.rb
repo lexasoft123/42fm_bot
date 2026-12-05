@@ -5,6 +5,9 @@ require_relative 'scratchpad'
 require_relative 'tool_result'
 require_relative 'error_reporter'
 require_relative '../image_gen/catalog'
+require_relative '../web_search'
+require_relative '../chat_context'
+require_relative 'suno_consent'
 
 module Agent
   class Runner
@@ -23,13 +26,50 @@ module Agent
                         'если нужен инструмент, вызови его; иначе дай текстовый ответ по-русски.'.freeze
     SAFE_FAILURE_REPLY = 'Не смог нормально оформить ответ — попробуй ещё раз.'.freeze
     UNKNOWN_STATUS_REPLY = 'Не могу подтвердить текущий статус задачи — сначала нужно проверить его через task_status.'.freeze
+    PHOTO_MEDIA_TERM = /(?<![[:alpha:]])(?:фотографи(?:я|ю|и|й|ям|ями|ях)|фото|фотк(?:а|и|у|е|ой|ам|ами|ах)|картинк(?:а|и|у|е|ой|ам|ами|ах)|картинок|изображени(?:е|я|ю|ем|и|й|ями|ям|ях)|photos?|images?|pictures?)(?![[:alpha:]])/i
+    PHOTO_LOOKUP_PREFIX = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:найди|поищи|погугли|ищи|find|search|google|фото|photos?)(?![[:alpha:]])/i
+    PHOTO_FACT_QUESTION = /(?:кто|когда|где|сколько|почему|в\s+како[йем]|who|when|where|how)(?![[:alpha:]])/i
+    PHOTO_FACT_PROMPT = /(?:(?:рас?скажи|скажи|ответь|tell\s+me)\s+)?#{PHOTO_FACT_QUESTION}/i
+    PHOTO_SUBJECT_PRONOUN = /(?<![[:alnum:]])(?:он|она|они|его|ее|её|их|ему|ей|им|he|she|they|him|her|his|their)(?![[:alnum:]])/i
+    BIRTH_DATE_QUESTION = /(?:когда.{0,80}\sродил(?:ся|ась|ись)|дата\s+рождения|when.{0,80}\bborn\b|date of birth)/i
+    SEARCH_REQUEST = /(?<![[:alpha:]])(?:погугли|загугли|найди|поищи|проверь|google|search|find|look\s+up|verify)(?![[:alpha:]])/i
+    EXPLICIT_WEB_SEARCH = /(?<![[:alpha:]])(?:погугли|загугли|(?:найди|поищи)\s+в\s+интернете|google|search\s+the\s+web|look\s+up\s+online)(?![[:alpha:]])/i
+    PROOF_FOLLOWUP = ChatContext::PROOF_FOLLOWUP
+    PRIVATE_PROOF_SUBJECT = /
+      \b(?:our\ chat|this\ chat|chat\ history|in\ this\ thread|private\ chat|direct\ messages?)\b
+      |(?:в|из)\s+(?:(?:этом|этого|нашем|нашего)\s+)?(?:чат[еау]|тред[еау]|тем[еыу]|личк[еиу])
+      |переписк|(?:личн|частн)[[:alpha:]]*\s+сообщени
+      |(?:написал[аи]?|сказал[аи]?|прислал[аи]?)\s+мне
+      |\bmy\s+(?:address|phone|passcode|password|door\s+code|passport)\b
+      |(?:мой|моя|мо[ие]|наш|наша|наши)\s+(?:адрес|телефон|домофон|паспорт|парол[ья]|код)
+      |код\s+домофона|домофон[[:alpha:]]*[:\s]+\d+|tg:\/\/user|(?<!\S)@[[:alnum:]_]+
+    /ix
+    PUBLIC_PROOF_AUTHORITY = /(?:NASA|НАСА|NOAA|ESA|CDC|ВОЗ|WHO|ООН|UNICEF|Росстат[ауе]?|Reuters|Рейтер|BBC|Би-би-си)/i
+    PUBLIC_PROOF_ATTRIBUTION = /\A(?:\b(?:according to|from)\s+#{PUBLIC_PROOF_AUTHORITY}\b|(?:по\s+(?:данным|информации|сообщению)|согласно)\s+#{PUBLIC_PROOF_AUTHORITY}(?![[:alpha:]])|#{PUBLIC_PROOF_AUTHORITY}\s+(?:сообща[ею]т|сообщил[аи]?|подтверждает|reports|reported|confirms|said)(?![[:alpha:]]))[\s,:—–]+(?:(?:что|that)\s+)?/i
+    PUBLIC_PROOF_HOST = /(?:\A|\.)(?:gov|gov\.uk|gov\.ru|esa\.int|who\.int|un\.org|unicef\.org|reuters\.com|bbc\.(?:com|co\.uk)|apnews\.com|wikipedia\.org|britannica\.com)\z/i
+    PROOF_CLARIFICATION = 'Уточни, какое утверждение или тему проверить.'.freeze
+    EXPLICIT_RESEARCH = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:#{EXPLICIT_WEB_SEARCH}|(?:найди|поищи)\s+(?:источники|статью|публикации|доказательства|ссылки|цитату|фразу)|найди\s+подтверждение|(?:исследуй|изучи|проверь)\s+в\s+интернете|research\s+online|(?:пруфани|подтверди)(?=(?:[,:]|\s+)\s*\S))(?![[:alpha:]])/i
+    FACT_LOOKUP_PREFIX = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:поищи|найди|проверь|find|look\s+up|search\s+for)(?:\s+|[,:]\s*)\S/i
+    LOCAL_LOOKUP_SUBJECT = /(?:радио|эфир|трек|песн[ияю]|музык|заказ|очеред|задач|radio|track|song|queue|task)/i
+    CURRENT_PRICE_TERM = /(?<![[:alpha:]])(?:цен[аыуе]|стоимост[ьи]|себестоимост[ьи]|курс[ае]?|акци[яий]|валют[аы]|финанс[ыа]?|stocks?|prices?|costs?|break[- ]?even|exchange\s+rate)(?![[:alpha:]])/i
+    CURRENT_TIME_TERM = /(?<![[:alpha:]])(?:сейчас|сегодня|текущ[[:alpha:]]+|актуальн[[:alpha:]]+|current(?:ly)?|today|now)(?![[:alpha:]])/i
+    SEARCH_CREATIVE_OUTPUT = /(?:стих[[:alpha:]]*|рассказ[[:alpha:]]*|шутк[[:alpha:]]*|картинк[[:alpha:]]*|изображени[[:alpha:]]*|песн[[:alpha:]]*|трек[[:alpha:]]*|видео|poem|story|joke|image|picture|song|track|video)/i
+    SEARCH_FOLLOWUP_ACTION = /(?:поставь|включи|закажи|удали|отмени|нарисуй|сочини|play|queue|remove|cancel|draw|(?:напиши|создай|сгенерируй|сделай|write|create|generate|make)(?=[^.!?;]{0,80}#{SEARCH_CREATIVE_OUTPUT}))(?![[:alpha:]])/i
+    SEARCH_RESULT_REFERENCE = /(?:по\s+(?:результатам|итогам|найденн[[:alpha:]]+|ним|ней|нему)|на\s+основе\s+(?:эт[[:alpha:]]+|найденн[[:alpha:]]+|результат[[:alpha:]]+|их)|(?:based\s+on|using)\s+(?:the\s+)?(?:results?|findings?|that|them|it))/i
+    SEARCH_FOLLOWUP_REFERENCE = /(?<![[:alpha:]])(?:#{SEARCH_RESULT_REFERENCE}|найденн[[:alpha:]]+|его|её|ее|их|это|такое|it|them|that)(?![[:alpha:]])/i
+    SEARCH_INDEPENDENT_READ_TOOLS = %w[radio_current_track radio_queue radio_listeners radio_history radio_meta task_status].freeze
+    SEARCH_COMPANION_OUTPUT_TOOLS = (SEARCH_INDEPENDENT_READ_TOOLS + %w[radio_search radio_request radio_remove weather horoscope get_random_phrase]).freeze
+    SEARCH_COMPANION_ACTION_TOOLS = %w[generate_image make_award compose_song add_vocals cover_audio cover_art convert_to_wav separate_vocals cancel_task].freeze
+    SEARCH_COMPANION_LIMIT = 5
+    SEARCH_COMPANION_MAX_CHARS = 600
+    SEARCH_KIND_BY_MEDIA = { 'text' => :web, 'photo' => :photo, 'gif' => :gif }.freeze
     INTEGRITY_NUDGE = 'Предыдущий текст содержит внутренний синтаксис агента или вызова инструмента. ' \
                       'Перепиши только пользовательский ответ обычным русским текстом. Не показывай ' \
                       'рассуждения, JSON, имена функций, служебные поля и не вызывай инструменты. ' \
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true)
       @text       = text
       @context    = context
       @knowledge  = knowledge
@@ -82,12 +122,16 @@ module Agent
       @text_search_evidence = false
       @text_search_covered = []
       @text_search_sources = []
+      @search_fallback_links = []
+      @queued_search_inputs = {}
+      @search_companion_outputs = []
       @weather_city_coverage = Hash.new { |hash, key| hash[key] = [] }
       @image_call_cache = {}
       @photo_search_attempted = false
       @photo_search_outcome = nil
       @route_rejected = false
       @photo_clarification = false
+      @photo_subject_matched = false
       @search_nudged = false
       LOGGER.warn "[chat=#{chat_id}] Agent::Runner initialized without Telegram api — tools that send media will fail" unless api
       @tool_ctx  = { radio: radio, chat_id: chat_id, user: user, api: api,
@@ -97,7 +141,7 @@ module Agent
                      # must not do so on synthetic agent_event/cron turns, and
                      # must stay inside the forum topic the request came from.
                      user_initiated: user_initiated,
-                     forum_thread_id: forum_thread_id,
+                     forum_thread_id: forum_thread_id, forum_chat: forum_chat,
                      # For PendingAudioRequest: replay this request when the
                      # user's next DM message is the missing audio file.
                      private_chat: private_chat,
@@ -106,6 +150,7 @@ module Agent
                      image_prompt_context: context,
                      image_prompt_knowledge: knowledge,
                      record_text_search: method(:record_text_search),
+                     record_search_fallback_links: ->(links) { @search_fallback_links |= links },
                      message_id: message_id,
                      reply_to_message_id: reply_to_message_id,
                      photo_source_present: @photo_source_present,
@@ -144,11 +189,11 @@ module Agent
         result = "#{status}\n#{result}" unless result.include?(status)
       end
       @turn_status = classify_turn_status(result)
-      result
+      with_search_fallback_links(result)
     rescue GptMaster::BalanceError
       @turn_status = 'provider_balance_error'
-      deterministic_status_fallback || deterministic_action_fallback ||
-        (@user_initiated ? 'Не могу ответить: у провайдера модели закончился баланс.' : '')
+      with_search_fallback_links(deterministic_status_fallback || deterministic_action_fallback ||
+        (@user_initiated ? 'Не могу ответить: у провайдера модели закончился баланс.' : ''))
     rescue => e
       @turn_status = 'exception'
       raise
@@ -157,15 +202,33 @@ module Agent
     end
 
     def run_inner
-      if photo_lookup_requested? && !photo_lookup_subject
-        @photo_clarification = true
-        return 'Уточни, чьё или какое фото нужно найти.'
+      return PROOF_CLARIFICATION if proof_followup? && !private_proof_followup? && !proof_subject
+
+      if @user_initiated && @photo_source_present && ImageGen::EditIntent.age_change?(@text) &&
+         !ImageGen::EditIntent.explicit_adult_age?(@text)
+        return 'Укажи конкретный взрослый возраст для правки фотографии.'
+      end
+
+      if photo_lookup_requested?
+        subject = queued_search_enabled? ? canonical_photo_search_query : photo_lookup_subject
+        unless subject
+          @photo_clarification = true
+          return 'Уточни, чьё или какое фото нужно найти.'
+        end
+        if queued_search_available? && existing_photo_lookup? && request_clauses.one? &&
+           !subject.match?(/[,;:\n]|\s(?:и|and|then)\s|(?<![[:alpha:]])#{SEARCH_FOLLOWUP_ACTION}/i) &&
+           @text.to_s.match?(/\A\s*(?:фото|photos?)\s+#{Regexp.escape(subject)}[.!]?\s*\z/i)
+          collect_queued_search('query' => subject, 'media_type' => 'photo')
+          return finish_queued_search
+        end
       end
       system_prompt, user_content = build_initial_content
       messages = build_initial_messages(user_content)
       tools    = if @tools_enabled
-        ToolRegistry.definitions_for(user_role: @user.role, api_type: @api_type,
-                                     exclude_names: @excluded_tools)
+        exclusions = @excluded_tools.dup
+        exclusions |= ['fetch_page'] if queued_search_enabled?
+        exclusions |= ToolRegistry.tools.map(&:name) - ['load_messages'] if private_proof_followup?
+        ToolRegistry.definitions_for(user_role: @user.role, api_type: @api_type, exclude_names: exclusions)
       else
         []
       end
@@ -182,7 +245,15 @@ module Agent
         @turn_iterations = i + 1
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         raw = new_gpt(messages, system_prompt).call_raw(tools: tools)
-        return (@user_initiated ? (deterministic_status_fallback || deterministic_action_fallback || SAFE_FAILURE_REPLY) : '') unless raw
+        unless raw
+          return '' unless @user_initiated
+          if queued_search_enabled? && compound_photo_search_edit?
+            perform_compound_photo_search unless @photo_search_attempted
+            return finish_queued_search if @queued_search_inputs.any?
+          end
+          return deterministic_status_fallback || queue_explicit_search || deterministic_action_fallback ||
+            (factual_search_required? && !search_evidence_complete? ? unverified_search_reply : SAFE_FAILURE_REPLY)
+        end
 
         stop       = extract_stop_reason(raw)
         tool_calls = extract_tool_calls(raw)
@@ -198,16 +269,19 @@ module Agent
           text = extract_text(raw)
           return deterministic_status_fallback if text.to_s.strip.empty? && deterministic_status_fallback
           if text.to_s.strip.empty? && (acknowledgement = deterministic_action_fallback)
-            return acknowledgement
+            return queue_explicit_search || acknowledgement
           end
           if compound_photo_search_edit?
             perform_compound_photo_search unless @photo_search_attempted
+            return finish_queued_search if @queued_search_inputs.any?
             return compound_photo_search_reply
           end
-          if factual_search_required? && !search_evidence_complete? && (!trusted_simple_acknowledgement || medical_factual_request?) && @text_search_queries.empty? && !@search_nudged && i < MAX_ITERATIONS - 1
+          queued = queue_explicit_search
+          return queued if queued
+          if factual_search_required? && !search_evidence_complete? && (!trusted_simple_acknowledgement || medical_factual_request?) && @text_search_queries.size < 2 && !@search_nudged && i < MAX_ITERATIONS - 1
             @search_nudged = true
             messages << build_assistant_message(raw)
-            append_user_nudge(messages, 'Для этого ответа сначала выполни google_search с media_type text. Если результатов нет, сообщи о невозможности проверить.')
+            append_user_nudge(messages, 'Выполни google_search с media_type text для ещё не проверенной части запроса. Укажи предмет и нужные сведения. Если уже искал, попробуй другой запрос. Без подходящего источника сообщи, что проверить не удалось.')
             next
           end
           if text.nil? || text.strip.empty?
@@ -351,6 +425,9 @@ module Agent
         alog :info, "iteration #{i + 1} [stop=#{stop} took=#{iter_ms}ms]: #{tool_calls.map { |t| "#{t[:name]}(#{t[:input].to_json})" }.join(', ')}"
         messages << build_assistant_message(raw)
 
+        if queued_search_enabled? && !@excluded_tools.include?('google_search') && !private_proof_followup?
+          @queued_search_tool_seen ||= tool_calls.any? { |tc| tc[:name] == 'google_search' && queued_search_kind(tc[:input]) }
+        end
         tool_calls.each do |tc|
           generate_image_called = true if tc[:name] == 'generate_image'
           tool_t0  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -360,6 +437,7 @@ module Agent
           messages << build_tool_result_message(tc[:id], result)
         end
 
+        return finish_queued_search if @queued_search_inputs.any?
         return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
 
         # MUST stay strictly after the tool_calls.each block: openai requires
@@ -371,6 +449,8 @@ module Agent
       # Safety: MAX_ITERATIONS hit without the agent producing a final text response.
       # Append an explicit instruction, then call without tools so the model must
       # commit to text using whatever information it has already gathered.
+      queued = queue_explicit_search
+      return queued if queued
       alog :warn, "MAX_ITERATIONS (#{MAX_ITERATIONS}) reached, forcing no-tool finalizer"
       messages << build_tool_budget_instruction
       text = new_gpt(messages, system_prompt).call
@@ -529,7 +609,7 @@ module Agent
       reply_id = @tool_ctx[:reply_to_message_id]
       return unless reply_id
       scope = Message.where(chat_id: @chat_id, message_id: reply_id, role: 'bot')
-      scope = scope.where(message_thread_id: @tool_ctx[:forum_thread_id]) if @tool_ctx[:forum_thread_id]
+      scope = scope.where(message_thread_id: @tool_ctx[:forum_thread_id]) if @tool_ctx[:forum_chat] || @tool_ctx[:forum_thread_id]
       bodies = scope.limit(2).pluck(:body)
       return unless bodies.one?
       ids = bodies.first.to_s.scan(/(?:задач[аеиу]?|task)\s*#\s*(\d+)/i).flatten.map(&:to_i).select(&:positive?).uniq
@@ -607,6 +687,14 @@ module Agent
         .gsub('{KNOWLEDGE}')  { @knowledge.to_s }
         .gsub('{SCRATCHPAD}') { scratchpad }
       content += "\n\n#{audio_hint}" if @audio
+      if supplied_text_for_explanation?
+        content += "\n\n[Пользователь прислал исходный текст для пересказа или объяснения. Объясни присланный текст и помечай его утверждения как утверждения источника. Проверка актуальности нужна по отдельному запросу.]"
+      elsif private_proof_followup?
+        content += "\n\n[Проверь слова участников по сообщениям в этой теме. Если нужного сообщения нет, запроси точную ссылку или скажи, что авторство неизвестно.]"
+        if proof_reply&.fetch('quote', nil).present?
+          content += "\n[Пользователь выделил цитату в сообщении-источнике. Поле quote уже есть в истории. Само выделение не подтверждает авторство.]"
+        end
+      end
       if @photo_source_present && !@pixels_available
         content += "\n\n[Фото присутствовало, но его пиксели недоступны модели. Не утверждай, что видишь его содержимое.]"
       end
@@ -683,10 +771,33 @@ module Agent
                              message: 'tools are disabled for this turn')
       end
 
-      if @excluded_tools.include?(name.to_s)
+      if @excluded_tools.include?(name.to_s) || (name == 'fetch_page' && queued_search_enabled?)
         alog :warn, "blocked excluded tool #{name}"
         return JSON.generate(status: 'error', source: "tool.#{name}",
                              message: 'tool is unavailable for this turn')
+      end
+
+      if @user_initiated && SunoConsent::OPERATIONS.key?(name)
+        allowed = authorized_suno_operations
+        unless allowed.include?(name)
+          @route_rejected = true
+          return 'Платная обработка требует просьбы пользователя. Если запрос — об отзыве, дай отзыв по доступным данным. Иначе уточни нужное действие.'
+        end
+        if input.is_a?(Hash) && input['with_cover_art'] == true && !allowed.include?('cover_art')
+          input = input.merge('with_cover_art' => false)
+        end
+      end
+      if %w[google_search fetch_page].include?(name) && supplied_text_for_explanation?
+        return 'Объясни исходный текст пользователя. В этом запросе не нужно искать или перепроверять источник.'
+      end
+      if private_proof_followup? && name != 'load_messages'
+        return 'Проверяй переписку по сообщениям этого чата. Внешний поиск для этой проверки не нужен.'
+      end
+      if name == 'google_search' && proof_followup? && !queued_search_enabled?
+        return PROOF_CLARIFICATION unless proof_subject
+        return 'Для проверки утверждения нужен текстовый поиск.' unless input.is_a?(Hash) && input['media_type'] == 'text'
+
+        input = input.merge('query' => proof_subject)
       end
 
       if name.to_s == 'generate_image' && image_source_overflow?(input)
@@ -717,6 +828,14 @@ module Agent
         perform_compound_photo_search unless @photo_search_attempted
         return compound_photo_search_reply
       end
+      if name != 'google_search' && !SEARCH_INDEPENDENT_READ_TOOLS.include?(name) && queued_search_enabled? && search_dependency_query
+        return 'Не выполнял это действие: пока нет результатов поиска.'
+      end
+      if name != 'google_search' && queued_search_enabled? && @queued_search_tool_seen &&
+         (!search_companion_tool?(name) || @search_companion_outputs.size >= SEARCH_COMPANION_LIMIT)
+        @search_companion_deferred = true
+        return 'Это действие не запускалось вместе с веб-поиском.'
+      end
 
       if name.to_s == 'generate_image' && attachment_only_edit?
         input = input.is_a?(Hash) ? input.dup : {}
@@ -731,7 +850,7 @@ module Agent
           return 'Для просмотра или сравнения фото используй view_image, а не генерацию.'
         end
         scope = Message.where(chat_id: @chat_id, message_id: @explicit_photo_ids)
-        scope = scope.where(message_thread_id: @tool_ctx[:forum_thread_id]) if @tool_ctx[:forum_thread_id]
+        scope = scope.where(message_thread_id: @tool_ctx[:forum_thread_id]) if @tool_ctx[:forum_chat] || @tool_ctx[:forum_thread_id]
         available = scope.where.not(attachment_photo_file_id: [nil, '']).pluck(:message_id).uniq
         unless (@explicit_photo_ids - available).empty?
           @route_rejected = true
@@ -763,9 +882,12 @@ module Agent
         subject = photo_lookup_subject
         unless subject && photo_query_matches_subject?(subject, input['query'])
           @route_rejected = true
-          @photo_clarification = true
-          return 'Уточни, чьё или какое фото нужно найти.'
+          @photo_clarification = true unless @photo_subject_matched
+          return subject ? "Поисковый запрос не совпадает с заявкой. Повтори поиск, сохранив объект: #{subject.join(' ')}." :
+            'Уточни, чьё или какое фото нужно найти.'
         end
+        @photo_clarification = false
+        @photo_subject_matched = true
         @photo_search_attempted = true if compound_photo_search_edit? && input['media_type'] == 'photo'
       end
 
@@ -787,6 +909,7 @@ module Agent
         messages = Settings.replies&.dig('admin_denied') rescue nil
         return messages&.sample || "Ошибка: недостаточно прав для #{name}"
       end
+      return collect_queued_search(input) if name == 'google_search' && queued_search_enabled?
 
       cache_key = image_effective_cache_key(input, effective_ctx) if name.to_s == 'generate_image'
       if cache_key && @image_call_cache.key?(cache_key)
@@ -817,6 +940,7 @@ module Agent
       @current_view_id = nil
       record_task_status_evidence(materialized) if name == 'task_status'
       @last_status_result = materialized if name == 'task_status'
+      record_search_companion(name, result, materialized) if queued_search_enabled?
       output = truncate(materialized)
       @image_call_cache[cache_key] = output if cache_key
       output
@@ -828,6 +952,277 @@ module Agent
         @photo_search_outcome = failure
       end
       failure
+    end
+
+    def queued_search_enabled?
+      ::WebSearch.enabled?
+    end
+
+    def collect_queued_search(input)
+      return 'Поиск доступен по запросу пользователя.' unless @user_initiated && !status_only_request?
+      return 'Проверяй утверждение по сообщениям в этой теме.' if private_proof_followup?
+
+      kind = queued_search_kind(input)
+      return 'Некорректный запрос для поиска.' unless kind
+      return 'Для этого запроса нужен поиск фото.' if kind == :gif && photo_lookup_requested?
+
+      query = input['query'].strip
+      if proof_followup?
+        return 'Для проверки утверждения нужен текстовый поиск.' unless kind == :web
+
+        query = proof_subject
+        return PROOF_CLARIFICATION unless query
+      end
+      key = kind == :web ? :web : :media
+      @queued_search_inputs[key] ||= [kind, query]
+      'Запрос принят для постановки в очередь.'
+    end
+
+    def queued_search_kind(input)
+      return unless input.is_a?(Hash) && input['query'].is_a?(String) && valid_search_query?(input['query'].strip)
+
+      SEARCH_KIND_BY_MEDIA[input['media_type']]
+    end
+
+    def valid_search_query?(query)
+      query.present? && query.length <= 600 && query.split.size <= 75
+    end
+
+    def queued_search_available?
+      queued_search_enabled? && @user_initiated && @tools_enabled &&
+        !@excluded_tools.include?('google_search') && ToolRegistry.find('google_search')
+    end
+
+    def queue_explicit_search
+      return unless queued_search_available?
+      dependency_query = search_dependency_query
+      return if status_only_request? || supplied_text_for_explanation? || private_proof_followup? ||
+                (image_request_unanswered? && !dependency_query)
+
+      if existing_photo_lookup?
+        return unless @text.to_s.match?(PHOTO_LOOKUP_PREFIX)
+
+        subject = canonical_photo_search_query
+        return unless subject
+
+        collect_queued_search('query' => subject, 'media_type' => 'photo')
+      elsif dependency_query || @text.to_s.match?(EXPLICIT_RESEARCH) || proof_followup? ||
+            explicit_fact_lookup? ||
+            factual_clauses_for_evidence.any? { |clause| current_external_question?(clause) }
+        return if @photo_clarification
+
+        query = if proof_followup?
+          proof_subject
+        else
+          dependency_query || unverified_web_query.presence || @text.to_s.strip
+        end
+        return PROOF_CLARIFICATION if query.blank?
+
+        collect_queued_search('query' => query, 'media_type' => 'text')
+      end
+      finish_queued_search if @queued_search_inputs.any?
+    end
+
+    def explicit_fact_lookup?
+      request = @text.to_s
+      request.match?(FACT_LOOKUP_PREFIX) && !request.match?(LOCAL_LOOKUP_SUBJECT) &&
+        !search_evidence_complete? && factual_search_required?
+    end
+
+    def proof_subject
+      return @proof_subject if defined?(@proof_subject)
+
+      @proof_subject = public_proof_subject
+    end
+
+    def public_proof_subject
+      reply = proof_reply
+      return if !reply || private_proof_followup?
+
+      quote = reply['quote'].to_s.strip.presence
+      units = reply['msg'].to_s.split(/(?<=[.!?])\s+|[\r\n;]+|,\s+(?:а|но|but)\s+/i)
+      cited = units.filter_map do |unit|
+        unit = unit.strip
+        claim = cited_proof_claim(unit)
+        next unless claim
+        next if quote && ![claim, unit].any? { |part| same_proof_claim?(quote, part) }
+
+        quote || (unit.match?(PUBLIC_PROOF_ATTRIBUTION) ? unit : claim)
+      end
+      return unless cited.one?
+
+      claim = cited.first.gsub(%r{https?://\S+}i, ' ')
+      claim.split.first(40).join(' ').slice(0, 360).presence
+    end
+
+    def cited_proof_claim(unit)
+      if (attribution = unit.match(PUBLIC_PROOF_ATTRIBUTION))
+        return unit[attribution.end(0)..].strip.presence
+      end
+
+      citation = unit.match(%r{\A\[(?<claim>[^\]]+)\]\((?<url>https://[^\s)]+)\)[.!?]?\z}i) ||
+                 unit.match(%r{\A(?<claim>.+?)\s*\((?:источник:\s*)?(?<url>https://[^\s)]+)\)(?<punct>[.!?]?)\z}i)
+      if citation && credible_proof_url?(citation[:url])
+        return citation[:claim].strip + citation.named_captures.fetch('punct', '')
+      end
+      nil
+    end
+
+    def credible_proof_url?(url)
+      uri = URI.parse(url)
+      uri.userinfo.nil? && uri.host&.include?('.') && uri.host.match?(PUBLIC_PROOF_HOST)
+    rescue URI::InvalidURIError
+      false
+    end
+
+    def same_proof_claim?(first, second)
+      normalize = ->(text) { text.strip.gsub(/\A[«“"]+|[»”".!?]+\z/, '') }
+      normalize.call(first) == normalize.call(second)
+    end
+
+    def private_proof_followup?
+      return false unless @user_initiated
+
+      request = @text.to_s
+      if proof_followup?
+        return proof_reply && proof_reply.values_at('msg', 'quote').any? { |text| text.to_s.match?(PRIVATE_PROOF_SUBJECT) }
+      end
+      (request.match?(EXPLICIT_RESEARCH) || request.match?(FACT_LOOKUP_PREFIX)) && request.match?(PRIVATE_PROOF_SUBJECT)
+    end
+
+    def proof_followup?
+      @user_initiated && @text.to_s.match?(PROOF_FOLLOWUP)
+    end
+
+    def proof_reply
+      return @proof_reply if defined?(@proof_reply)
+      return unless @tool_ctx[:reply_to_message_id]
+
+      rows = @context.is_a?(String) ? JSON.parse(@context) : @context
+      topic_scoped = @tool_ctx[:forum_chat] || !@tool_ctx[:forum_thread_id].nil?
+      @proof_reply = Array(rows).find do |entry|
+        entry.is_a?(Hash) && entry['id'] == @tool_ctx[:reply_to_message_id] &&
+          (!topic_scoped || entry['thread'] == @tool_ctx[:forum_thread_id])
+      end
+    rescue JSON::ParserError
+      @proof_reply = nil
+    end
+
+    def search_dependency_query
+      return unless @user_initiated
+
+      original = @text.to_s
+      prose = original.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"|“[^”]*”|^\s*>[^\n]*/m) { |quoted| ' ' * quoted.length }
+      search = prose.match(EXPLICIT_WEB_SEARCH)
+      search ||= prose.match(SEARCH_REQUEST) if @queued_search_tool_seen || photo_lookup_requested?
+      return unless search
+
+      tail = prose[search.end(0)..]
+      followup = [
+        tail.match(/(?:[,;.!?]\s*|\s+)(?<start>(?:(?:и\s+|а\s+)?(?:потом|затем|после\s+этого)|(?:and\s+)?then|after\s+that))\s+#{SEARCH_FOLLOWUP_ACTION}/i),
+        tail.match(/(?:[,;.!?]\s*|\s+)(?<start>(?:(?:и|and)\s+)?#{SEARCH_FOLLOWUP_ACTION})[^.!?;]{0,80}#{SEARCH_FOLLOWUP_REFERENCE}/i),
+        tail.match(/(?:[,;.!?]\s*|\s+)(?<start>(?:(?:и|and)\s+)?#{SEARCH_RESULT_REFERENCE})[^.!?;]{0,80}#{SEARCH_FOLLOWUP_ACTION}/i)
+      ].compact.min_by { |match| match.begin(:start) }
+      return unless followup
+
+      original[search.begin(0)...(search.end(0) + followup.begin(:start))].strip.sub(/[,;]\z/, '').strip
+    end
+
+    def record_search_companion(name, result, output)
+      action = result.is_a?(Agent::ToolResult) && result.action?
+      return unless action || search_companion_tool?(name)
+
+      entry = if action
+        result.action_payload
+      elsif name == 'radio_request'
+        "Заказ на радио — #{output}"
+      elsif name == 'radio_remove'
+        "Удаление из очереди радио — #{output}"
+      else
+        output
+      end
+      @search_companion_outputs << entry
+      @search_companion_outputs.shift if @search_companion_outputs.size > SEARCH_COMPANION_LIMIT
+    end
+
+    def search_companion_tool?(name)
+      SEARCH_COMPANION_OUTPUT_TOOLS.include?(name) || SEARCH_COMPANION_ACTION_TOOLS.include?(name)
+    end
+
+    def search_companion_replies
+      @search_companion_outputs.filter_map do |entry|
+        if entry.is_a?(Hash)
+          message = action_outcome_message(JSON.generate(entry))
+          task_id = entry[:task_id]
+          if message && task_id && !message.match?(/#\s*#{task_id}\b/)
+            message = "#{message} (задача ##{task_id})"
+          end
+        else
+          message = entry
+        end
+        text = Agent::ErrorReporter.sanitize(message).strip
+        text = text[0, SEARCH_COMPANION_MAX_CHARS] + '…' if text.length > SEARCH_COMPANION_MAX_CHARS
+        text unless integrity_violation?(text)
+      end.uniq
+    end
+
+    def unverified_web_query
+      (evidence_needs - @text_search_covered).join(' ').strip
+    end
+
+    def canonical_photo_search_query
+      subject = photo_lookup_subject_text
+      return unless valid_search_query?(subject)
+
+      subject if photo_subject_tokens(subject).any? { |token| !token.match?(PHOTO_SUBJECT_PRONOUN) }
+    end
+
+    def finish_queued_search
+      media = @queued_search_inputs[:media]
+      web_query = @queued_search_inputs[:web]&.last
+      if !media && photo_lookup_requested?
+        subject = canonical_photo_search_query
+        media = [:photo, subject] if subject
+      end
+      if media && web_query.nil? && factual_search_required?
+        fallback_query = unverified_web_query
+        web_query = fallback_query if valid_search_query?(fallback_query)
+      end
+      kind, query = media || [:web, web_query]
+      dependency_query = search_dependency_query
+      web_question = dependency_query || unverified_web_query.presence || web_query if media && web_query
+      search_question = if proof_followup?
+        "Проверь по источникам: #{proof_subject || query}"
+      else
+        dependency_query || @text
+      end
+      @search_task = ::WebSearch.enqueue(
+        chat_id: @chat_id, user_uid: @user.uid, message_id: @message_id,
+        forum_thread_id: @tool_ctx[:forum_thread_id], query: query, kind: kind,
+        question: media ? @text : search_question, web_query: media ? web_query : nil, web_question: web_question
+      )
+      notice = if @search_task
+        "Поиск поставлен в очередь (задача ##{@search_task.id})."
+      else
+        'Очередь поиска занята. Попробуй ещё раз.'
+      end
+      if @search_task && compound_photo_search_edit?
+        notice += "\nКогда фото придёт, ответь на выбранное изображение с просьбой о правке."
+      elsif dependency_query
+        notice += "\nДействия, которым нужны результаты поиска, ещё не выполнялись."
+        notice += ' Чтобы продолжить, укажи найденный результат или ссылку и нужное действие.' if @search_task
+      end
+      if @search_companion_deferred
+        notice += "\nЧасть других действий не запускалась вместе с поиском. Их можно запросить отдельно."
+      end
+      companions = search_companion_replies
+      if companions.empty?
+        companions = [deterministic_action_fallback(include_unverified: !@search_task || web_query.nil?)].compact
+      end
+      [notice, *companions].join("\n")
+    rescue StandardError => e
+      alog :error, "search queue error: #{e.class}: #{Agent::ErrorReporter.sanitize(e.message)}"
+      ['Не удалось поставить поиск в очередь.', *search_companion_replies].join("\n")
     end
 
     def image_source_overflow?(input)
@@ -870,14 +1265,14 @@ module Agent
       known_files = []
       if inline && inline_id.positive?
         scope = Message.where(chat_id: ctx[:chat_id], message_id: inline_id)
-        scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_thread_id]
+        scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_chat] || ctx[:forum_thread_id]
         inline_file = scope.pick(:attachment_photo_file_id)
         known_files << inline_file unless inline_file.to_s.empty?
       end
       source_identities = []
       ids = ids.reject do |id|
         scope = Message.where(chat_id: ctx[:chat_id], message_id: id)
-        scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_thread_id]
+        scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_chat] || ctx[:forum_thread_id]
         file_id = scope.pick(:attachment_photo_file_id)
         file_id = nil if file_id.to_s.empty?
         duplicate = file_id && known_files.include?(file_id)
@@ -1000,6 +1395,16 @@ module Agent
     # from that attempt. Synthetic agent_event/cron turns stay silent.
     def finalize_output(text, messages:, system_prompt:, tools:, iteration:, raw: nil, correction_allowed: true)
       text = sanitize_telegram_identity_links(text.to_s)
+      if private_proof_followup? && proof_reply&.fetch('quote', nil).present? &&
+         !recognizes_private_quote?(text)
+        return 'Вижу выделенную цитату. Для подтверждения авторства нужна исходная реплика в истории этой темы.'
+      end
+      if @last_action_tool == 'generate_image' && @turn_tool_calls == 1 && image_request_unanswered? &&
+         request_clauses.one? && !factual_search_required? &&
+         !@text.to_s.match?(/\s(?:и|затем|and|then)\s+(?:скажи|объясни|ответь|tell|explain|answer)/i)
+        acknowledgement = trusted_simple_acknowledgement
+        return acknowledgement if acknowledgement
+      end
       if @last_action_tool.to_s == 'generate_image' && text.match?(/(?:переписал|изменил|скорректировал|адаптировал|смягчил|переформулировал|rewrite|rewrote|modified|revised|adjusted).{0,80}(?:промпт|запрос|описани|prompt|request)|(?:рисую|генерирую|передал).{0,20}\bбез\s/iu)
         acknowledgement = trusted_simple_acknowledgement
         return factual_search_required? && !search_evidence_complete? ? "#{acknowledgement}\n#{unverified_fact_notice}" : acknowledgement if acknowledgement
@@ -1042,7 +1447,7 @@ module Agent
       if factual_search_required? && !search_evidence_complete?
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement + "\n#{unverified_fact_notice}" if acknowledgement
-        return 'Не удалось найти подходящие текстовые источники, поэтому я не могу надёжно проверить ответ.'
+        return unverified_search_reply
       end
       return append_trusted_task_ids(text) unless integrity_violation?(text)
 
@@ -1089,7 +1494,15 @@ module Agent
       status == 'cancelled' ? "Задача ##{task_id} отменена до начала работы." : "Задача ##{task_id} поставлена в очередь."
     end
 
-    def deterministic_action_fallback
+    def recognizes_private_quote?(text)
+      selected = proof_reply.fetch('quote')
+      return false if text.match?(/(?:не вижу|не нахожу|нет|без).{0,75}(?:цитат|выделенн\S* фрагмент)|цитат\S*\s+(?:нет|не передана)/i)
+
+      text.include?(selected) ||
+        text.match?(/(?:вижу|ты выделил(?:а)?|передан[ао])\s+(?:выделенн\S*\s+)?(?:цитат|фрагмент)/i)
+    end
+
+    def deterministic_action_fallback(include_unverified: true)
       acknowledgement = trusted_simple_acknowledgement
       if !acknowledgement && @last_action_tool.to_s != 'task_status' && @last_action_payload.is_a?(Hash)
         status = (@last_action_payload[:status] || @last_action_payload['status']).to_s
@@ -1100,7 +1513,7 @@ module Agent
       end
       return unless acknowledgement
       acknowledgement = sanitize_telegram_identity_links(acknowledgement)
-      factual_search_required? && !search_evidence_complete? ? "#{acknowledgement}\n#{unverified_fact_notice}" : acknowledgement
+      include_unverified && factual_search_required? && !search_evidence_complete? ? "#{acknowledgement}\n#{unverified_fact_notice}" : acknowledgement
     end
 
     def deterministic_status_fallback
@@ -1110,24 +1523,78 @@ module Agent
 
     def factual_search_required?
       return false unless @user_initiated && @tools_enabled
+      return false if supplied_text_for_explanation? || private_proof_followup?
       return true if medical_factual_request?
       factual_clauses_for_evidence.any?
+    end
+
+    def authorized_suno_operations
+      @authorized_suno_operations ||= SunoConsent.operations_for(
+        @text, audio: @audio, context: @context, reply_id: @tool_ctx[:reply_to_message_id],
+        forum_thread_id: @tool_ctx[:forum_thread_id], user_uid: @user.uid
+      )
+    end
+
+    def supplied_text_for_explanation?
+      return @supplied_text_for_explanation if defined?(@supplied_text_for_explanation)
+
+      @supplied_text_for_explanation = begin
+        request = @text.to_s.strip
+        @user_initiated && (request.match?(ChatContext::EXPLICIT_SOURCE_REQUEST) || supplied_reply_text?(request))
+      end
+    end
+
+    def supplied_reply_text?(request)
+      return false unless request.length >= 240 && @tool_ctx[:reply_to_message_id]
+      return false if request.match?(EXPLICIT_RESEARCH) || request.match?(FACT_LOOKUP_PREFIX)
+
+      rows = @context.is_a?(String) ? JSON.parse(@context) : @context
+      topic = @tool_ctx[:forum_thread_id]
+      scoped_topic = @tool_ctx[:forum_chat] || !topic.nil?
+      messages = Array(rows).select { |row| row.is_a?(Hash) && (!scoped_topic || row['thread'] == topic) }
+      reply = messages.find { |row| row['id'] == @tool_ctx[:reply_to_message_id] && row['role'] == 'bot' }
+      return false unless reply && reply['reply_to']
+
+      messages.any? do |row|
+        row['id'] == reply['reply_to'] && row['role'] == 'user' && row.dig('who', 'uid') == @user.uid &&
+          row['msg'].to_s.match?(/перескажи|суммируй|об[ъь]ясни.{0,30}(?:написано|текст)|summarize|explain.{0,30}(?:says|text)/i)
+      end
+    rescue JSON::ParserError
+      false
     end
 
     def unverified_fact_notice
       medical_factual_request? ? 'Медицинскую информацию не удалось проверить по источникам.' : 'Фактическую информацию не удалось проверить по источникам.'
     end
 
+    def unverified_search_reply
+      'Не удалось найти подходящие текстовые источники, поэтому я не могу надёжно проверить ответ.'
+    end
+
+    def with_search_fallback_links(text)
+      return text if @search_fallback_links.empty?
+
+      # Put the authoritative links before model text. Even an unterminated
+      # Markdown fence or HTML block in that text cannot hide the links.
+      ["Ссылки на медиа, которые Telegram отклонил:\n#{@search_fallback_links.join("\n")}", text.to_s.presence].compact.join("\n\n")
+    end
+
     def exact_quote_request?
-      @user_initiated && quote_request?(@text)
+      @user_initiated && request_clauses.any? { |clause| quote_request?(clause) }
     end
 
     def quote_request?(text)
-      text.to_s.match?(/(?:цитат|цитируй|дословн|точн\S*\s+(?:строк|текст)|\b(?:quote|quotation|verbatim)\b)/i)
+      !language_or_creative_quote?(text) &&
+        text.to_s.match?(/(?:цитат|цитируй|дословн|точн\S*\s+(?:строк|текст)|\b(?:quote|quotation|verbatim)\b)/i)
     end
 
     def attribution_request?(text)
-      text.to_s.match?(/(?:что\s+(?:писа[лн]|говори[лн]|сказа[лн])|what\s+did.{1,80}\b(?:write|say)\b)/i)
+      !language_or_creative_quote?(text) &&
+        text.to_s.match?(/(?:что\s+(?:писа[лн]|говори[лн]|сказа[лн])|what\s+did.{1,80}\b(?:write|say)\b)/i)
+    end
+
+    def language_or_creative_quote?(text)
+      text.to_s.match?(/\A\s*(?:(?:пожалуйста|please),?\s+)?(?:переведи|translate|спой|исполни|озвучь|sing|perform|(?:сочини|придумай|invent|write)\b[^.!?;]{0,80}(?:цитат|реплик|quote|line))/i)
     end
 
     def quoted_passages(text)
@@ -1146,17 +1613,26 @@ module Agent
       request_clauses.select do |clause|
         next true if quote_request?(clause) || attribution_request?(clause)
         if photo_lookup_requested?
-          question = /(?:кто|когда|где|сколько|почему|в\s+како[йем]|who|when|where|how)(?![[:alpha:]])/i
-          next true if clause.match?(/(?:\A|\s(?:и|and)\s+)(?:(?:рас?скажи|скажи|ответь|tell\s+me)\s+)?#{question}/i)
+          next true if clause.match?(/\A\s*#{PHOTO_FACT_PROMPT}/i)
         end
         next false if clause.match?(/(?:перевед|перевести|translate|рису(?:й|йте)|нарисовать|сгенерируй|создай|сочини|напиши\s+(?:стих|рассказ)|draw|generate|create)/i) && !clause.match?(/(?:проверь|проверить|новости|курс|билет|стоимост|сколько\s+стоит|search|verify)/i)
         next false if clause.match?(/(?:гиф|gif|фото|фотограф|картинк|изображени|photo|image|picture)/i) && clause.match?(/(?:найди|поищи|погугли|find|search|google)/i)
-        clause.match?(/(?:найди|поищи|погугли|проверь|проверить|search|look up|verify)|(?:(?:курс|цен[аыу]|акци[яий]|валют|финанс|stock|price|exchange rate).*(?:сейчас|сегодня|текущ|current|today|now))|(?:погод|weather|новости|сегодня|на этой неделе|latest news|today)/i)
+        current_external_question?(clause) || clause.match?(/(?:найди|поищи|погугли|проверь|проверить|\bfind\b|search|look up|verify)|(?:погод|weather|новости|сегодня|на этой неделе|latest news|today|когда\s+открыва|час[ыа]\s+работы|opening\s+hours)/i)
       end
+    end
+
+    def current_external_question?(clause)
+      return false unless clause.match?(CURRENT_TIME_TERM)
+
+      clause.match?(CURRENT_PRICE_TERM) || clause.match?(/сколько[^.!?;]*\bстоит\b/i) ||
+        (clause.match?(/закон|правил|услови|положен/i) && clause.match?(/пенси|гражданств|налог|самозанят/i))
     end
 
     def request_clauses
       prose = @text.to_s.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
+      if photo_lookup_requested?
+        prose = prose.gsub(/\s*(?:[,;]\s*|\s+(?:и|and)\s+)(?=#{PHOTO_FACT_PROMPT})/i, "\n")
+      end
       prose.split(/(?<=[.!?])\s+|\n+|\s+(?:и|а\s+потом|затем|then|and)\s+(?=(?:найди|поищи|погугли|проверь|скажи|расскажи|как|какой|какая|где|сколько|погод|нарис|дорис|перерис|созда|сгенерир|сочин|draw|generate|create|search|verify))/i)
     end
 
@@ -1181,8 +1657,20 @@ module Agent
     def record_text_search(query, results)
       # Provenance establishes that the tool returned real content matching
       # the submitted query; it does not certify the truth of any claim.
-      stopwords = %w[найди поищи погугли проверь проверить пожалуйста сегодня сейчас узнать расскажи можно нужно делать новости новость курс цена цены стоит стоят стоимость вылечить rate price search verify about news today current what the про для как что какие какой какая какие сколько чем где когда кто есть это открывается открытие открывает часы часа работы рабочие приведи дай цитату цитаты цитата дословно дословную дословные точную точные quote quotation verbatim give exact писал писала говорил говорила сказал сказала did write say]
-      normalize = ->(value) { value.to_s.downcase.scan(/[[:alnum:]]{2,}/).map { |word| word.match?(/\A(?:вы)?леч/) ? 'леч' : word }.uniq - stopwords }
+      stopwords = %w[
+        найди поищи погугли проверь проверить пожалуйста сегодня сейчас узнать расскажи можно нужно делать
+        новости новость курс цена цены стоит стоят стоимость вылечить rate price search verify about news
+        today current what the про для как что какие какой какая сколько чем где когда кто есть это
+        открывается открытие открывает часы часа работы рабочие приведи дай цитату цитаты цитата дословно
+        дословную дословные точную точные quote quotation verbatim give exact писал писала говорил
+        говорила сказал сказала did write say
+        скажи подскажи покажи поищите можешь можете мне нам кратко подробнее известно информацию информация
+        гугле интернете сети актуальный последние последнюю последняя текущий текущая данный момент
+        родился родилась родились родиться дата рождения was were born birth date
+        why when where who how find lookup please tell show me could can you
+        information details briefly latest currently internet online regarding
+      ]
+      normalize = ->(value) { search_words(value).map { |word| word.match?(/\A(?:вы)?леч/) ? 'леч' : word }.uniq - stopwords }
       tokens = normalize.call(query)
       matches = ->(a, b) { entity_token_match?(a, b) }
       evidence_needs.each do |clause|
@@ -1191,7 +1679,6 @@ module Agent
         broad_news = request_tokens.empty? && clause.match?(/новост|news/i) && query.to_s.match?(/новост|news/i)
         next if !broad_news && (subject.empty? || subject.size != request_tokens.size)
         need = information_need_pattern(clause)
-        next if need && !query.to_s.match?(need)
         sources = Array(results).select do |r|
           begin
             uri = URI.parse(r[:link].to_s)
@@ -1259,7 +1746,9 @@ module Agent
         medical_clauses = request_clauses.select { |clause| clause.match?(/симптом|леч(?:и|е|ат|ит|у)|лекарств|диагноз|дозиров|болезн|препарат|medical|symptom|treatment/i) }
         clauses |= medical_clauses
       end
-      clauses
+      return clauses unless photo_lookup_requested? && (subject = photo_lookup_subject_text)
+
+      clauses.map { |clause| clause.sub(PHOTO_SUBJECT_PRONOUN) { subject } }
     end
 
     def search_evidence_complete?
@@ -1273,6 +1762,7 @@ module Agent
       return /(?:открыва|открыти|часы|часов|расписани|время\s+работ|режим\s+работ|opening|hours|opens)/i if clause.match?(/(?:открыва|открыти|часы|часов|расписани|время\s+работ|режим\s+работ|opening|hours|opens)/i)
       return /(?:новост|news)/i if clause.match?(/(?:новост|news)/i)
       return /(?:леч(?:ени|и|ат|ит|у)|вылеч|treatment|treat)/i if clause.match?(/(?:леч(?:ени|и|ат|ит|у)|вылеч|treatment|treat)/i)
+      return /(?:родил(?:ся|ась|ись)|дата\s+рождения|\bborn\b|\bbirth\b)/i if clause.match?(BIRTH_DATE_QUESTION)
       nil
     end
 
@@ -1308,7 +1798,7 @@ module Agent
 
     def photo_lookup_requested?
       return false if explicit_photo_message_ids.any?
-      @user_initiated && @text.to_s.match?(/(?:найди|поищи|погугли|ищи|find|search|google).{0,80}(?:фото|фотограф|картинк|изображени|photo|image|picture)|\A\s*(?:фото|photo)\s+\S/i)
+      @user_initiated && @text.to_s.match?(/(?:найди|поищи|погугли|ищи|find|search|google).{0,80}#{PHOTO_MEDIA_TERM}|\A\s*(?:фото|photos?)\s+\S/i)
     end
 
     def compound_photo_search_edit?
@@ -1347,6 +1837,10 @@ module Agent
     end
 
     def photo_lookup_subject
+      photo_subject_tokens(photo_lookup_subject_text).presence
+    end
+
+    def photo_lookup_subject_text
       source = @text.to_s
       subject = photo_subject_fragment(source)
       tokens = photo_subject_tokens(subject)
@@ -1357,22 +1851,32 @@ module Agent
         subject = photo_subject_fragment(reply.to_s)
         tokens = photo_subject_tokens(subject)
       end
-      tokens.empty? ? nil : tokens
+      subject.strip unless tokens.empty?
     rescue JSON::ParserError
       nil
     end
 
     def photo_subject_fragment(source)
-      media = /фотографи[юяиеий]*|фото|картинк[уиаие]*|изображени[еяй]*|\b(?:photo|image|picture)\b/i
-      match = source.match(media)
+      match = source.match(PHOTO_MEDIA_TERM)
       return '' unless match
       after = source[match.end(0)..].to_s.split(/\s*(?:[;.!?]|,\s*(?=(?:не\s+|don't\s+|do\s+not\s+|нарис|дорис|перерис|добав|убер|измен|передел|отредактир|замен|созда|сгенерир|draw|edit|add|change|generate|create))|\s+(?:(?:и|а\s+потом|затем|then|and)\s+(?=(?:нарис|дорис|перерис|добав|убер|измен|передел|отредактир|замен|созда|сгенерир|draw|edit|add|change))|не\s+))/i).first.to_s
+      after = after.split(/\s*(?:[,;]\s*|\s+(?:и|and|затем|then)\s+)(?=(?:проверь|рас?скажи|скажи|ответь|tell\s+me|verify)\s|#{PHOTO_FACT_PROMPT}|#{SEARCH_FOLLOWUP_ACTION})/i).first.to_s
+      after = after.sub(/\A\s*(?:of|for)\s+/i, '')
       before = source[0...match.begin(0)].to_s.sub(/\A.*?(?:найди|поищи|погугли|ищи|find|search|google)\s+/i, '')
       photo_subject_tokens(after).empty? ? before : after
     end
 
     def photo_subject_tokens(value)
-      value.to_s.downcase.scan(/[[:alnum:]]{2,}/) - %w[просто пожалуйста его её ее их этот этого этой это вот мне нам найди погугли фото фотоs картинку фотографию image photo the a an of and]
+      prose = value.to_s.gsub(/\b(?:в\s+интернете|в\s+сети|в\s+гугле|через\s+гугл|on\s+the\s+web|on\s+google)\b/i, ' ')
+      search_words(prose) - %w[
+        просто пожалуйста его ее их этот этого этой это вот мне нам найди поищи погугли покажи
+        фото фотографию фотографии картинку изображение и the an of and please just some picture pictures
+        photo photos image images find search show me for
+      ]
+    end
+
+    def search_words(value)
+      value.to_s.unicode_normalize(:nfc).downcase.tr('ё', 'е').scan(/[[:alnum:]]{2,}/)
     end
 
     def photo_query_matches_subject?(subject, query)
@@ -1432,6 +1936,7 @@ module Agent
     end
 
     def classify_turn_status(result)
+      return 'search_queued' if @search_task
       return 'silence' if result.to_s.empty?
       return 'fallback' if result == SAFE_FAILURE_REPLY
       return 'unknown_status' if result == UNKNOWN_STATUS_REPLY
@@ -1452,7 +1957,7 @@ module Agent
         corrections: @turn_corrections,
         route: photo_lookup_requested? ? (existing_photo_lookup? ? 'photo_lookup' : 'compound_photo') : 'other',
         route_rejected: !!@route_rejected,
-        search_outcome: !factual_search_required? ? 'not_required' : (search_evidence_complete? ? 'evidence' : 'unverified'),
+        search_outcome: search_outcome,
         search_count: @text_search_queries.length,
         pixels: @pixels_available ? 'available' : (@photo_source_present || @unavailable_view ? 'unavailable' : 'none'),
         status: @turn_status
@@ -1460,6 +1965,12 @@ module Agent
       alog :info, "METRIC #{JSON.generate(@last_turn_metrics)}"
     rescue => e
       LOGGER.warn "[chat=#{@chat_id}] [AGENT] metric emission failed: #{e.class}: #{e.message}" if defined?(LOGGER)
+    end
+
+    def search_outcome
+      return 'queued' if @search_task
+      return 'not_required' unless factual_search_required?
+      search_evidence_complete? ? 'evidence' : 'unverified'
     end
 
     def integrity_violation?(text)
@@ -1599,7 +2110,6 @@ module Agent
       end
       states << :sent if delivery == 'delivered'
       states << :failed if delivery == 'failed'
-      states << :running if delivery == 'pending' && !states.include?(:completed)
       states.uniq
     end
 

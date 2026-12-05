@@ -9,6 +9,8 @@ module Agent
     AGENT_EVENT_HOUR_CAP = 10
     PARENTLESS_DEDUPE_WINDOW = 300
     MAX_SUMMARY_CHARS = 900
+    REPLY_DELIVERY_NOTICE_TYPES = %w[web_search_reply_delivery telegram_reply_delivery].freeze
+    WEB_SEARCH_REPLY_FAILURES = %w[search_reply_unconfirmed search_reply_rejected search_reply_persistence_failed].freeze
 
     URL_RE = %r{https?://[^\s"'<>]+}i
     DATA_URI_RE = %r{data:[^;,\s]+;base64,[A-Za-z0-9+/=]+}i
@@ -17,6 +19,7 @@ module Agent
     JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/
     PROVIDER_KEY_RE = /\b(?:sk|pk|key|token|secret)-[A-Za-z0-9+\/_=.\-]{8,}\b/i
     TOKEN_RE = /\b[A-Za-z0-9+\/_=.\-]{24,}\b/
+    PEER_ADDRESS_RE = /\bpeeraddr=\S+/i
 
     module_function
 
@@ -29,27 +32,30 @@ module Agent
       )
     end
 
-    def report(chat_id:, source:, error:, parent_task: nil, context: nil)
+    def report(chat_id:, source:, error:, parent_task: nil, context: nil, forum_thread_id: nil)
       return nil if chat_id.nil?
       return nil if parent_task&.task_type == 'agent_event'
 
-      summary = [
+      text_delivery = source == 'message_responder.deliver.text'
+      event_type = text_delivery ? 'telegram_reply_delivery' : 'runtime_error'
+      summary = text_delivery ? 'Telegram reply delivery failed' : [
         "Источник: #{sanitize(source)}",
         "Ошибка: #{error_class(error)}: #{sanitize(error_message(error))}",
         ("Контекст: #{sanitize(context)}" if context && !context.to_s.empty?),
       ].compact.join(' | ')
 
       fingerprint = error_fingerprint(source, error)
-      if parent_task.nil? && existing_parentless_event(chat_id, fingerprint)
+      if parent_task.nil? && existing_parentless_event(chat_id, fingerprint, event_type, forum_thread_id)
         LOGGER.warn "[chat=#{chat_id}] Agent::ErrorReporter: coalesced repeated #{sanitize(source)}" if defined?(LOGGER)
         return nil
       end
 
       emit(
         chat_id: chat_id,
-        event_type: 'runtime_error',
+        event_type: event_type,
         summary: summary,
         parent_task: parent_task,
+        forum_thread_id: forum_thread_id,
         rate_limited: parent_task.nil?,
         fingerprint: fingerprint
       )
@@ -79,12 +85,20 @@ module Agent
 
       fresh = BackgroundTask.find_by(id: task.id) || task
       error = fresh.result_hash['error']
+      forum_thread_id = task_forum_thread_id(fresh)
+      if fresh.task_type == 'web_search' && WEB_SEARCH_REPLY_FAILURES.include?(error)
+        return emit(chat_id: fresh.chat_id, event_type: 'web_search_reply_delivery',
+                    summary: error, parent_task: fresh, rate_limited: false,
+                    forum_thread_id: forum_thread_id, user_notified: fresh.delivery_status == 'delivered',
+                    failure_reason: error)
+      end
       # The Suno handler gives this terminal outcome a deterministic notice.
       return nil if fresh.status == 'failed' && %w[suno_generate suno_add_vocals].include?(fresh.task_type) &&
                     error == 'composer_refused'
 
       context = "task ##{fresh.id}, type=#{fresh.task_type}, attempts=#{fresh.attempts}/#{fresh.max_attempts}"
-      report(chat_id: fresh.chat_id, source: source, error: error, parent_task: fresh, context: context)
+      report(chat_id: fresh.chat_id, source: source, error: error, parent_task: fresh,
+             context: context, forum_thread_id: forum_thread_id)
     end
 
     # Shared event creation primitive. Feature handlers keep their tailored
@@ -116,7 +130,7 @@ module Agent
             user_notified: (true if user_notified),
             forum_thread_id: forum_thread_id,
             failure_stage: allowlisted_failure_value(failure_stage, %w[compose submit poll delivery persistence]),
-            failure_reason: allowlisted_failure_value(failure_reason, %w[moderation provider_rejected submit_outcome_unknown timeout provider_unavailable telegram_failed persistence_failed model_source_conflict edit_sources_unavailable drawing_context_unavailable prompt_unavailable model_unavailable unknown]),
+            failure_reason: allowlisted_failure_value(failure_reason, %w[moderation provider_rejected submit_outcome_unknown timeout provider_unavailable telegram_failed persistence_failed model_source_conflict edit_sources_unavailable drawing_context_unavailable prompt_unavailable model_unavailable unknown] + WEB_SEARCH_REPLY_FAILURES),
           }.compact.to_json
         )
         parent_task&.update!(delivery_status: 'failed') if delivery_failure
@@ -124,17 +138,28 @@ module Agent
       end
     end
 
+    def task_forum_thread_id(task)
+      params = task.params_hash
+      return unless params.is_a?(Hash)
+
+      thread_id = params['forum_thread_id']
+      thread_id if thread_id.is_a?(Integer) && thread_id.positive?
+    rescue JSON::ParserError
+      nil
+    end
+
     def allowlisted_failure_value(value, allowed)
       normalized = value.to_s
       allowed.include?(normalized) ? normalized : 'unknown'
     end
 
-    def existing_parentless_event(chat_id, fingerprint)
+    def existing_parentless_event(chat_id, fingerprint, event_type, forum_thread_id)
       BackgroundTask.where(chat_id: chat_id, task_type: 'agent_event')
         .where('created_at > ?', Time.now - PARENTLESS_DEDUPE_WINDOW)
         .order(id: :desc).limit(AGENT_EVENT_HOUR_CAP).any? do |event|
-          event.params_hash['event_type'] == 'runtime_error' &&
-            event.params_hash['error_fingerprint'] == fingerprint
+          params = event.params_hash
+          params['event_type'] == event_type && params['forum_thread_id'] == forum_thread_id &&
+            params['error_fingerprint'] == fingerprint
         end
     end
 
@@ -154,6 +179,7 @@ module Agent
       value.to_s
         .gsub(DATA_URI_RE, '[data]')
         .gsub(URL_RE, '[url]')
+        .gsub(PEER_ADDRESS_RE, 'peeraddr=[redacted]')
         .gsub(AUTH_HEADER_RE) { "#{$1}[redacted]" }
         .gsub(SECRET_ASSIGNMENT_RE) { "#{$1}[redacted]" }
         .gsub(JWT_RE, '[redacted]')

@@ -5,6 +5,24 @@ require_relative '../../pending_audio_request'
 module SunoSongBrief
   module_function
 
+  METAL_GENRES = {
+    /\A(?:х[еэ]ви[ -]*метал{1,2}|heavy[ -]+metal)\z/i => 'heavy metal',
+    /\A(?:пау[еэ]р[ -]*метал{1,2}|power[ -]+metal)\z/i => 'power metal'
+  }.freeze
+
+  def genre_correction(request)
+    match = request.match(/(?:это|получилось|звучит)\s+не\s+(?<wanted>[^,.;!?]{2,40}),\s*а\s+(?:(?:какой-то|скорее)\s+)?(?<unwanted>[^,.;!?\n]{2,40})/i)
+    return unless match
+
+    wanted, unwanted = match.values_at(:wanted, :unwanted).map { |label| metal_genre(label) }
+    [wanted, unwanted] if wanted && unwanted && wanted != unwanted
+  end
+
+  def metal_genre(label)
+    name = label.strip.sub(/\A(?:no|без)\s+/i, '')
+    METAL_GENRES.find { |pattern, _| pattern.match?(name) }&.last
+  end
+
   def context_snapshot(ctx)
     rows = JSON.parse(ctx[:image_prompt_context].to_s)
     return '[]' unless rows.is_a?(Array)
@@ -71,6 +89,15 @@ Agent::ToolRegistry.register(
         user_text: "#{reply} Повтори полный запрос на песню, когда освободится лимит.")
     end
     request = ctx[:request_text].to_s
+    genre = args['genre'].to_s.presence || 'рок'
+    negative_tags = args['negative_tags'].to_s
+    if (correction = SunoSongBrief.genre_correction(request))
+      genre, unwanted_genre = correction
+      tags = negative_tags.split(',').map(&:strip).reject do |tag|
+        tag.empty? || SunoSongBrief.metal_genre(tag) == genre
+      end
+      negative_tags = (tags + [unwanted_genre]).uniq.join(', ')
+    end
     instrumental = args['instrumental'] == true
     revision_feedback = args['revision_feedback'].to_s.presence
     revision_source_id = args['revision_source_message_id'] || ctx[:reply_to_message_id]
@@ -81,11 +108,10 @@ Agent::ToolRegistry.register(
     end
     title = args['title'].to_s.presence || 'Песня от 42FM'
     PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
-    task = BackgroundTask.create!(
+    task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'suno_generate',
-      chat_id: ctx[:chat_id],
       max_attempts: 60,
-      params: { negative_tags: args['negative_tags'].to_s,
+      params: { negative_tags: negative_tags,
                 title: title,
                 lyrics: instrumental || revision_feedback ? nil : args['lyrics'].to_s.presence,
                 chorus: instrumental ? nil : args['chorus'].to_s.presence,
@@ -97,13 +123,13 @@ Agent::ToolRegistry.register(
                 revision_feedback: revision_feedback,
                 prompt_context: SunoSongBrief.context_snapshot(ctx),
                 artist: args['artist'].to_s,
-                genre: args['genre'].to_s.presence || 'рок',
+                genre: genre,
                 with_cover_art: args['with_cover_art'] == true,
                 # Exact allowed enum value (validated above), stored per task so
                 # resubmits use the same model.
                 model: model,
                 forum_thread_id: ctx[:forum_thread_id],
-                user_uid: ctx[:user]&.uid }.to_json
+                user_uid: ctx[:user]&.uid }
     )
     suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
     Agent::ToolResult.action(

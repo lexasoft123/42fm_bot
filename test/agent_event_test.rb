@@ -259,6 +259,37 @@ class AgentEventDeliverySuppressionTest < BotTest
     assert_equal true, result['user_notified']
   end
 
+  def test_text_delivery_notice_stays_in_the_original_topic_without_proxy_diagnostics
+    error = Faraday::SSLError.new('SSL_connect peeraddr=10.4.0.2:1080 state=error')
+    task = Agent::ErrorReporter.report(
+      chat_id: CHAT, source: 'message_responder.deliver.text', error: error, forum_thread_id: 91
+    )
+    api = FakeApi.new
+
+    assert_equal 'telegram_reply_delivery', task.params_hash['event_type']
+    refute_includes task.params, '10.4.0.2'
+    assert_equal :done, handler.call(task, api)
+    assert_equal 0, FakeRunner.calls
+    assert_equal [{ chat_id: CHAT, message_thread_id: 91, text: AgentEventHandler::TELEGRAM_REPLY_NOTICE }], api.calls
+    assert_equal 91, Message.find_by!(chat_id: CHAT, message_id: 501, role: 'bot').message_thread_id
+  end
+
+  def test_text_delivery_notice_retries_a_failed_tls_handshake_in_the_original_topic
+    task = event_task(user_notified: false, event_type: 'telegram_reply_delivery')
+    api = FakeApi.new
+    api.response = Faraday::SSLError.new('SSL_connect state=error: unexpected eof')
+
+    assert_equal :pending, handler.call(task, api)
+    task.reload
+    refute task.params_hash['notice_started']
+    assert_equal 'pending', task.delivery_status
+
+    api.response = OpenStruct.new(message_id: 501, message_thread_id: nil)
+    assert_equal :done, handler.call(task, api)
+    assert_equal [91, 91], api.calls.map { |call| call[:message_thread_id] }
+    assert_equal 'delivered', task.reload.delivery_status
+  end
+
   def test_unnotified_event_reply_stays_in_forum_thread
     task = event_task(user_notified: false, forum_thread_id: 92)
     api = FakeApi.new
