@@ -3692,7 +3692,7 @@ class GptChatExecuteTest < BotTest
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 
-  def test_production_google_request_about_our_nanoded_stays_in_chat_without_a_prior_mention
+  def test_production_google_request_about_our_nanoded_uses_local_facts_and_queues_only_the_nickname
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     register_search_for_lookup_test
     Agent::ToolRegistry.register(name: 'knowledge_search', description: 'chat memory', handler: ->(*) { flunk 'the local lookup already loaded the facts' })
@@ -3708,11 +3708,46 @@ class GptChatExecuteTest < BotTest
         anthropic_text('По фактам чата, Нанодед ведёт рубрику про старые синтезаторы.')
       )
 
-      result = execute_lookup("бот загугли#{punctuation} кто такой наш нанодед", message_id: 11 + index)
+      result = execute_lookup("бот загугли#{punctuation} кто такой наш нанодед", message_id: 11 + index,
+                              thread_id: 20, forum_chat: true)
+      task = BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE, external_id: "web_search:100:#{11 + index}")
 
-      assert_equal 'По фактам чата, Нанодед ведёт рубрику про старые синтезаторы.', result.payload
+      assert_includes result.payload, 'По фактам чата, Нанодед ведёт рубрику про старые синтезаторы.'
+      assert_includes result.payload, "Поиск по открытым источникам поставлен в очередь (задача ##{task.id})."
+      refute_includes result.payload, 'Часть других действий'
       assert_includes FakeGptMaster.calls.first[:messages].first[:content], fact
-      assert_empty FakeGptMaster.calls.first[:tools]
+      assert_equal ['google_search'], FakeGptMaster.calls.first[:tools].map { |tool| tool[:name] }
+      assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Запрос по открытому интернету подготовлен.'
+      assert_equal 'нанодед', task.params_hash['query']
+      assert_equal 'web', task.params_hash['kind']
+      assert_equal 20, task.params_hash['forum_thread_id']
+      refute_includes task.params, 'синтезатор'
+      refute_includes task.params, 'наш нанодед'
+      task.mark_done!
+    end
+    assert_equal 3, BackgroundTask.where(task_type: WebSearch::TASK_TYPE).count
+  end
+
+  def test_explicit_nickname_search_survives_an_unavailable_main_model
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    FakeGptMaster.enqueue(nil)
+
+    result = execute_lookup('бот загугли кто такой наш нанодед')
+
+    task = BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE)
+    assert_equal 'нанодед', task.params_hash['query']
+    assert_includes result.payload, 'Не удалось подготовить ответ по фактам чата.'
+    assert_includes result.payload, "задача ##{task.id}"
+  end
+
+  def test_explicit_nickname_search_keeps_chat_handles_and_numeric_ids_local
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    ['@private_fixture', '123456789'].each_with_index do |subject, index|
+      FakeGptMaster.enqueue(anthropic_text('Нужны сведения из чата.'))
+      assert_equal 'Нужны сведения из чата.', execute_lookup("бот загугли кто такой наш #{subject}", message_id: 11 + index).payload
+      assert_empty FakeGptMaster.calls.last[:tools]
     end
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
@@ -3764,12 +3799,26 @@ class GptChatExecuteTest < BotTest
     Message.create!(chat_id: 100, message_id: 10, user_uid: @user.uid, body: 'о, прапор вылез')
     Knowledge.create!(chat_id: 100, topic: 'local_member aka прапор', content: 'Чат использует это прозвище.')
     requests = ['поищи про прапора из фактов, не в интернете', 'поищи не в интернете, а в фактах про прапора',
-                'поищи по фактам про прапора', 'найди фото прапора', 'фото прапора']
+                'поищи по фактам про прапора', 'найди фото прапора', 'фото прапора',
+                'загугли кто такой наш прапор из фактов', 'загугли кто такой наш прапор, не в интернете']
     requests.each_with_index do |request, index|
       FakeGptMaster.enqueue(anthropic_text('По истории чата.'))
       assert_equal 'По истории чата.', execute_lookup("бот #{request}", message_id: 11 + index).payload
       assert_includes FakeGptMaster.calls.last[:messages].first[:content], 'local_member aka прапор'
     end
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_photo_search_for_a_local_nickname_asks_for_a_public_subject
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    Knowledge.create!(chat_id: 100, topic: 'local_member aka прапор', content: 'Чат использует это прозвище.')
+    FakeGptMaster.enqueue(anthropic_text('По истории чата это прозвище участника.'))
+
+    result = execute_lookup('бот найди в интернете фото нашего прапора')
+
+    assert_includes result.payload, 'По истории чата это прозвище участника.'
+    assert_includes result.payload, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 

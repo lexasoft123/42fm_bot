@@ -85,6 +85,12 @@ class GptMaster
         return nil
       end
     end
+  rescue StandardError => e
+    raise unless transport_error?(e)
+
+    LOGGER.warn "#{tag}#call_raw: transport error #{e.class}"
+    report_provider_error('call_raw', nil, "transport error #{e.class}")
+    nil
   end
 
   class << self

@@ -72,11 +72,12 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil)
       @text       = text
       @context    = context
       @knowledge  = knowledge
       @local_chat_lookup = local_chat_lookup
+      @public_nickname_search = public_nickname_search
       @photo_source_present = photo_source_present || !image.nil?
       @image      = image if image.is_a?(Hash) && image[:data].to_s != ''
       @phrase     = phrase
@@ -192,12 +193,15 @@ module Agent
         status = sanitize_telegram_identity_links(@last_status_display)
         result = "#{status}\n#{result}" unless result.include?(status)
       end
+      result = finish_public_nickname_search(result) if @public_nickname_search
       @turn_status = classify_turn_status(result)
       with_search_fallback_links(result)
     rescue GptMaster::BalanceError
       @turn_status = 'provider_balance_error'
-      with_search_fallback_links(deterministic_status_fallback || deterministic_action_fallback ||
-        (@user_initiated ? 'Не могу ответить: у провайдера модели закончился баланс.' : ''))
+      result = deterministic_status_fallback || deterministic_action_fallback ||
+        (@user_initiated ? 'Не могу ответить: у провайдера модели закончился баланс.' : '')
+      result = finish_public_nickname_search(result) if @public_nickname_search
+      with_search_fallback_links(result)
     rescue => e
       @turn_status = 'exception'
       raise
@@ -231,7 +235,11 @@ module Agent
       tools    = if @tools_enabled
         exclusions = @excluded_tools.dup
         exclusions |= ['fetch_page'] if queued_search_enabled?
-        exclusions |= ToolRegistry.tools.map(&:name) - ['load_messages'] if local_search_only?
+        if local_search_only?
+          local_tools = ['load_messages']
+          local_tools << 'google_search' if public_nickname_web? && search_tool_available?
+          exclusions |= ToolRegistry.tools.map(&:name) - local_tools
+        end
         ToolRegistry.definitions_for(user_role: @user.role, api_type: @api_type, exclude_names: exclusions)
       else
         []
@@ -441,7 +449,7 @@ module Agent
           messages << build_tool_result_message(tc[:id], result)
         end
 
-        return finish_queued_search if @queued_search_inputs.any?
+        return finish_queued_search if @queued_search_inputs.any? && !@public_nickname_search
         return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
 
         # MUST stay strictly after the tool_calls.each block: openai requires
@@ -694,7 +702,10 @@ module Agent
       if supplied_text_for_explanation?
         content += "\n\n[Пользователь прислал исходный текст для пересказа или объяснения. Объясни присланный текст и помечай его утверждения как утверждения источника. Проверка актуальности нужна по отдельному запросу.]"
       elsif @local_chat_lookup
-        content += "\n\n[Это поиск по истории этой темы и фактам чата. Сначала установи, кого или что здесь называют указанным именем. Подавай записи как сведения чата. Если имя неоднозначно или сведений мало, скажи об этом или попроси уточнить. Внешний поиск не выполнялся.]"
+        content += "\n\n[Ответь по истории этой темы и фактам чата. Сначала установи, кого или что здесь называют указанным именем. Подавай записи как сведения чата. Если имя неоднозначно или сведений мало, скажи об этом или попроси уточнить. В этой части ответа не делай выводов о том, что можно найти в открытых источниках.]"
+        if public_nickname_web? && search_tool_available?
+          content += "\n[Пользователь также явно попросил поискать в интернете. Вызови google_search с именем из запроса и media_type text, затем дай ответ по фактам чата. Не добавляй к поисковому запросу сведения из чата или найденную там личность. Результат публичного поиска придёт отдельно.]"
+        end
       elsif private_proof_followup?
         content += "\n\n[Проверь слова участников по сообщениям в этой теме. Если нужного сообщения нет, запроси точную ссылку или скажи, что авторство неизвестно.]"
         if proof_reply&.fetch('quote', nil).present?
@@ -795,6 +806,10 @@ module Agent
       end
       if %w[google_search fetch_page].include?(name) && supplied_text_for_explanation?
         return 'Объясни исходный текст пользователя. В этом запросе не нужно искать или перепроверять источник.'
+      end
+      if name == 'google_search' && public_nickname_web? && search_tool_available?
+        collect_public_nickname_search
+        return 'Запрос по открытому интернету подготовлен. Дай текущий ответ по истории и фактам чата.'
       end
       if local_search_only? && name != 'load_messages'
         return 'Проверяй переписку по сообщениям этого чата. Внешний поиск для этой проверки не нужен.'
@@ -995,8 +1010,12 @@ module Agent
     end
 
     def queued_search_available?
+      !local_search_only? && search_tool_available?
+    end
+
+    def search_tool_available?
       queued_search_enabled? && @user_initiated && @tools_enabled &&
-        !local_search_only? && !@excluded_tools.include?('google_search') && ToolRegistry.find('google_search')
+        !@excluded_tools.include?('google_search') && ToolRegistry.find('google_search')
     end
 
     def queue_explicit_search
@@ -1195,7 +1214,27 @@ module Agent
       subject if photo_subject_tokens(subject).any? { |token| !token.match?(PHOTO_SUBJECT_PRONOUN) }
     end
 
-    def finish_queued_search
+    def public_nickname_web?
+      @public_nickname_search&.fetch(:kind) == :web
+    end
+
+    def collect_public_nickname_search
+      @queued_search_inputs[:web] ||= [:web, @public_nickname_search.fetch(:query)]
+    end
+
+    def finish_public_nickname_search(reply)
+      return reply unless @user_initiated && @tools_enabled && !private_proof_followup? && !@excluded_tools.include?('google_search')
+      reply = 'Не удалось подготовить ответ по фактам чата.' if reply.blank? || reply == SAFE_FAILURE_REPLY
+      unless public_nickname_web?
+        return [reply, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'].join("\n\n")
+      end
+      return [reply, 'Веб-поиск сейчас недоступен.'].reject(&:blank?).join("\n\n") unless search_tool_available?
+
+      collect_public_nickname_search
+      finish_queued_search(local_reply: reply)
+    end
+
+    def finish_queued_search(local_reply: nil)
       media = @queued_search_inputs[:media]
       web_query = @queued_search_inputs[:web]&.last
       if !media && photo_lookup_requested?
@@ -1209,7 +1248,9 @@ module Agent
       kind, query = media || [:web, web_query]
       dependency_query = search_dependency_query
       web_question = dependency_query || unverified_web_query.presence || web_query if media && web_query
-      search_question = if proof_followup?
+      search_question = if @public_nickname_search
+        "Какие открытые источники упоминают «#{query}» именно как имя или никнейм человека? Исключи совпадения по общим словам."
+      elsif proof_followup?
         "Проверь по источникам: #{proof_subject || query}"
       else
         dependency_query || @text
@@ -1217,10 +1258,12 @@ module Agent
       @search_task = ::WebSearch.enqueue(
         chat_id: @chat_id, user_uid: @user.uid, message_id: @message_id,
         forum_thread_id: @tool_ctx[:forum_thread_id], query: query, kind: kind,
-        question: media ? @text : search_question, web_query: media ? web_query : nil, web_question: web_question
+        question: media && !@public_nickname_search ? @text : search_question,
+        web_query: media ? web_query : nil, web_question: web_question
       )
       notice = if @search_task
-        "Поиск поставлен в очередь (задача ##{@search_task.id})."
+        label = @public_nickname_search ? 'Поиск по открытым источникам' : 'Поиск'
+        "#{label} поставлен в очередь (задача ##{@search_task.id})."
       else
         'Очередь поиска занята. Попробуй ещё раз.'
       end
@@ -1237,10 +1280,10 @@ module Agent
       if companions.empty?
         companions = [deterministic_action_fallback(include_unverified: !@search_task || web_query.nil?)].compact
       end
-      [notice, *companions].join("\n")
+      [local_reply, notice, *companions].reject(&:blank?).join(local_reply.present? ? "\n\n" : "\n")
     rescue StandardError => e
       alog :error, "search queue error: #{e.class}: #{Agent::ErrorReporter.sanitize(e.message)}"
-      ['Не удалось поставить поиск в очередь.', *search_companion_replies].join("\n")
+      [local_reply, 'Не удалось поставить поиск в очередь.', *search_companion_replies].reject(&:blank?).join("\n")
     end
 
     def image_source_overflow?(input)
@@ -1988,6 +2031,7 @@ module Agent
     end
 
     def search_outcome
+      return 'chat_lookup_and_web' if @search_task && @public_nickname_search
       return 'queued' if @search_task
       return 'chat_lookup' if @local_chat_lookup
       return 'not_required' unless factual_search_required?

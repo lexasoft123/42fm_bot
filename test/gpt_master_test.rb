@@ -724,6 +724,15 @@ class GptMasterBodyBuildingTest < BotTest
 end
 
 class GptMasterErrorBodyTest < BotTest
+  def test_call_raw_returns_control_to_the_agent_on_transport_failure
+    HTTParty.define_singleton_method(:post) { |*_| raise Net::ReadTimeout }
+    client = GptMaster.new([{ role: 'user', content: 'x' }], setting: 'openai',
+                           chat_id: 1, purpose: 'agent', report_errors: false)
+    assert_nil client.call_raw(tools: [])
+  ensure
+    HTTParty.singleton_class.remove_method(:post)
+  end
+
   # Regression: Grok/xAI sometimes returns a non-200 with a bare-string body
   # (or a JSON string literal), which HTTParty parses into a Ruby String. The
   # error-log line called #dig on it, raising `TypeError: String does not have

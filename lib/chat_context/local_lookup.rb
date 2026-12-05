@@ -2,11 +2,12 @@ module ChatContext
   # Resolve short, ambiguous lookups before offering an external search. A
   # recent mention alone is insufficient: common words can also be nicknames.
   class LocalLookup
-    Result = Data.define(:facts, :clarify)
-    LOOKUP_VERB = /поищи|найди|проверь|погугли|загугли|find|look\s+up|search\s+for|search\s+the\s+web(?:\s+for)?|google/i
+    Result = Data.define(:facts, :clarify, :public_search)
+    PUBLIC_LOOKUP_VERB = /погугли|загугли|search\s+the\s+web(?:\s+for)?|google/i
+    LOOKUP_VERB = /поищи|найди|проверь|find|look\s+up|search\s+for|#{PUBLIC_LOOKUP_VERB}/i
     LOOKUP_SEPARATOR = /(?:[ \t]*[,:][ \t]*|[ \t]+)/
     PHOTO_TERM = /фото|фотографию|photos?(?:\s+of)?|pictures?(?:\s+of)?/i
-    LOOKUP = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:#{LOOKUP_VERB}|#{PHOTO_TERM})#{LOOKUP_SEPARATOR}(.+)\z/im
+    LOOKUP = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?<verb>#{LOOKUP_VERB}|#{PHOTO_TERM})#{LOOKUP_SEPARATOR}(?<body>.+)\z/im
     MEMORY_SOURCE = /из\s+(?:фактов|памяти(?:\s+чата)?|базы\s+знаний(?:\s+чата)?)|(?:в|по)\s+(?:фактах|фактам|памяти|переписке|базе\s+знаний|истории\s+чата)|(?:в|из)\s+(?:(?:этом|нашем|этого|нашего)\s+)?чат[ае]|from\s+(?:chat\s+memory|(?:this|our)\s+chat)/i
     MEMORY_SCOPE = /\A(?:#{MEMORY_SOURCE})(?:[,:]?\s+|[!.?\s]*\z)|[,\s]+(?:#{MEMORY_SOURCE})[!.?\s]*\z/i
     WEB_SOURCE = /в\s+(?:интернете|сети|гугле)|(?:через|на)\s+(?:brave|гугл[еа]?)|онлайн|on\s+the\s+web|online/i
@@ -26,22 +27,23 @@ module ChatContext
     # nil leaves the regular route available. A result keeps the lookup in
     # chat even if memory has no matches.
     def self.resolve(request, history:, chat_id:, message_id:)
-      body = request.to_s[LOOKUP, 1]
-      return unless body
+      lookup = LOOKUP.match(request.to_s)
+      return unless lookup
 
+      body = lookup[:body]
       no_web = body.match?(NEGATED_WEB)
       body = body.sub(NEGATED_WEB, '').strip
       parts = body.split(NEXT_DIRECTIVE)
-      explicit_memory = no_web || parts.any? { |part| part.strip.match?(MEMORY_SCOPE) }
-      web_requested = body.match?(/(?<![[:alnum:]_])(?:#{WEB_SOURCE})(?![[:alnum:]_])/i)
+      memory_only = no_web || parts.any? { |part| part.strip.match?(MEMORY_SCOPE) }
+      web_scope = body.match?(/(?<![[:alnum:]_])(?:#{WEB_SOURCE})(?![[:alnum:]_])/i)
       subjects = parts.map { |part| lookup_subject(part) }
       chat_referent = subjects.any? { |subject| subject.match?(/\A#{CHAT_POSSESSIVE}#{NICKNAME}\z/i) }
-      return Result.new([], true) if (explicit_memory && web_requested) || ((explicit_memory || chat_referent) && parts.many?)
+      return Result.new([], true, nil) if (memory_only && web_scope) || ((memory_only || chat_referent) && parts.many?)
       return if parts.many?
 
-      explicit_memory ||= chat_referent
+      explicit_memory = memory_only || chat_referent
       subject = subjects.first.to_s.sub(/\A#{CHAT_POSSESSIVE}/i, '')
-      return (Result.new([], false) if explicit_memory) unless subject.match?(/\A#{NICKNAME}\z/)
+      return (Result.new([], false, nil) if explicit_memory) unless subject.match?(/\A#{NICKNAME}\z/)
 
       stem = subject.downcase
       if stem.match?(/\A[а-яё]+\z/)
@@ -59,11 +61,19 @@ module ChatContext
       return if !explicit_memory && aliases.empty?
 
       facts = (aliases + related).first(FACT_LIMIT).map { |topic, fact| { topic: topic, fact: fact } }
-      Result.new(facts, false)
+      public_identifier = !subject.start_with?('@') && subject.match?(/[[:alpha:]]/)
+      public_search = if public_identifier && !memory_only && (web_scope || lookup[:verb].match?(/\A#{PUBLIC_LOOKUP_VERB}\z/i))
+        # A public lookup may use the nickname the user supplied. It must not
+        # expand the query using a private alias mapping or facts from this chat.
+        photo = lookup[:verb].match?(/\A#{PHOTO_TERM}\z/i) ||
+          body.gsub(WEB_SCOPE, '').strip.match?(/\A#{PHOTO_TERM}\s+/i)
+        { query: subject, kind: photo ? :photo : :web }
+      end
+      Result.new(facts, false, public_search)
     rescue ActiveRecord::ActiveRecordError => e
       LOGGER.warn "[chat=#{chat_id}] local chat lookup: #{e.class}"
       # A storage error does not make the subject public.
-      Result.new([], false)
+      Result.new([], false, nil)
     end
 
     def self.lookup_subject(part)
