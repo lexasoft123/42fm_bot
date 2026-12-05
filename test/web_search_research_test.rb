@@ -56,7 +56,8 @@ class WebSearchResearchTest < Minitest::Test
       model: { claims: [claim('Пушкин родился 6 июня 1799 года.')], partial: false }
     )
     assert_equal "Выдержки из источников\nПушкин родился 6 июня 1799 года. [1]\n\nИсточники\n[1] #{URL}", output
-    assert_equal [[URL, @deadline]], @opens
+    assert_equal [URL], @opens.map(&:first)
+    assert_operator @opens.first.last, :<=, @deadline - WebSearch::Research::MIN_MODEL_TIME
     assert_equal 1, @requests.size
     model_messages, model_options = @model_calls.fetch(0)
     assert_equal [{ 'id' => 1, 'content' => PAGE }],
@@ -75,8 +76,8 @@ class WebSearchResearchTest < Minitest::Test
     )
     assert_includes output, '6 июня 1799 года'
     assert_equal [['Александр Пушкин дата рождения', :web, @deadline],
-                  ['Когда родился Александр Пушкин?', :web, @deadline]], @requests
-    assert_equal [[URL, @deadline]], @opens
+                  ['Когда родился Александр Пушкин?', :web, @deadline - WebSearch::Research::FINAL_ANSWER_RESERVE]], @requests
+    assert_equal [URL], @opens.map(&:first)
   end
 
   def test_reserves_a_second_open_for_recovered_sources
@@ -85,7 +86,7 @@ class WebSearchResearchTest < Minitest::Test
       queries: [search_result(URL), search_result(URL, other)],
       pages: { URL => nil, other => PAGE }, model: { claims: [claim('Пушкин родился 6 июня 1799 года.')], partial: false }
     )
-    assert_equal [[URL, @deadline], [other, @deadline]], @opens
+    assert_equal [URL, other], @opens.map(&:first)
     assert_includes output, "[1] #{other}"
     refute_includes output, URL
   end
@@ -103,9 +104,9 @@ class WebSearchResearchTest < Minitest::Test
     assert_includes output, 'Пушкин родился 6 июня 1799 года. [2]'
     assert_includes output, "[2] #{other}"
     refute_includes output, URL
-    assert_equal [[URL, @deadline], [other, @deadline]], @opens
+    assert_equal [URL, other], @opens.map(&:first)
     assert_equal [['Александр Пушкин дата рождения', :web, @deadline],
-                  ['Когда родился Александр Пушкин?', :web, @deadline]], @requests
+                  ['Когда родился Александр Пушкин?', :web, @deadline - WebSearch::Research::FINAL_ANSWER_RESERVE]], @requests
     assert_equal [1, 2], JSON.parse(@model_calls.last.first.fetch(0).fetch(:content))
                             .fetch('sources').map { |source| source['id'] }
   end
@@ -220,12 +221,48 @@ class WebSearchResearchTest < Minitest::Test
 
   def test_model_failure_shows_readable_source_links_without_claiming_an_answer
     out = answer(
-      queries: [search_result(URL), search_result(URL)], pages: { URL => PAGE },
+      queries: [search_result(URL)], pages: { URL => PAGE },
       model: GptMaster::CallOutcome.new(status: :transport_error)
     )
     assert_includes out, WebSearch::Research::UNVERIFIED
-    assert_includes out, URL
+    assert_includes out, "[1] #{URL} api title"
     refute_includes out, PAGE
+  end
+
+  def test_reuses_readable_evidence_after_a_transient_model_failure
+    output = answer(queries: [search_result(URL)], pages: { URL => PAGE }, model: [
+      GptMaster::CallOutcome.new(status: :transport_error),
+      { claims: [claim('Пушкин родился 6 июня 1799 года.')], partial: false }
+    ])
+
+    assert_includes output, 'Пушкин родился 6 июня 1799 года. [1]'
+    assert_equal [URL], @opens.map(&:first)
+    assert_equal 1, @requests.size
+    assert_equal @model_calls.first.first, @model_calls.last.first
+  end
+
+  def test_failed_first_page_does_not_spend_the_search_retry_before_opening_the_next_candidate
+    other = 'https://example.com/archive'
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    output = answer(queries: [search_result(URL, other)], pages: { URL => nil, other => PAGE },
+                    model: { claims: [claim('Пушкин родился 6 июня 1799 года.')], partial: false })
+
+    assert_includes output, "[1] #{other}"
+    assert_equal [URL, other], @opens.map(&:first)
+    assert_operator @opens.first.last - now, :<, WebSearch::Research::PAGE_OPEN_SECONDS + 0.1
+    assert_equal 1, @requests.size
+  end
+
+  def test_leaves_room_to_open_a_refined_result_after_two_unreadable_pages
+    second = 'https://example.com/archive'
+    third = 'https://example.net/recovered'
+    output = answer(queries: [search_result(URL, second), search_result(third)], pages: { URL => nil, second => nil, third => PAGE },
+                    model: { claims: [claim('Пушкин родился 6 июня 1799 года.')], partial: false })
+
+    assert_includes output, "[1] #{third}"
+    assert_equal [URL, second, third], @opens.map(&:first)
+    assert_operator @opens.last.last, :<=, @deadline - WebSearch::Research::FINAL_ANSWER_RESERVE
+    assert_equal 2, @requests.size
   end
 
   def test_unreadable_pages_still_show_unverified_candidate_links

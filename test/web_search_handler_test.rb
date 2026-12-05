@@ -66,6 +66,19 @@ class WebSearchHandlerTest < BotTest
     assert_equal '[Ответ веб-поиска]', row.body
   end
 
+  def test_unverified_result_uses_a_clickable_title_with_utf16_offsets
+    handler = WebSearchHandler.new
+    url = 'https://example.com/ada'
+    heading = "🔎 Результаты поиска (не проверены)\n"
+    label = '[1] example.com — Ада Лавлейс — архив'
+
+    text, entities = handler.send(:telegram_reply, "#{heading}[1] #{url} Ада Лавлейс — архив")
+
+    assert_equal "#{heading}#{label}", text
+    assert_equal [{ type: 'text_link', url: url, offset: heading.encode('UTF-16LE').bytesize / 2,
+                    length: label.encode('UTF-16LE').bytesize / 2 }], entities
+  end
+
   def test_rejected_photo_keeps_fallback_link_and_separate_factual_answer
     task = queue(kind: :photo, web_query: 'Ада Лавлейс дата рождения',
                  web_question: 'Когда родилась Ада Лавлейс?')

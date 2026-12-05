@@ -135,10 +135,11 @@ class WebSearchHandler
     text = +''
     entities = []
     body.lines.each do |line|
-      citation = line.strip.match(/\A(?:(\[\d+\])\s+)?(https?:\/\/\S+)\z/i)
+      citation = line.strip.match(/\A(?:(\[\d+\])\s+)?(https?:\/\/\S+)(?:\s+(.+))?\z/i)
       url = citation && citation[2]
       if url && WebSearch::PublicFetch.public_url?(url)
-        label = [citation[1], URI.parse(url).hostname].compact.join(' ')
+        destination = [citation[1], URI.parse(url).hostname].compact.join(' ')
+        label = [destination, citation[3].presence].compact.join(' — ')
         break if text.length + label.length + 1 > MAX_REPLY_LENGTH
         entities << { type: 'text_link', url: url, offset: utf16_length(text), length: utf16_length(label) }
         text << label << "\n"
