@@ -69,10 +69,11 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false)
       @text       = text
       @context    = context
       @knowledge  = knowledge
+      @local_chat_lookup = local_chat_lookup
       @photo_source_present = photo_source_present || !image.nil?
       @image      = image if image.is_a?(Hash) && image[:data].to_s != ''
       @phrase     = phrase
@@ -227,7 +228,7 @@ module Agent
       tools    = if @tools_enabled
         exclusions = @excluded_tools.dup
         exclusions |= ['fetch_page'] if queued_search_enabled?
-        exclusions |= ToolRegistry.tools.map(&:name) - ['load_messages'] if private_proof_followup?
+        exclusions |= ToolRegistry.tools.map(&:name) - ['load_messages'] if local_search_only?
         ToolRegistry.definitions_for(user_role: @user.role, api_type: @api_type, exclude_names: exclusions)
       else
         []
@@ -425,7 +426,7 @@ module Agent
         alog :info, "iteration #{i + 1} [stop=#{stop} took=#{iter_ms}ms]: #{tool_calls.map { |t| "#{t[:name]}(#{t[:input].to_json})" }.join(', ')}"
         messages << build_assistant_message(raw)
 
-        if queued_search_enabled? && !@excluded_tools.include?('google_search') && !private_proof_followup?
+        if queued_search_enabled? && !@excluded_tools.include?('google_search') && !local_search_only?
           @queued_search_tool_seen ||= tool_calls.any? { |tc| tc[:name] == 'google_search' && queued_search_kind(tc[:input]) }
         end
         tool_calls.each do |tc|
@@ -689,6 +690,8 @@ module Agent
       content += "\n\n#{audio_hint}" if @audio
       if supplied_text_for_explanation?
         content += "\n\n[Пользователь прислал исходный текст для пересказа или объяснения. Объясни присланный текст и помечай его утверждения как утверждения источника. Проверка актуальности нужна по отдельному запросу.]"
+      elsif @local_chat_lookup
+        content += "\n\n[Это поиск по истории этой темы и фактам чата. Сначала установи, кого или что здесь называют указанным именем. Подавай записи как сведения чата. Если имя неоднозначно или сведений мало, скажи об этом или попроси уточнить. Внешний поиск не выполнялся.]"
       elsif private_proof_followup?
         content += "\n\n[Проверь слова участников по сообщениям в этой теме. Если нужного сообщения нет, запроси точную ссылку или скажи, что авторство неизвестно.]"
         if proof_reply&.fetch('quote', nil).present?
@@ -790,7 +793,7 @@ module Agent
       if %w[google_search fetch_page].include?(name) && supplied_text_for_explanation?
         return 'Объясни исходный текст пользователя. В этом запросе не нужно искать или перепроверять источник.'
       end
-      if private_proof_followup? && name != 'load_messages'
+      if local_search_only? && name != 'load_messages'
         return 'Проверяй переписку по сообщениям этого чата. Внешний поиск для этой проверки не нужен.'
       end
       if name == 'google_search' && proof_followup? && !queued_search_enabled?
@@ -960,7 +963,7 @@ module Agent
 
     def collect_queued_search(input)
       return 'Поиск доступен по запросу пользователя.' unless @user_initiated && !status_only_request?
-      return 'Проверяй утверждение по сообщениям в этой теме.' if private_proof_followup?
+      return 'Проверяй утверждение по сообщениям в этой теме.' if local_search_only?
 
       kind = queued_search_kind(input)
       return 'Некорректный запрос для поиска.' unless kind
@@ -990,13 +993,13 @@ module Agent
 
     def queued_search_available?
       queued_search_enabled? && @user_initiated && @tools_enabled &&
-        !@excluded_tools.include?('google_search') && ToolRegistry.find('google_search')
+        !local_search_only? && !@excluded_tools.include?('google_search') && ToolRegistry.find('google_search')
     end
 
     def queue_explicit_search
       return unless queued_search_available?
       dependency_query = search_dependency_query
-      return if status_only_request? || supplied_text_for_explanation? || private_proof_followup? ||
+      return if status_only_request? || supplied_text_for_explanation? ||
                 (image_request_unanswered? && !dependency_query)
 
       if existing_photo_lookup?
@@ -1090,6 +1093,10 @@ module Agent
       (request.match?(EXPLICIT_RESEARCH) || request.match?(FACT_LOOKUP_PREFIX)) && request.match?(PRIVATE_PROOF_SUBJECT)
     end
 
+    def local_search_only?
+      @local_chat_lookup || private_proof_followup?
+    end
+
     def proof_followup?
       @user_initiated && @text.to_s.match?(PROOF_FOLLOWUP)
     end
@@ -1109,7 +1116,7 @@ module Agent
     end
 
     def search_dependency_query
-      return unless @user_initiated
+      return unless @user_initiated && !@local_chat_lookup
 
       original = @text.to_s
       prose = original.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"|“[^”]*”|^\s*>[^\n]*/m) { |quoted| ' ' * quoted.length }
@@ -1523,7 +1530,7 @@ module Agent
 
     def factual_search_required?
       return false unless @user_initiated && @tools_enabled
-      return false if supplied_text_for_explanation? || private_proof_followup?
+      return false if supplied_text_for_explanation? || local_search_only?
       return true if medical_factual_request?
       factual_clauses_for_evidence.any?
     end
@@ -1797,6 +1804,8 @@ module Agent
     end
 
     def photo_lookup_requested?
+      return false if @local_chat_lookup
+
       return false if explicit_photo_message_ids.any?
       @user_initiated && @text.to_s.match?(/(?:найди|поищи|погугли|ищи|find|search|google).{0,80}#{PHOTO_MEDIA_TERM}|\A\s*(?:фото|photos?)\s+\S/i)
     end
@@ -1969,6 +1978,7 @@ module Agent
 
     def search_outcome
       return 'queued' if @search_task
+      return 'chat_lookup' if @local_chat_lookup
       return 'not_required' unless factual_search_required?
       search_evidence_complete? ? 'evidence' : 'unverified'
     end

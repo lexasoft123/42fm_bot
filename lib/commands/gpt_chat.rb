@@ -3,6 +3,7 @@ require 'unicode_utils'
 require_relative '../telegram_file'
 require_relative '../audio_attachment'
 require_relative '../pending_audio_request'
+require_relative '../chat_context/local_lookup'
 
 module Commands
   class GptChat < Base
@@ -63,11 +64,17 @@ module Commands
       audio = attached_audio
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
       history = context_with_live_reply(get_chat_context, reply_source)
-      lookup = knowledge_query(text, reply_source)
+      local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
+      if local_lookup&.clarify
+        return CommandResult.text('Раздели запрос на то, что искать в истории и фактах чата, и отдельный запрос для интернета.',
+                                  reply_to_message_id: message.message_id)
+      end
+      lookup = knowledge_query(text, reply_source) unless local_lookup
 
       reply = Agent::Runner.new(
         text: text, original_request_text: original, context: history,
-        knowledge: lookup ? get_relevant_knowledge(lookup) : '',
+        knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup) : ''),
+        local_chat_lookup: !local_lookup.nil?,
         radio: radio, chat_id: chat_id, user: user, api: bot&.api,
         image: replied_image, phrase: phrase, audio: audio,
         photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,

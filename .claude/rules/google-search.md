@@ -5,6 +5,7 @@ paths:
   - "lib/agent/tools/fetch_page.rb"
   - "lib/web_search.rb"
   - "lib/web_search/*.rb"
+  - "lib/chat_context/local_lookup.rb"
   - "lib/task_handlers/web_search_handler.rb"
 ---
 
@@ -26,3 +27,4 @@ Reference: `docs/architecture.md` § Gogolmogol.
 - Count a send as started only after its checkpoint was saved. If the first receipt write fails, carry the validated Telegram receipt into the recovery write and retry local persistence without resending.
 
 - Queue a subject-only photo lookup from the original user text. A current-price or current-law question needs evidence even when its time qualifier precedes the subject. Resolve short proof requests against the replied-to message in the same topic. When search result pages cannot be read, label candidate links as unverified. A pasted text supplied for explanation stays a text-analysis turn.
+- Requests for chat facts and nicknames grounded in both a current-topic mention and a live same-chat fact use local evidence. Enforce that route during tool dispatch as well as deterministic queueing. Keep explicit public web lookups available.

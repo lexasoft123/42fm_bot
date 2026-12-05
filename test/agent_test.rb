@@ -3630,6 +3630,117 @@ class GptChatExecuteTest < BotTest
     super
   end
 
+  def test_production_memory_request_about_prapor_stays_in_chat
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    local_reads = 0
+    Agent::ToolRegistry.register(name: 'load_messages', description: 'read local history', handler: ->(*) {
+      local_reads += 1
+      'История этой темы.'
+    })
+    Message.create!(chat_id: 100, message_id: 10, user_uid: @user.uid, body: 'о, прапор вылез')
+    fact = "local_member в чате зовут 'прапором' — это устоявшееся прозвище."
+    Knowledge.create!(chat_id: 100, topic: 'local_member aka прапор', content: fact)
+    request = 'бот поищи че-нить про прапора из фактов'
+    FakeGptMaster.enqueue(
+      anthropic_multi_tool([
+        { id: 'outside', name: 'google_search', input: { 'query' => 'факты про прапор', 'media_type' => 'text' } },
+        { id: 'inside', name: 'load_messages', input: {} }
+      ]),
+      anthropic_text('По фактам чата, «прапор» — прозвище local_member.')
+    )
+
+    result = execute_lookup(request)
+
+    assert_equal 'По фактам чата, «прапор» — прозвище local_member.', result.payload
+    assert_includes FakeGptMaster.calls.first[:messages].first[:content], 'о, прапор вылез'
+    assert_includes FakeGptMaster.calls.first[:messages].first[:content], fact
+    assert_equal ['load_messages'], FakeGptMaster.calls.first[:tools].map { |tool| tool[:name] }
+    assert_equal 1, local_reads
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_implicit_nickname_lookup_needs_a_same_topic_mention_and_live_chat_memory
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    Message.create!(chat_id: 100, message_id: 10, message_thread_id: 20, user_uid: @user.uid, body: 'о, прапор вылез')
+    Knowledge.create!(chat_id: 101, topic: 'outsider aka прапор', content: 'Чужой чат.')
+    Knowledge.create!(chat_id: 100, topic: 'old aka прапор', content: 'Удалённая запись.', deleted_at: Time.now)
+
+    FakeGptMaster.enqueue(anthropic_text('Попробую поискать.'))
+    execute_lookup('бот поищи про прапора', thread_id: 20, forum_chat: true)
+    assert_equal 1, BackgroundTask.where(task_type: WebSearch::TASK_TYPE).count
+
+    Knowledge.create!(chat_id: 100, topic: 'local_member aka прапор', content: 'Так зовут участника этого чата.')
+    FakeGptMaster.enqueue(anthropic_text('Это прозвище участника.'))
+    assert_equal 'Это прозвище участника.', execute_lookup('бот поищи про прапора', message_id: 12, thread_id: 20, forum_chat: true).payload
+    assert_equal 1, BackgroundTask.where(task_type: WebSearch::TASK_TYPE).count
+    prompt = FakeGptMaster.calls.last[:messages].first[:content]
+    assert_includes prompt, 'local_member aka прапор'
+    refute_includes prompt, 'outsider'
+    refute_includes prompt, 'Удалённая запись'
+
+    FakeGptMaster.enqueue(anthropic_text('Попробую поискать.'))
+    execute_lookup('бот поищи про прапора', message_id: 13, forum_chat: true)
+    assert_equal 2, BackgroundTask.where(task_type: WebSearch::TASK_TYPE).count
+  end
+
+  def test_explicit_internet_lookup_can_still_queue_after_a_nickname_mention
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    Message.create!(chat_id: 100, message_id: 10, user_uid: @user.uid, body: 'о, прапор вылез')
+    Knowledge.create!(chat_id: 100, topic: 'local_member aka прапор', content: 'Так зовут участника этого чата.')
+    FakeGptMaster.enqueue(anthropic_text('Попробую поискать.'))
+
+    request = 'поищи в интернете что значит прапор'
+    execute_lookup("бот #{request}")
+
+    task = BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE)
+    assert_equal 'web', task.params_hash['kind']
+    assert_equal request, task.params_hash['query']
+    refute_includes FakeGptMaster.calls.first[:messages].first[:content], 'local_member'
+  end
+
+  def test_negated_web_lookup_and_in_chat_nickname_photos_stay_local
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    Message.create!(chat_id: 100, message_id: 10, user_uid: @user.uid, body: 'о, прапор вылез')
+    Knowledge.create!(chat_id: 100, topic: 'local_member aka прапор', content: 'Чат использует это прозвище.')
+    requests = ['поищи про прапора из фактов, не в интернете', 'поищи не в интернете, а в фактах про прапора',
+                'поищи по фактам про прапора', 'найди фото прапора', 'фото прапора']
+    requests.each_with_index do |request, index|
+      FakeGptMaster.enqueue(anthropic_text('По истории чата.'))
+      assert_equal 'По истории чата.', execute_lookup("бот #{request}", message_id: 11 + index).payload
+      assert_includes FakeGptMaster.calls.last[:messages].first[:content], 'local_member aka прапор'
+    end
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_unrelated_alias_in_the_same_fact_does_not_capture_a_public_search
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+    Message.create!(chat_id: 100, message_id: 10, user_uid: @user.uid, body: 'Люблю джаз')
+    Knowledge.create!(chat_id: 100, topic: 'Слова чата', content: 'Наше прозвище — Радиорубка, а джаз — жанр.')
+    FakeGptMaster.enqueue(anthropic_text('Попробую поискать.'))
+
+    execute_lookup('бот найди джаз')
+
+    assert_equal 'найди джаз', BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE).params_hash['query']
+  end
+
+  def test_mixed_lookup_asks_to_separate_the_chat_and_public_queries
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    register_search_for_lookup_test
+
+    requests = ['поищи новости NASA и найди прапора из фактов', 'поищи про прапора из фактов и погугли новости NASA']
+    requests.each do |request|
+      result = execute_lookup("бот #{request}")
+      assert_includes result.payload, 'отдельный запрос для интернета'
+    end
+    assert_empty FakeGptMaster.calls
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
   # "бот ты ..." phrases go to the agent — not to a canned pattern-based response
   def test_phrase_goes_to_agent
     FakeGptMaster.enqueue(anthropic_text('agent reply about язь'))
@@ -3715,6 +3826,19 @@ class GptChatExecuteTest < BotTest
   end
 
   private
+
+  def register_search_for_lookup_test
+    %w[google_search fetch_page].each do |name|
+      Agent::ToolRegistry.register(name: name, description: 'external search', handler: ->(*) { flunk 'external search ran synchronously' })
+    end
+  end
+
+  def execute_lookup(text, message_id: 11, thread_id: nil, forum_chat: false)
+    chat = OpenStruct.new(id: 100, type: 'supergroup', is_forum: forum_chat)
+    msg = OpenStruct.new(text: text, message_id: message_id, message_thread_id: thread_id, chat: chat)
+    ctx = CommandContext.new(message: msg, user: @user, chat_id: 100, cmd: text)
+    Commands::GptChat.new(ctx).execute
+  end
 
   def default_chat_gpt
     {
