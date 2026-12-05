@@ -8,6 +8,11 @@ module WebSearch
   # enters the model prompt.
   class Research
     PAGE_LIMIT = 4_000
+    LEAD_WORDS = 120
+    PASSAGE_WORDS = 170
+    PASSAGE_STRIDE = 130
+    SEARCH_FILLER = %w[найди поищи погугли загугли проверь запрос когда какой какая какие скажи
+                       дата месяц год данным источник search google find when which what tell the and].freeze
     QUERY_LIMIT = 420
     CLAIM_LIMIT = 280
     MIN_MODEL_TIME = 1.0
@@ -53,8 +58,9 @@ module WebSearch
       sources = []
       tried = []
       candidates = result_sources(result)
-      open_next(candidates, tried, sources, deadline)
-      open_next(candidates, tried, sources, deadline) if sources.empty?
+      terms = search_terms("#{query} #{question}") - SEARCH_FILLER
+      open_next(candidates, tried, sources, deadline, terms: terms)
+      open_next(candidates, tried, sources, deadline, terms: terms) if sources.empty?
       model_args = { question: question, chat_id: chat_id, user_uid: user_uid, deadline: deadline }
       first = draft_answer(sources, **model_args, max_wait: FIRST_ANSWER_SECONDS)
       return render_answer(first, sources) if first && !first[:partial]
@@ -72,7 +78,7 @@ module WebSearch
 
       prior_count = sources.length
       while sources.length < MAX_SOURCES && tried.length < MAX_PAGE_ATTEMPTS
-        break unless open_next(candidates, tried, sources, deadline, reserve: FINAL_ANSWER_RESERVE)
+        break unless open_next(candidates, tried, sources, deadline, terms: terms, reserve: FINAL_ANSWER_RESERVE)
       end
       return no_pages_reply(result, candidates, deadline) if sources.empty?
 
@@ -82,16 +88,48 @@ module WebSearch
 
     private
 
-    def open_next(candidates, tried, sources, deadline, reserve: MIN_MODEL_TIME)
+    def open_next(candidates, tried, sources, deadline, terms:, reserve: MIN_MODEL_TIME)
       candidate = candidates.find { |item| !tried.include?(item[:url]) }
       return unless candidate && remaining(deadline) > reserve
 
       url = candidate[:url]
       tried << url
       page_deadline = [deadline - reserve, Process.clock_gettime(Process::CLOCK_MONOTONIC) + PAGE_OPEN_SECONDS].min
-      content = normalize(@fetcher.page(url, deadline: page_deadline)).slice(0, PAGE_LIMIT)
-      sources << { id: sources.length + 1, url: url, content: content } unless content.empty?
+      page = normalize(@fetcher.page(url, deadline: page_deadline))
+      content = evidence_text(page, terms)
+      sources << { id: sources.length + 1, url: url, content: content, page: page } unless content.empty?
       true
+    end
+
+    def evidence_text(page, terms)
+      return word_prefix(page, PAGE_LIMIT) if page.length <= PAGE_LIMIT || terms.empty?
+
+      words = page.split(' ')
+      lead = word_prefix(words.first(LEAD_WORDS).join(' '), 900)
+      ranked = (LEAD_WORDS...words.length).step(PASSAGE_STRIDE).map do |offset|
+        passage = word_prefix(words.slice(offset, PASSAGE_WORDS).join(' '), 1_500)
+        matches = terms & search_terms(passage)
+        [passage, matches.size, offset]
+      end
+      passages = ranked.sort_by { |_, hits, offset| [-hits, offset] }.first(2).map(&:first)
+      # Newlines keep passages separate so claim verification cannot match a
+      # quotation that joins text from two noncontiguous parts of the page.
+      ([lead] + passages).join("\n\n")
+    end
+
+    def word_prefix(text, limit)
+      return text if text.length <= limit
+
+      text.slice(0, limit).rpartition(' ').first
+    end
+
+    def search_terms(text)
+      text.downcase.scan(/[[:alnum:]]{2,}/).map do |word|
+        next word unless word.match?(/\A[a-z]+\z/)
+
+        stem = word.sub(/(?:ing|ed|s)\z/, '')
+        stem.length >= 4 ? stem : word
+      end.uniq
     end
 
     def no_pages_reply(result, candidates, deadline)
@@ -188,10 +226,15 @@ module WebSearch
       text = normalize(text)
       excerpt = normalize(excerpt)
       return if text.empty? || excerpt.length < 12 || !literal_span?(source[:content], excerpt)
+      return unless literal_span?(source[:page], excerpt)
       return unless literal_span?(excerpt, text)
 
       if current_price
-        text = source[:content].split(/(?<=[.!?])\s+(?=[[:upper:]\d«“])/).find { |sentence| literal_span?(sentence, excerpt) }
+        sentences = source[:page].split(/(?<=[.!?])\s+(?=[[:upper:]\d«“])/)
+                                  .select { |sentence| literal_span?(sentence, excerpt) }.uniq
+        return unless sentences.one?
+
+        text = sentences.first
       end
       return unless text && safe_extract?(text)
 

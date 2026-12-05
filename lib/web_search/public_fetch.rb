@@ -13,7 +13,7 @@ module WebSearch
     MAX_REDIRECTS = 2
     MAX_PAGE_BYTES = 1_048_576
     MAX_IMAGE_BYTES = 8 * 1_048_576
-    MAX_EXCERPT_CHARS = 2_400
+    MAX_PAGE_TEXT_CHARS = 24_000
     PAGE_TYPES = %w[text/html application/xhtml+xml text/plain].freeze
     IMAGE_EXTENSIONS = {
       'image/jpeg' => '.jpg',
@@ -79,7 +79,11 @@ module WebSearch
         scope&.xpath('.//text()')&.map(&:text)&.join(' ')
       end
       text = text.to_s.gsub(/[[:space:]]+/, ' ').strip
-      text[0, MAX_EXCERPT_CHARS] unless text.empty?
+      return if text.empty?
+      return text if text.length <= MAX_PAGE_TEXT_CHARS
+
+      prefix = text.slice(0, MAX_PAGE_TEXT_CHARS).rpartition(' ').first
+      prefix unless prefix.empty?
     rescue ArgumentError, EncodingError, Nokogiri::XML::SyntaxError
       nil
     end

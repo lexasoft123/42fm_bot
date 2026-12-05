@@ -265,6 +265,23 @@ class WebSearchResearchTest < Minitest::Test
     assert_equal 2, @requests.size
   end
 
+  def test_long_page_uses_relevant_late_passages_instead_of_truncating_the_answer
+    passage = 'Apollo 11 landed on the Moon on July 20, 1969.'
+    opening = 'NASA article index and overview. ' + 'Index contents navigation archive. ' * 200
+    footer = 'Unrelated archive photos and biographies. ' * 120
+    page = opening + passage + ' ' + footer
+    output = answer(queries: [search_result(URL)], pages: { URL => page },
+                    query: 'NASA Apollo 11 Moon landing date', question: 'Когда Аполлон-11 сел на Луну?',
+                    model: { claims: [claim(passage, excerpt: passage)], partial: false })
+
+    model_messages = @model_calls.first.first
+    evidence = JSON.parse(model_messages.first.fetch(:content)).fetch('sources').first.fetch('content')
+    assert_includes evidence, 'NASA article index and overview.'
+    assert_includes evidence, passage
+    assert_operator evidence.length, :<=, WebSearch::Research::PAGE_LIMIT
+    assert_includes output, passage
+  end
+
   def test_unreadable_pages_still_show_unverified_candidate_links
     out = answer(queries: [search_result(URL), search_result(URL)], pages: { URL => nil })
 
@@ -281,6 +298,19 @@ class WebSearchResearchTest < Minitest::Test
                   model: { claims: [claim('100 рублей', excerpt: page)], partial: false })
 
     assert_includes text, page
+    assert_includes text, WebSearch::Research::PARTIAL
+  end
+
+  def test_historical_price_keeps_its_date_when_the_evidence_passage_starts_mid_sentence
+    price = 'тариф составлял 100 рублей.'
+    historic = "До 2023 года #{price}"
+    page = ('архив ' * 116) + "пояснения. #{historic} " + ('Сноска. ' * 650)
+
+    text = answer(queries: [search_result(URL), search_result(URL)], pages: { URL => page },
+                  query: 'тариф на вход', question: 'Какой сейчас тариф на вход?',
+                  model: { claims: [claim(price, excerpt: price)], partial: false })
+
+    assert_includes text, historic
     assert_includes text, WebSearch::Research::PARTIAL
   end
 end
