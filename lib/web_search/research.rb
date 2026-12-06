@@ -1,6 +1,7 @@
 require 'json'
 require 'uri'
 require_relative '../gpt_master'
+require_relative '../web_search'
 require_relative 'public_fetch'
 
 module WebSearch
@@ -16,7 +17,7 @@ module WebSearch
     QUERY_LIMIT = 420
     CLAIM_LIMIT = 280
     MIN_MODEL_TIME = 1.0
-    FIRST_ANSWER_SECONDS = 5.0
+    FIRST_ANSWER_SECONDS = WebSearch::DEFAULT_ANSWER_TIMEOUT_SECONDS
     FINAL_ANSWER_RESERVE = 3.0
     PAGE_OPEN_SECONDS = 3.5
     MAX_PAGE_ATTEMPTS = 3
@@ -42,9 +43,11 @@ module WebSearch
       Если подходящих выдержек нет, верни claims=[] и partial=true.
     TEXT
 
-    def initialize(provider:, fetcher:)
+    def initialize(provider:, fetcher:, answer_seconds: FIRST_ANSWER_SECONDS)
       @provider = provider
       @fetcher = fetcher
+      @answer_seconds = answer_seconds
+      @final_answer_reserve = FINAL_ANSWER_RESERVE + answer_seconds - FIRST_ANSWER_SECONDS
     end
 
     def answer(query:, question:, chat_id:, user_uid:, deadline:)
@@ -62,14 +65,14 @@ module WebSearch
       open_next(candidates, tried, sources, deadline, terms: terms)
       open_next(candidates, tried, sources, deadline, terms: terms) if sources.empty?
       model_args = { question: question, chat_id: chat_id, user_uid: user_uid, deadline: deadline }
-      first = draft_answer(sources, **model_args, max_wait: FIRST_ANSWER_SECONDS)
+      first = draft_answer(sources, **model_args, max_wait: @answer_seconds)
       return render_answer(first, sources) if first && !first[:partial]
       if first.nil? && !sources.empty?
         return render_answer(draft_answer(sources, **model_args), sources, candidates)
       end
 
       revised = bounded_query(question)
-      retry_deadline = deadline - FINAL_ANSWER_RESERVE
+      retry_deadline = deadline - @final_answer_reserve
       if !revised.empty? && query_key(revised) != query_key(query) && remaining(retry_deadline).positive?
         retry_result = @provider.search(revised, kind: :web, deadline: retry_deadline)
         candidates = (result_sources(retry_result) + candidates).uniq { |candidate| candidate[:url] }
@@ -78,7 +81,7 @@ module WebSearch
 
       prior_count = sources.length
       while sources.length < MAX_SOURCES && tried.length < MAX_PAGE_ATTEMPTS
-        break unless open_next(candidates, tried, sources, deadline, terms: terms, reserve: FINAL_ANSWER_RESERVE)
+        break unless open_next(candidates, tried, sources, deadline, terms: terms, reserve: @final_answer_reserve)
       end
       return no_pages_reply(result, candidates, deadline) if sources.empty?
 

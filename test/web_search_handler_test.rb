@@ -37,6 +37,14 @@ class WebSearchHandlerTest < BotTest
     assert_equal 'queued', task.lifecycle_phase
   end
 
+  def test_answer_timeout_is_bounded_and_invalid_values_use_the_default
+    { nil => 5.0, 'bad' => 5.0, 3 => 5.0, '8.5' => 8.5, 40 => 12.0 }.each do |raw, expected|
+      Settings.stub(:web_search, { 'answer_timeout_seconds' => raw }) do
+        assert_equal expected, WebSearch.answer_timeout_seconds
+      end
+    end
+  end
+
   def test_cited_reply_is_delivered_and_reconciled_without_persisting_provider_data
     task = queue
     answer = "Родилась в 1815 году. [1]\n\nИсточники\n[1] https://example.com/ada"

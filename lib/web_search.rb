@@ -4,6 +4,8 @@ module WebSearch
   MAX_PENDING_PER_CHAT = 2
   MAX_PENDING = 12
   MAX_QUERY_LENGTH = 600
+  DEFAULT_ANSWER_TIMEOUT_SECONDS = 5.0
+  MAX_ANSWER_TIMEOUT_SECONDS = 12.0
 
   def self.enabled?
     settings['enabled'] == true && !api_key.empty?
@@ -11,6 +13,13 @@ module WebSearch
 
   def self.api_key
     settings['api_key'].to_s.strip
+  end
+
+  def self.answer_timeout_seconds
+    seconds = Float(settings['answer_timeout_seconds'], exception: false)
+    return DEFAULT_ANSWER_TIMEOUT_SECONDS unless seconds&.finite?
+
+    seconds.clamp(DEFAULT_ANSWER_TIMEOUT_SECONDS, MAX_ANSWER_TIMEOUT_SECONDS)
   end
 
   def self.settings

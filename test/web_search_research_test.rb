@@ -18,7 +18,8 @@ class WebSearchResearchTest < Minitest::Test
   end
 
   def answer(queries:, pages:, model: nil, query: 'Александр Пушкин дата рождения',
-             question: 'Когда родился Александр Пушкин?', deadline: @deadline)
+             question: 'Когда родился Александр Пушкин?', deadline: @deadline,
+             answer_seconds: WebSearch::Research::FIRST_ANSWER_SECONDS)
     provider = Object.new
     fetcher = Object.new
     requests, opens = @requests, @opens
@@ -39,7 +40,7 @@ class WebSearchResearchTest < Minitest::Test
       Struct.new(:call_with_outcome).new(result)
     end
     GptMaster.stub(:new, factory) do
-      WebSearch::Research.new(provider: provider, fetcher: fetcher)
+      WebSearch::Research.new(provider: provider, fetcher: fetcher, answer_seconds: answer_seconds)
                          .answer(query: query, question: question, chat_id: 21, user_uid: 42, deadline: deadline)
     end
   end
@@ -125,6 +126,18 @@ class WebSearchResearchTest < Minitest::Test
     assert_includes output, "[1] #{URL}"
     refute_includes output, other
     assert_equal 2, @model_calls.size
+  end
+
+  def test_slower_models_get_a_longer_draft_and_a_reserved_final_answer_window
+    other = 'https://example.com/archive'
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+    answer(queries: [search_result(URL), search_result(other)], pages: { URL => PAGE, other => PAGE },
+           model: [{ claims: [], partial: true }, { claims: [], partial: true }],
+           deadline: deadline, answer_seconds: 12.0)
+
+    assert_equal 12.0, @model_calls.first.last.fetch(:timeout)
+    assert_equal deadline - 10.0, @requests.last.last
+    assert_operator @opens.last.last, :<=, deadline - 10.0
   end
 
   def test_drops_wrong_ids_manufactured_excerpts_quotes_dates_numbers_and_urls

@@ -45,11 +45,13 @@ class WebSearchHandler
   def answer(task, params, api)
     return 'Веб-поиск сейчас недоступен.' unless WebSearch.enabled?
 
-    deadline = WebSearch.now + WORK_SECONDS
     provider = WebSearch::Provider.new(api_key: WebSearch.api_key)
     fetcher = WebSearch::PublicFetch.new
     kind = params['kind']
     query = kind == 'web' ? params['query'] : params['web_query']
+    answer_seconds = WebSearch.answer_timeout_seconds
+    extra_seconds = query.present? ? 2 * (answer_seconds - WebSearch::DEFAULT_ANSWER_TIMEOUT_SECONDS) : 0
+    deadline = WebSearch.now + WORK_SECONDS + extra_seconds
     parts = if kind == 'web'
       []
     else
@@ -57,7 +59,7 @@ class WebSearchHandler
       media_answer(task, params, api, provider, fetcher, media_deadline)
     end
     if query.present?
-      reply = WebSearch::Research.new(provider: provider, fetcher: fetcher)
+      reply = WebSearch::Research.new(provider: provider, fetcher: fetcher, answer_seconds: answer_seconds)
                                  .answer(query: query, question: params['web_question'] || params['question'], chat_id: task.chat_id,
                                          user_uid: params['user_uid'], deadline: deadline)
       parts.unshift(reply)
