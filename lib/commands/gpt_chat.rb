@@ -122,12 +122,25 @@ module Commands
       end
       parent = target.reply_to_message if target.respond_to?(:reply_to_message)
       quoted = message.quote if message.respond_to?(:quote)
+      quote_text = quoted&.text.presence
+      quote_text ||= flatten_rich_quote(quoted.rich_texts).presence if quoted.respond_to?(:rich_texts)
       forward = target.forward_origin if target.respond_to?(:forward_origin)
       edited = target.edit_date if target.respond_to?(:edit_date)
       { 'id' => target.message_id, 'thread' => thread_id, 'role' => role, 'who' => author,
         'msg' => target.text.presence || target.caption.presence,
-        'quote' => quoted&.text, 'reply_to' => parent&.message_id,
+        'quote' => quote_text, 'reply_to' => parent&.message_id,
         'fwd' => (true if forward), 'edited' => (true if edited) }.compact
+    end
+
+    def flatten_rich_quote(node)
+      case node
+      when String then node
+      when Array then node.map { |child| flatten_rich_quote(child) }.join
+      when Telegram::Bot::Types::RichTextCustomEmoji then node.alternative_text
+      when Telegram::Bot::Types::RichTextMathematicalExpression then node.expression
+      else
+        flatten_rich_quote(node.text) if node.respond_to?(:text)
+      end
     end
 
     def context_with_live_reply(context, reply_source)

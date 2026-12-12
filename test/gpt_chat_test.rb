@@ -1,5 +1,6 @@
 require_relative 'test_helper'
 require 'ostruct'
+require 'telegram/bot'
 require 'yaml'
 LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
 
@@ -289,6 +290,31 @@ class GptChatExecuteTest < BotTest
     assert source['fwd']
     assert_equal 88, source.dig('who', 'uid')
     assert_equal '', Agent::Runner.last_kwargs[:knowledge]
+  end
+
+  def test_selected_rich_quote_reaches_the_agent_when_plain_text_is_empty
+    c = command('Что тут имеется в виду?')
+    telegram_message = c.send(:message)
+    telegram_message.reply_to_message = Telegram::Bot::Types::Message.new(
+      message_id: 77, date: 0, chat: { id: -100123, type: 'private' },
+      rich_message: { blocks: [{ type: 'paragraph', text: 'Текст исходного ответа.' }] }
+    )
+    telegram_message.quote = Telegram::Bot::Types::TextQuote.new(
+      text: '', position: 0, is_manual: true,
+      rich_texts: [
+        'Вариант ', { type: 'bold', text: ['для ', { type: 'italic', text: 'эфира' }] },
+        ' ', { type: 'custom_emoji', custom_emoji_id: '1', alternative_text: '🎵' },
+        ' и формула ', { type: 'mathematical_expression', expression: 'x^2' }
+      ]
+    )
+
+    c.execute
+
+    kwargs = Agent::Runner.last_kwargs
+    source = JSON.parse(kwargs.fetch(:context)).find { |row| row['id'] == 77 }
+    assert_equal 'Вариант для эфира 🎵 и формула x^2', source.fetch('quote')
+    assert_equal 'Что тут имеется в виду?', kwargs.fetch(:memory_question)
+    assert_equal 77, kwargs.fetch(:reply_to_message_id)
   end
 
   def test_live_reply_keeps_all_4096_characters_without_a_stored_parent
