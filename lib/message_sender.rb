@@ -10,6 +10,7 @@ class MessageSender
   attr_reader :answers
   attr_reader :logger
   attr_reader :delivery_error
+  attr_reader :delivered_text
 
   def initialize(options)
     @bot = options[:bot]
@@ -47,6 +48,36 @@ class MessageSender
 
     logger.debug "#{self.class.name}#send: '#{text.slice(0, 80)}' to #{chat.title} took=#{took_ms}ms"
     first_id
+  end
+
+  def send_animated(progress, frames)
+    return send unless rich_enabled?
+
+    @delivery_error = nil
+    sent_id = try_rich_send(frames.first)
+    return send if sent_id.nil?
+    unless sent_id.is_a?(Integer)
+      @delivery_error ||= TelegramRichClient::Ambiguous.new('Telegram reply preview has no message ID')
+      return nil
+    end
+
+    @delivered_text = frames.first
+    frames.drop(1).each do |frame|
+      progress.pause
+      edit_reply(sent_id, frame)
+      @delivered_text = frame
+    rescue TelegramRichClient::Error
+      break
+    end
+
+    progress.pause
+    begin
+      edit_final_reply(sent_id)
+      @delivered_text = text
+    rescue TelegramRichClient::Error => e
+      @delivery_error = e
+    end
+    sent_id
   end
 
   def send_sticker
@@ -93,10 +124,10 @@ class MessageSender
   # avoid a duplicate), or nil (rejected/not-sent → caller falls back to
   # classic). `text` is sent RAW: Rich Markdown natively handles **bold**,
   # tables and snake_case, so sanitize_markdown (a legacy workaround) is skipped.
-  def try_rich_send
+  def try_rich_send(markdown = text)
     result = rich_client.send_rich(
       chat_id: chat.id,
-      markdown: text,
+      markdown: markdown,
       message_thread_id: @message_thread_id,
       reply_to_message_id: @reply_to_message_id
     )
@@ -111,6 +142,17 @@ class MessageSender
     logger.warn "#{self.class.name}#send: rich=ambiguous no-fallback reason=#{e.class}"
     @delivery_error = e
     :sent
+  end
+
+  def edit_reply(message_id, markdown)
+    rich_client.edit_rich(chat_id: chat.id, message_id: message_id, markdown: markdown)
+  end
+
+  def edit_final_reply(message_id)
+    edit_reply(message_id, text)
+  rescue TelegramRichClient::Ambiguous
+    # Repeating the same edit is safe even if Telegram accepted it already.
+    edit_reply(message_id, text)
   end
 
   def rich_client

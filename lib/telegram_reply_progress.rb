@@ -1,17 +1,22 @@
 require 'timeout'
+require 'concurrent-ruby'
 require_relative 'telegram_rich_client'
 
-# Drafts are ephemeral. The regular responder sends and stores the final reply.
+# Keeps Telegram's typing indicator active during generation and schedules
+# the reveal of the finalized reply off the update listener.
 class TelegramReplyProgress
-  STATUS = {
-    thinking: 'Думаю…',
-    tool: 'Выполняю запрос…',
-    answer: 'Готовлю ответ…'
-  }.freeze
   TELEGRAM_TIMEOUT = 1
-  TYPING_INTERVAL = 4
-  DRAFT_REFRESH_INTERVAL = 20
-  DRAFT_UPDATE_INTERVAL = 1
+  TYPING_INTERVAL = 3.5
+  HEARTBEAT_TICK = 1
+  FRAME_INTERVAL = 0.8
+  DELIVERY_POOL = Concurrent::ThreadPoolExecutor.new(
+    min_threads: 0, max_threads: 3, max_queue: 0, fallback_policy: :abort, synchronous: true
+  )
+  IN_FLIGHT = Concurrent::Map.new
+
+  def self.delivering?(chat_id, message_id)
+    message_id && IN_FLIGHT[chat_id] == message_id
+  end
 
   def self.for(api:, message:, forum_chat:)
     return unless api && Settings.respond_to?(:telegram)
@@ -22,63 +27,84 @@ class TelegramReplyProgress
 
     private_chat = message.chat.type == 'private'
     thread_id = message.message_thread_id if private_chat || forum_chat
-    new(api: api, chat_id: message.chat.id, draft_id: message.message_id,
-        thread_id: thread_id, rich: private_chat && settings['rich_messages'])
+    new(api: api, chat_id: message.chat.id, message_id: message.message_id, thread_id: thread_id)
   end
 
-  def initialize(api:, chat_id:, draft_id:, thread_id:, rich:, clock: nil)
+  def initialize(api:, chat_id:, message_id:, thread_id:, clock: nil)
     @api = api
     @target = { chat_id: chat_id }
     @target[:message_thread_id] = thread_id if thread_id
-    @draft_id = draft_id
-    @rich = rich && draft_id.is_a?(Integer) && draft_id.positive?
+    @message_id = message_id
     @clock = clock || -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+    @typing_lock = Mutex.new
   end
 
-  def call(phase)
-    return if @disabled
-    label = STATUS[phase]
-    return unless label
+  def track
+    call(:thinking)
+    heartbeat = Concurrent::TimerTask.new(execution_interval: HEARTBEAT_TICK) { call(:thinking) }
+    heartbeat.execute
+    yield
+  ensure
+    heartbeat&.shutdown
+    # Finish an in-flight typing request before sending the reply that clears it.
+    @typing_lock.synchronize { @finished = true }
+  end
 
-    now = @clock.call
-    if @last_update
-      interval = if !@rich
-        TYPING_INTERVAL
-      elsif phase == @last_phase
-        DRAFT_REFRESH_INTERVAL
-      else
-        DRAFT_UPDATE_INTERVAL
-      end
-      return if now - @last_update < interval
-    end
+  def call(_phase)
+    return unless @typing_lock.try_lock
 
-    @last_update = now
-    @last_phase = phase
-    if @rich
-      @draft_visible = deliver { send_draft("<tg-thinking>#{label}</tg-thinking>") }
-      @rich = false unless @draft_visible
-    else
-      @disabled = !deliver { @api.send_chat_action(**@target, action: 'typing') }
+    begin
+      return if @finished
+
+      now = @clock.call
+      return if @last_update && now - @last_update < TYPING_INTERVAL
+
+      @last_update = now
+      Timeout.timeout(TELEGRAM_TIMEOUT) { @api.send_chat_action(**@target, action: 'typing') }
+    rescue StandardError => e
+      LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram typing failed: #{e.class}"
+    ensure
+      @typing_lock.unlock
     end
   end
 
-  def preview(reply)
-    return unless @draft_visible && reply.is_a?(String)
-    return if reply.strip.empty? || reply.length > TelegramRichClient::MAX_CHARS
+  # A single animation per chat keeps edits ordered. If workers are busy,
+  # the responder can deliver the final message immediately.
+  def enqueue(reply)
+    return false unless @message_id.is_a?(Integer) && @message_id.positive?
 
-    deliver { send_draft(reply) }
+    frames = render_frames(reply)
+    return false if frames.empty?
+
+    chat_id = @target.fetch(:chat_id)
+    return false unless IN_FLIGHT.put_if_absent(chat_id, @message_id).nil?
+
+    DELIVERY_POOL.post do
+      yield frames
+    ensure
+      IN_FLIGHT.delete(chat_id)
+    end
+  rescue Concurrent::RejectedExecutionError
+    IN_FLIGHT.delete(chat_id)
+    false
+  end
+
+  def pause
+    sleep FRAME_INTERVAL
   end
 
   private
 
-  def send_draft(markdown)
-    @api.send_rich_message_draft(**@target, draft_id: @draft_id, rich_message: { markdown: markdown })
-  end
+  def render_frames(reply)
+    return [] unless reply.is_a?(String) && reply.length.between?(8, TelegramRichClient::MAX_CHARS)
 
-  def deliver(&request)
-    Timeout.timeout(TELEGRAM_TIMEOUT, &request) == true
-  rescue StandardError => e
-    LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram reply preview failed: #{e.class}"
-    false
+    # Keep spoiler content and rich media out of incomplete Markdown frames.
+    boundary = reply.index(/\|\||!\[|<(?:details|tg-spoiler|tg-expandable-blockquote|img|audio|video)\b/i) || reply.length
+    characters = reply[0...boundary].grapheme_clusters
+    [1, 2, 3].filter_map do |step|
+      length = characters.size * step / 4
+      prefix = characters.first(length).join.rstrip
+      prefix unless prefix.empty?
+    end.uniq
   end
 end

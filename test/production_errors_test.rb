@@ -1074,6 +1074,42 @@ class GptHelpersWrapperTest < BotTest
     assert_equal 99, Message.where(role: 'bot').last.message_thread_id
   end
 
+  def test_deliver_animated_text_persists_one_final_reply_in_the_original_topic
+    requests = []
+    client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
+      requests << [url.split('/').last, JSON.parse(body)]
+      '{"ok":true,"result":{"message_id":4242}}'
+    })
+    api = Object.new
+    responder = deliver_responder(api: api, thread_id: 99)
+    progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99)
+    settings = Settings.telegram.merge('rich_messages' => true)
+    answer = 'Ответ проверен и готов к отправке.'
+    before = Message.where(role: 'bot').count
+
+    Settings.stub(:telegram, settings) do
+      TelegramRichClient.stub(:new, client) do
+        progress.stub(:pause, nil) do
+          TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
+            responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
+          end
+        end
+      end
+    end
+
+    assert_equal 'sendRichMessage', requests.first.first
+    assert_equal 7, requests.first.last.dig('reply_parameters', 'message_id')
+    assert_equal 99, requests.first.last['message_thread_id']
+    assert_equal [4242, 4242, 4242], requests.drop(1).map { |method, body|
+      assert_equal 'editMessageText', method
+      body.fetch('message_id')
+    }
+    assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
+    assert_equal before + 1, Message.where(role: 'bot').count
+    saved = Message.where(role: 'bot').last
+    assert_equal [4242, 7, 99, answer], saved.values_at(:message_id, :reply_to_message_id, :message_thread_id, :body)
+  end
+
   # Blank/whitespace text neither sends nor persists (prevents the Telegram
   # "message text is empty" 400 from blank agent responses).
   def test_deliver_blank_text_sends_and_persists_nothing

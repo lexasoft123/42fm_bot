@@ -178,11 +178,11 @@ class GptChatExecuteTest < BotTest
     end
   end
 
-  def test_private_chat_previews_the_returned_answer_and_preserves_reply_target
-    drafts = []
+  def test_private_chat_tracks_typing_and_passes_the_verified_answer_to_delivery
+    actions = []
     api = Object.new
-    api.define_singleton_method(:send_rich_message_draft) do |**payload|
-      drafts << payload
+    api.define_singleton_method(:send_chat_action) do |**payload|
+      actions << payload
       true
     end
     runner_factory = lambda do |progress:, **|
@@ -200,12 +200,11 @@ class GptChatExecuteTest < BotTest
         result = command('Привет', bot: OpenStruct.new(api: api)).execute
         assert_equal 'Ответ из Runner', result.payload
         assert_equal 100, result.meta[:reply_to_message_id]
+        assert_instance_of TelegramReplyProgress, result.meta[:reply_progress]
       end
     end
 
-    assert_equal [100, 100], drafts.map { |draft| draft.fetch(:draft_id) }
-    assert_equal ['<tg-thinking>Думаю…</tg-thinking>', 'Ответ из Runner'],
-      drafts.map { |draft| draft.dig(:rich_message, :markdown) }
+    assert_equal [{ chat_id: -100123, action: 'typing' }], actions
   end
 
   def test_count_uses_local_history_regardless_of_hindsight_enrollment

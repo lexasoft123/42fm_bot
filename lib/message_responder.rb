@@ -87,6 +87,7 @@ class MessageResponder
 
     return if message.edit_date
     return if stale_after_restart?
+    return if TelegramReplyProgress.delivering?(@chat_id, message.message_id)
     return if already_saved && already_answered?
     return if acknowledge_replayed_media
     return if maybe_handle_admin_input
@@ -243,26 +244,30 @@ class MessageResponder
   # direct create (MessageSender#send returns the bare message_id); media
   # types reuse Message.persist_bot_reply, which extracts id + thread_id
   # from the raw Telegram response.
-  def deliver(result)
+  def deliver(result, frames: nil)
     return unless result
     case result.type
     when :text
       return if result.payload.to_s.strip.empty?
+      progress = result.meta[:reply_progress]
+      if progress && !frames
+        return if progress.enqueue(result.payload) { |prefixes| deliver(result, frames: prefixes) }
+      end
+
       sender = MessageSender.new(
         bot: @bot, chat: message.chat, text: result.payload,
         reply_to_message_id: result.meta[:reply_to_message_id],
         message_thread_id: @message.message_thread_id
       )
-      sent_id = sender.send
-      raise sender.delivery_error if sender.delivery_error
+      sent_id = frames ? sender.send_animated(progress, frames) : sender.send
       if sent_id
-        Message.create(
-          role: 'bot', chat_id: @chat_id, body: result.payload,
-          message_id: sent_id,
-          reply_to_message_id: result.meta[:reply_to_message_id],
-          message_thread_id: @message.message_thread_id
-        )
+        body = frames ? (sender.delivered_text || result.payload) : result.payload
+        ActiveRecord::Base.connection_pool.with_connection do
+          Message.create(role: 'bot', chat_id: @chat_id, body: body, message_id: sent_id,
+                         reply_to_message_id: result.meta[:reply_to_message_id], message_thread_id: @message.message_thread_id)
+        end
       end
+      raise sender.delivery_error if sender.delivery_error
     when :sticker
       resp = MessageSender.new(
         bot: @bot, chat: message.chat, text: result.payload,

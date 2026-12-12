@@ -5,7 +5,7 @@ telegram:
   # ON by default; MessageSender falls back to classic sendMessage on any failure.
   # Kill switch: set `telegram.rich_messages: false` in prod settings.yml + restart.
   rich_messages: true
-  # Interactive agent progress and private-chat reply drafts.
+  # Interactive typing heartbeat and progressive rich replies.
   reply_streaming: true
 
 # Enable this in gitignored settings.yml with web_search.api_key.

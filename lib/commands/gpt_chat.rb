@@ -82,26 +82,25 @@ module Commands
       end
       lookup = knowledge_query(text, reply_source) unless local_lookup
 
-      progress = reply_progress(forum_chat: forum_chat)
-      progress&.call(:thinking)
-      runner = Agent::Runner.new(
-        text: text, original_request_text: original, context: history,
-        knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup) : ''),
-        local_chat_lookup: !local_lookup.nil?,
-        public_nickname_search: local_lookup&.public_search,
-        radio: radio, chat_id: chat_id, user: user, api: bot&.api,
-        image: replied_image, phrase: phrase, audio: audio,
-        photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,
-        reply_to_message_id: message.reply_to_message&.message_id,
-        message_id: message.message_id,
-        forum_thread_id: thread_id, forum_chat: forum_chat,
-        private_chat: message.chat&.type == 'private', progress: progress
-      )
-      reply = runner.run
-      return CommandResult.none if runner.deferred_recall_receipt && reply == runner.deferred_recall_receipt
+      with_reply_progress(forum_chat: forum_chat) do |progress|
+        runner = Agent::Runner.new(
+          text: text, original_request_text: original, context: history,
+          knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup) : ''),
+          local_chat_lookup: !local_lookup.nil?,
+          public_nickname_search: local_lookup&.public_search,
+          radio: radio, chat_id: chat_id, user: user, api: bot&.api,
+          image: replied_image, phrase: phrase, audio: audio,
+          photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,
+          reply_to_message_id: message.reply_to_message&.message_id,
+          message_id: message.message_id,
+          forum_thread_id: thread_id, forum_chat: forum_chat,
+          private_chat: message.chat&.type == 'private', progress: progress
+        )
+        reply = runner.run
+        return CommandResult.none if runner.deferred_recall_receipt && reply == runner.deferred_recall_receipt
 
-      progress&.preview(reply)
-      CommandResult.text(reply, reply_to_message_id: message.message_id)
+        CommandResult.text(reply, reply_to_message_id: message.message_id, reply_progress: progress)
+      end
     end
 
     private

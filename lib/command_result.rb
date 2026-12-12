@@ -9,8 +9,10 @@ class CommandResult
     @meta    = meta
   end
 
-  def self.text(str, reply_to_message_id: nil)
-    new(type: :text, payload: str, meta: { reply_to_message_id: reply_to_message_id })
+  def self.text(str, reply_to_message_id: nil, reply_progress: nil)
+    meta = { reply_to_message_id: reply_to_message_id }
+    meta[:reply_progress] = reply_progress if reply_progress
+    new(type: :text, payload: str, meta: meta)
   end
   def self.sticker(id)  = new(type: :sticker, payload: id)
   def self.image(url)   = new(type: :image,   payload: url)

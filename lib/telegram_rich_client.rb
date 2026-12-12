@@ -9,7 +9,7 @@ require_relative 'task_handlers/task_delivery_errors'
 #
 # Final delivery needs short per-call timeouts and the raw acknowledgement
 # to distinguish a rejected send from one Telegram may already have accepted.
-# Ephemeral previews use the Telegram gem's native draft endpoint.
+# Progressive replies edit the same message through `editMessageText`.
 # It's a plain Net::HTTP POST, so on prod it rides the socksify-patched proxy
 # automatically, same as every other outbound request.
 class TelegramRichClient
@@ -42,16 +42,30 @@ class TelegramRichClient
   # 32768-*char* rich limit.
   def send_rich(chat_id:, markdown:, message_thread_id: nil, reply_to_message_id: nil,
                 skip_entity_detection: false)
-    md = markdown.to_s
-    raise Rejected, "rich markdown too long (#{md.length} > #{MAX_CHARS} chars)" if md.length > MAX_CHARS
-
-    rich = { markdown: md }
+    rich = markdown_payload(markdown)
     rich[:skip_entity_detection] = true if skip_entity_detection
     body = { chat_id: chat_id, rich_message: rich }
     body[:message_thread_id] = message_thread_id if message_thread_id
     body[:reply_parameters]  = { message_id: reply_to_message_id } if reply_to_message_id
 
-    raw = request('sendRichMessage', body) # raises Rejected/Ambiguous on transport failure
+    result('sendRichMessage', body)
+  end
+
+  def edit_rich(chat_id:, message_id:, markdown:)
+    result('editMessageText', chat_id: chat_id, message_id: message_id, rich_message: markdown_payload(markdown))
+  end
+
+  private
+
+  def markdown_payload(markdown)
+    md = markdown.to_s
+    raise Rejected, "rich markdown too long (#{md.length} > #{MAX_CHARS} chars)" if md.length > MAX_CHARS
+
+    { markdown: md }
+  end
+
+  def result(method, body)
+    raw = request(method, body)
     parsed =
       begin
         JSON.parse(raw)
@@ -59,11 +73,14 @@ class TelegramRichClient
         raise Ambiguous, 'unreadable Telegram response'
       end
     raise Ambiguous, 'unexpected Telegram response' unless parsed.is_a?(Hash) && [true, false].include?(parsed['ok'])
-    raise Rejected, "not ok: #{parsed['description']}" unless parsed['ok']
+    unless parsed['ok']
+      description = parsed['description']
+      return true if method == 'editMessageText' && parsed['error_code'] == 400 && description.to_s.match?(/message is not modified/i)
+
+      raise Rejected, "not ok: #{description}"
+    end
     parsed['result']
   end
-
-  private
 
   # Returns the raw response body string. Telegram replies 400 with a JSON
   # {ok:false,description} body on bad requests, so 4xx isn't a transport error

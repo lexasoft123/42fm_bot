@@ -29,6 +29,25 @@ class TelegramRichClientTest < Minitest::Test
     refute body['rich_message'].key?('skip_entity_detection')
   end
 
+  def test_edits_rich_text_by_message_id
+    requests = []
+    client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
+      requests << [url.split('/').last, JSON.parse(body)]
+      ok_body(message_id: 42)
+    })
+
+    assert_equal 42, client.edit_rich(chat_id: 1, message_id: 42, markdown: '**Ответ**')['message_id']
+    assert_equal [['editMessageText', { 'chat_id' => 1, 'message_id' => 42, 'rich_message' => { 'markdown' => '**Ответ**' } }]], requests
+  end
+
+  def test_already_applied_edit_counts_as_success
+    client = TelegramRichClient.new(token: 'T', http_post: ->(*) {
+      { ok: false, error_code: 400, description: 'Bad Request: message is not modified' }.to_json
+    })
+
+    assert_equal true, client.edit_rich(chat_id: 1, message_id: 42, markdown: 'Ответ')
+  end
+
   def test_omits_optional_fields
     cap = {}
     c = TelegramRichClient.new(token: 'T', http_post: ->(_u, j) { cap[:json] = j; ok_body })
@@ -112,51 +131,79 @@ class TelegramReplyProgressTest < Minitest::Test
     end
   end
 
-  def test_private_status_and_final_preview_share_a_draft_and_topic
-    progress = build_progress(rich: true)
-    @api.stub(:connection, @transport) do
-      progress.call(:thinking)
-      progress.call(:answer)
-      @now += 2
-      progress.call(:tool)
-      progress.preview('**Проверенный ответ**')
+  def test_heartbeat_refreshes_typing_without_model_output_and_stops_when_done
+    progress = build_progress
+    tick = nil
+    stopped = false
+    heartbeat = Object.new
+    heartbeat.define_singleton_method(:execute) { nil }
+    heartbeat.define_singleton_method(:shutdown) { stopped = true }
+    timer = lambda do |**_options, &block|
+      tick = block
+      heartbeat
     end
 
-    assert_equal ['sendRichMessageDraft'] * 3, @requests.map(&:first)
-    assert_equal [57], @requests.map { |_path, body| body[:draft_id] }.uniq
-    assert_equal [8], @requests.map { |_path, body| body[:message_thread_id] }.uniq
-    assert_equal ['<tg-thinking>Думаю…</tg-thinking>', '<tg-thinking>Выполняю запрос…</tg-thinking>', '**Проверенный ответ**'],
-      @requests.map { |_path, body| JSON.parse(body.fetch(:rich_message)).fetch('markdown') }
+    @api.stub(:connection, @transport) do
+      Concurrent::TimerTask.stub(:new, timer) do
+        progress.track do
+          @now += 1
+          tick.call
+          assert_equal 1, @requests.size
+          @now += 3
+          tick.call
+          assert_equal 2, @requests.size
+        end
+      end
+      @now += 4
+      tick.call
+    end
+
+    assert stopped
+    assert_equal [['sendChatAction', { chat_id: 1, message_thread_id: 8, action: 'typing' }]] * 2, @requests
   end
 
-  def test_group_progress_uses_topic_typing_and_throttles_requests
-    progress = build_progress(rich: false)
+  def test_model_progress_signals_share_the_typing_rate_limit
+    progress = build_progress
     @api.stub(:connection, @transport) do
       progress.call(:thinking)
       progress.call(:answer)
       @now += 4
       progress.call(:tool)
-      progress.preview('final')
     end
 
     assert_equal [['sendChatAction', { chat_id: 1, message_thread_id: 8, action: 'typing' }]] * 2, @requests
   end
 
-  def test_failed_draft_degrades_to_typing
-    progress = build_progress(rich: true)
+  def test_typing_timeout_allows_the_next_heartbeat
+    progress = build_progress
     @api.stub(:connection, -> { raise Timeout::Error }) { progress.call(:thinking) }
     @now += 4
     @api.stub(:connection, @transport) do
       progress.call(:answer)
-      progress.preview('final')
     end
 
     assert_equal ['sendChatAction'], @requests.map(&:first)
   end
 
+  def test_reveal_frames_grow_and_keep_spoilers_hidden
+    progress = build_progress
+    pool = TelegramReplyProgress::DELIVERY_POOL
+    run_inline = ->(&work) { work.call; true }
+    reply = 'Видимый текст перед спойлером ||секрет||'
+    pool.stub(:post, run_inline) do
+      assert progress.enqueue(reply) { |frames|
+        assert_equal 3, frames.size
+        assert frames.each_cons(2).all? { |a, b| b.start_with?(a) && b.length > a.length }
+        assert frames.all? { |frame| reply.start_with?(frame) && !frame.include?('секрет') }
+        assert TelegramReplyProgress.delivering?(1, 57)
+      }
+    end
+    refute TelegramReplyProgress.delivering?(1, 57)
+  end
+
   private
 
-  def build_progress(rich:)
-    TelegramReplyProgress.new(api: @api, chat_id: 1, draft_id: 57, thread_id: 8, rich: rich, clock: -> { @now })
+  def build_progress
+    TelegramReplyProgress.new(api: @api, chat_id: 1, message_id: 57, thread_id: 8, clock: -> { @now })
   end
 end

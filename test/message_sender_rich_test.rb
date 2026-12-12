@@ -17,15 +17,25 @@ class MessageSenderRichTest < Minitest::Test
   FakeChat = Struct.new(:id, :title)
 
   class FakeRich
-    attr_reader :calls
+    attr_reader :calls, :edits
     def initialize(result: nil, raise_with: nil, raise_class: TelegramRichClient::Error)
       @result = result; @raise_with = raise_with; @raise_class = raise_class; @calls = []
+      @edits = []
     end
     def send_rich(**kw)
       @calls << kw
       raise @raise_class, @raise_with if @raise_with
       @result
     end
+
+    def edit_rich(**params)
+      @edits << params
+      true
+    end
+  end
+
+  NoPause = Struct.new(:ticks) do
+    def pause = self.ticks += 1
   end
 
   def setup
@@ -57,6 +67,36 @@ class MessageSenderRichTest < Minitest::Test
     assert_equal 777, id
     assert_equal 1, rich.calls.size
     assert_empty sent_messages, 'classic sendMessage must NOT run on rich success'
+  end
+
+  def test_animated_reply_grows_in_the_same_message_and_keeps_topic_and_reply_target
+    rich = FakeRich.new(result: { 'message_id' => 777 })
+    progress = NoPause.new(0)
+    message_sender = sender(rich: rich, text: 'Полный ответ.', message_thread_id: 8, reply_to_message_id: 55)
+
+    assert_equal 777, message_sender.send_animated(progress, ['Пол', 'Полный', 'Полный от'])
+    assert_equal [{ chat_id: -100, markdown: 'Пол', message_thread_id: 8, reply_to_message_id: 55 }], rich.calls
+    assert_equal ['Полный', 'Полный от', 'Полный ответ.'], rich.edits.map { |edit| edit.fetch(:markdown) }
+    assert_equal [777, 777, 777], rich.edits.map { |edit| edit.fetch(:message_id) }
+    assert_equal 3, progress.ticks
+    assert_equal 'Полный ответ.', message_sender.delivered_text
+    assert_empty sent_messages
+  end
+
+  def test_animated_reply_retries_the_final_edit_by_id_after_an_ambiguous_result
+    rich = FakeRich.new(result: { 'message_id' => 777 })
+    rich.define_singleton_method(:edit_rich) do |**params|
+      super(**params)
+      raise TelegramRichClient::Ambiguous, 'timeout' if edits.one?
+      true
+    end
+    message_sender = sender(rich: rich, text: 'Полный ответ.')
+
+    assert_equal 777, message_sender.send_animated(NoPause.new(0), ['Пол'])
+    assert_equal [777, 777], rich.edits.map { |edit| edit.fetch(:message_id) }
+    assert_equal 'Полный ответ.', message_sender.delivered_text
+    assert_nil message_sender.delivery_error
+    assert_empty sent_messages
   end
 
   def test_rejected_rich_falls_back_to_classic

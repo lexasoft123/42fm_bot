@@ -217,7 +217,7 @@ Thin wrapper around the Telegram bot client:
 - **Scope**: only text through `MessageSender#send`. Background-task senders (`task_runner`, `suno_handler`, `image_gen_handler`, `agent_event_handler`, `wrapped_digest_handler`, …) call `bot.api.sendMessage` directly and stay on legacy Markdown — unaffected.
 - **Cadence**: rich sends up to 32768 chars as ONE message (classic split only above that); replies that were previously chunked at 4096 now arrive as a single message. Rich limits: 32768 chars, 500 blocks, 16 nest levels, 50 media, 20 table cols.
 
-**Interactive reply progress** is enabled by `telegram.reply_streaming` in `settings.common.yml`. `TelegramReplyProgress` updates a single ephemeral rich draft in private chats while the agent thinks, uses tools, or prepares an answer. After the runner finalizes the reply, it updates the same draft with the approved text. `MessageResponder` sends and persists the final message through `MessageSender`. Groups and forum topics use Telegram typing indicators because Telegram limits rich drafts to private chats. Private chats also use typing when rich messages are disabled or a draft update fails. Progress updates are rate-limited with a one-second HTTP deadline. Set `telegram.reply_streaming: false` and restart to disable progress and provider streaming for those turns.
+**Interactive reply progress** is enabled by `telegram.reply_streaming` in `settings.common.yml`. `TelegramReplyProgress` refreshes the native typing indicator during generation, including quiet provider and tool calls. After the runner finalizes the reply, a bounded worker sends a short prefix and edits the same rich message as the answer grows. The responder records the final message ID and reply target. Short replies, disabled rich formatting, and worker saturation use ordinary delivery. Set `telegram.reply_streaming: false` and restart to disable reply progress and provider streaming for interactive turns.
 
 ### `Settings` — `lib/settings.rb`
 
@@ -394,7 +394,7 @@ Per-chat working memory distinct from the knowledge base — knowledge = facts a
 
 ### Agent Mode — `lib/agent/`
 
-Interactive turns with reply progress use SSE for ordinary tool-loop calls and integrity corrections. `GptResponseStream` assembles OpenAI-compatible and Anthropic events into the usual response shape, including tool arguments, reasoning blocks required for tool continuations, finish reason, and usage. Telegram receives fixed status labels and the finalized reply. Interrupted streams are treated as provider failures before any partial tool call can run. A provider that explicitly rejects stream parameters gets one buffered request. Background turns use the buffered path.
+Interactive turns with reply progress use SSE for ordinary tool-loop calls and integrity corrections. `GptResponseStream` assembles OpenAI-compatible and Anthropic events into the usual response shape, including tool arguments, reasoning blocks required for tool continuations, finish reason, and usage. The typing heartbeat runs independently, and only the finalized reply supplies visible text. Interrupted streams are treated as provider failures before any partial tool call can run. A provider that explicitly rejects stream parameters gets one buffered request. Background turns use the buffered path.
 
 `GptChat` and `GptQuestion` always route through `Agent::Runner`. The runner implements an agentic tool-use loop:
 

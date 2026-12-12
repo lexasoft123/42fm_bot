@@ -7,8 +7,11 @@ module Commands
 
     private
 
-    def reply_progress(forum_chat:)
-      TelegramReplyProgress.for(api: bot&.api, message: message, forum_chat: forum_chat)
+    def with_reply_progress(forum_chat:)
+      progress = TelegramReplyProgress.for(api: bot&.api, message: message, forum_chat: forum_chat)
+      return yield nil unless progress
+
+      progress.track { yield progress }
     end
 
     # Convenience wrappers that pass chat_id from command context
