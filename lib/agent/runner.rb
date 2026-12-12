@@ -500,7 +500,7 @@ module Agent
         alog :info, "iteration #{i + 1} [stop=#{stop} took=#{iter_ms}ms]: #{tool_calls.map { |t| "#{t[:name]}(#{t[:input].to_json})" }.join(', ')}"
         messages << build_assistant_message(raw)
 
-        if queued_search_enabled? && !@excluded_tools.include?('google_search') && !local_search_only?
+        if search_tool_available? && !local_search_only?
           @queued_search_tool_seen ||= tool_calls.any? { |tc| tc[:name] == 'google_search' && queued_search_kind(tc[:input]) }
         end
         memory_reads_only &&= tool_calls.all? { |tc| %w[load_messages knowledge_search hindsight_recall hindsight_reflect].include?(tc[:name]) }
@@ -1189,8 +1189,11 @@ module Agent
     end
 
     def search_tool_available?
-      queued_search_enabled? && @user_initiated && @tools_enabled &&
-        !@excluded_tools.include?('google_search') && ToolRegistry.find('google_search')
+      return false unless queued_search_enabled? && @user_initiated && @tools_enabled
+      return false if @excluded_tools.include?('google_search')
+
+      search = ToolRegistry.find('google_search')
+      search && (!search.admin_only || @user.role == 'admin')
     end
 
     def queue_explicit_search
@@ -1437,9 +1440,7 @@ module Agent
       else
         dependency_query || @text
       end
-      search_tool = ToolRegistry.find('google_search')
-      return local_reply.presence || 'Что именно нужно найти?' unless @tools_enabled && !@excluded_tools.include?('google_search') &&
-        (!search_tool&.admin_only || @user.role == 'admin')
+      return local_reply.presence || 'Веб-поиск сейчас недоступен.' unless search_tool_available?
       search_args = { query: query, kind: kind, web_query: web_query, question: search_question, web_question: web_question }.compact
       decision = authorize_call('google_search', search_args, description: 'Queue an external web or media search and deliver its result.')
       unless decision.allowed

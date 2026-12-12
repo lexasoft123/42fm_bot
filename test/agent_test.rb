@@ -791,6 +791,17 @@ class RunnerTest < BotTest
     assert_equal [{ 'target' => 'club', 'notify' => false }], executed
   end
 
+  def test_queued_search_rechecks_availability_before_delivery
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    runner = build_runner(text: 'Найди расписание', user: @user)
+    runner.instance_variable_get(:@queued_search_inputs)[:web] = [:web, 'расписание']
+    assert_equal 'Веб-поиск сейчас недоступен.', runner.send(:finish_queued_search)
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', admin_only: true, handler: ->(*) { flunk })
+    refute runner.send(:search_tool_available?)
+    assert_equal 'Ответ по истории.', runner.send(:finish_queued_search, local_reply: 'Ответ по истории.')
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
   def test_denied_or_timed_out_search_returns_a_chat_reply
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk })
