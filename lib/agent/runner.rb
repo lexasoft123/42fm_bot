@@ -505,7 +505,15 @@ module Agent
           @queued_search_tool_seen ||= tool_calls.any? { |tc| tc[:name] == 'google_search' && queued_search_kind(tc[:input]) }
         end
         memory_reads_only &&= tool_calls.all? { |tc| %w[load_messages knowledge_search hindsight_recall hindsight_reflect].include?(tc[:name]) }
-        tool_calls.each do |tc|
+        # Recall receives the original request. A rewritten SQLite query can
+        # describe an independent question, even within the same sentence.
+        duplicate_lookup = i.zero? && tool_calls.size == 2 &&
+          tool_calls.any? { |tc| tc[:name] == 'hindsight_recall' } &&
+          tool_calls.any? do |tc|
+            tc[:name] == 'knowledge_search' && tc[:input] == { 'query' => (@tool_ctx[:memory_question] || @text) }
+          end
+        ordered_calls = duplicate_lookup && tool_calls.first[:name] == 'knowledge_search' ? tool_calls.reverse : tool_calls
+        ordered_calls.each do |tc|
           generate_image_called = true if tc[:name] == 'generate_image'
           tool_t0  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           result   = execute_tool(tc[:name], tc[:input])
@@ -513,6 +521,9 @@ module Agent
           tool_ms  = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - tool_t0) * 1000).round
           alog :info, "  #{tc[:name]} took=#{tool_ms}ms → #{result[0..TOOL_RESULT_PREVIEW_CHARS]}#{result.length > TOOL_RESULT_PREVIEW_CHARS ? '...' : ''}"
           messages << build_tool_result_message(tc[:id], result)
+          if duplicate_lookup && tc[:name] == 'hindsight_recall' && (receipt = simple_memory_receipt(memory_reads_only))
+            return receipt
+          end
         end
 
         return finish_queued_search if @queued_search_inputs.any? && !@public_nickname_search
@@ -528,15 +539,7 @@ module Agent
         # The worker answers the original question in a separate verified reply.
         # End a simple memory lookup with its real queue receipt. Another model
         # turn could introduce a guess before the cited answer arrives.
-        if memory_reads_only && HindsightMemory::TOOLS.include?(@last_action_tool) &&
-           @last_action_payload&.values_at(:action, :status, :task_type, :delivery) ==
-             %w[memory_lookup queued hindsight_memory pending] &&
-           @last_action_payload[:task_id].is_a?(Integer) && request_clauses.one? &&
-           !factual_search_required? && !@photo_source_present && !@audio
-          receipt = @last_action_payload.fetch(:message)
-          @deferred_recall_receipt = receipt if @last_action_tool == 'hindsight_recall'
-          return receipt
-        end
+        return receipt if tool_calls.one? && (receipt = simple_memory_receipt(memory_reads_only))
 
         # MUST stay strictly after the tool_calls.each block: openai requires
         # every tool_call answered by a `tool` message before any other role
@@ -760,6 +763,18 @@ module Agent
     end
 
     private
+
+    def simple_memory_receipt(memory_reads_only)
+      return unless memory_reads_only && HindsightMemory::TOOLS.include?(@last_action_tool)
+      return unless @last_action_payload&.values_at(:action, :status, :task_type, :delivery) ==
+        %w[memory_lookup queued hindsight_memory pending]
+      return unless @last_action_payload[:task_id].is_a?(Integer) && request_clauses.one? &&
+        !factual_search_required? && !@photo_source_present && !@audio
+
+      receipt = @last_action_payload.fetch(:message)
+      @deferred_recall_receipt = receipt if @last_action_tool == 'hindsight_recall'
+      receipt
+    end
 
     def alog(level, msg)
       LOGGER.send(level, "[chat=#{@chat_id}] [AGENT] #{msg}")

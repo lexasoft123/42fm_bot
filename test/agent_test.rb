@@ -477,6 +477,54 @@ class RunnerTest < BotTest
     assert_equal 2, runner.last_turn_metrics[:llm_calls]
   end
 
+  def test_paired_dossier_starts_one_lookup_when_recall_accepts
+    calls = []
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'test', handler: ->(*) { calls << :sqlite; 'Факт.' })
+    Agent::ToolRegistry.register(name: 'hindsight_recall', description: 'test', handler: ->(*) {
+      calls << :recall
+      Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 17,
+        task_type: 'hindsight_memory', delivery: 'pending', user_text: 'Ищу.')
+    })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      {id: 'sq', name: 'knowledge_search', input: {'query' => 'Составь досье на Ладу'}},
+      {id: 'hs', name: 'hindsight_recall', input: {'target' => 'named_profile'}}
+    ]))
+    runner = build_runner(text: 'Составь досье на Ладу', user: @user)
+    HindsightMemory.stub(:enabled?, true) { assert_equal 'Ищу.', runner.run }
+    assert_equal [:recall], calls
+  end
+
+  def test_separate_lookup_survives_a_queued_profile
+    calls = []
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'test', handler: ->(*) { calls << :sqlite; 'Факт.' })
+    Agent::ToolRegistry.register(name: 'hindsight_recall', description: 'test', handler: ->(*) {
+      calls << :recall
+      Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 17,
+        task_type: 'hindsight_memory', delivery: 'pending', user_text: 'Ищу.')
+    })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      {id: 'sq', name: 'knowledge_search', input: {'query' => 'Когда Мира вела эфир?'}},
+      {id: 'hs', name: 'hindsight_recall', input: {'target' => 'named_profile'}}
+    ]), anthropic_text('Мира вела эфир в июне.'))
+    runner = build_runner(text: 'Составь досье на Ладу и назови дату эфира Миры', user: @user)
+    HindsightMemory.stub(:enabled?, true) { assert_includes runner.run, 'июне' }
+    assert_equal [:sqlite, :recall], calls
+  end
+
+  def test_paired_dossier_uses_sqlite_if_recall_cannot_enqueue
+    calls = []
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'test', handler: ->(*) { calls << :sqlite; 'Лада вела эфир.' })
+    Agent::ToolRegistry.register(name: 'hindsight_recall', description: 'test', handler: ->(*) { calls << :recall; 'Недоступно.' })
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      {id: 'sq', name: 'knowledge_search', input: {'query' => 'Составь досье на Ладу'}},
+      {id: 'hs', name: 'hindsight_recall', input: {'target' => 'named_profile'}}
+    ]), anthropic_text('Лада вела эфир.'))
+    runner = build_runner(text: 'Составь досье на Ладу', user: @user)
+    HindsightMemory.stub(:enabled?, true) { runner.run }
+    assert_equal [:recall, :sqlite], calls
+    assert_nil runner.deferred_recall_receipt
+  end
+
   def test_memory_receipt_does_not_skip_separate_requested_work
     Agent::ToolRegistry.register(name: 'hindsight_recall', description: 'test', handler: ->(*) {
       Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 17,

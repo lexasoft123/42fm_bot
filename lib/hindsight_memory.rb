@@ -58,7 +58,7 @@ module HindsightMemory
     []
   end
 
-  def self.enqueue(mode, ctx, reply_author_question: nil, profile: false, profile_candidate: false)
+  def self.enqueue(mode, ctx, reply_author_question: nil, profile: false, profile_candidate: false, named_profile: false)
     return OFFLINE unless enabled?(ctx[:chat_id]) && ctx[:user_initiated]
     return 'Память Hindsight временно недоступна. Проверь факты чата через knowledge_search.' unless available_for_lookup?(ctx[:chat_id])
     origin = ctx[:message_id]
@@ -78,7 +78,8 @@ module HindsightMemory
         mode: mode, origin: origin, question: question, ticket: SecureRandom.hex(16),
         context_refs: mode == 'recall' ? context_refs(ctx[:image_prompt_knowledge], ctx[:chat_id]) : [],
         recall_subject: (ctx[:recall_subject].presence if mode == 'recall' && !author_lookup),
-        profile_candidate_reply_id: (ctx[:reply_to_message_id] if mode == 'recall' && profile_candidate && !author_lookup),
+        profile_candidate_reply_id: (ctx[:reply_to_message_id] if mode == 'recall' && (profile_candidate || named_profile) && !author_lookup),
+        named_profile: (true if mode == 'recall' && named_profile),
         reply_author_profile: (true if author_lookup && profile),
         reply_author_message_id: (ctx[:reply_to_message_id] if author_lookup),
         reply_author_question: (reply_author_question.strip[0, 1200] if author_lookup),

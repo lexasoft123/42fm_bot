@@ -77,6 +77,9 @@ class RecallShortlistTest(unittest.TestCase):
         self.assertEqual("Лада вела эфир.", result["answer"])
         self.assertEqual([1], [r[0] for r in result["sources"]])
         self.assertEqual(2, len(infer.call_args.args[1]["claims"]))
+        for call in infer.call_args_list:
+            self.assertEqual(rows, call.args[1]["facts"])
+
 
     def test_profile_length_limits_keep_whole_verified_claims_with_matching_citations(self):
         for long_text in ["слово " * 56, "а" * 511, "второе " * 55]:
@@ -87,6 +90,230 @@ class RecallShortlistTest(unittest.TestCase):
             result = skills.supported_profile("Что известно?",rows,infer)
             self.assertEqual("Первая запись. Третья запись.",result["answer"])
             self.assertEqual([1,3],[r[0] for r in result["sources"]])
+
+    def test_named_profile_combines_chat_scoped_live_mentions_with_name_lookup(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE knowledge(id, chat_id, topic, content, deleted_at);
+            INSERT INTO knowledge VALUES (1,20,'Ладу','Ведёт эфир.',NULL),
+              (2,21,'Ладу','Соседний чат.',NULL),(3,20,'Ладу','Удалено.',1),
+              (4,20,'другое','Ладушка.',NULL);
+        """)
+        api = Mock()
+        api.request.return_value = {"results":[4]}
+        unrelated = db.execute("SELECT id,topic,content FROM knowledge WHERE id=4").fetchone()
+        with patch.object(skills, "source", return_value=[4,skills.grounded_recall.fingerprint(unrelated)]), \
+                patch.object(skills.grounded_recall, "complete", return_value={"kind":"profile","mention":"Ладу"}), \
+                patch.object(skills, "supported_profile", return_value={"sources":[], "answer":""}) as profile:
+            skills.lookup(db,api,20,"bank",dict(mode="recall",question="Расскажи про Ладу",named_profile=True))
+            profile.assert_not_called()
+            self.assertEqual({1,4},{r["id"] for r in skills.matching_identity_rows(db,20,"Ладу")})
+            self.assertEqual("Ладу", api.request.call_args_list[0].args[2]["query"])
+            self.assertIn("Telegram-ник", api.request.call_args_list[1].args[2]["query"])
+
+    def test_profile_handle_needs_a_cited_link_and_a_same_chat_member(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE users(uid,name);
+            CREATE TABLE messages(chat_id,user_uid,role);
+            INSERT INTO users VALUES (12,'white_radio');
+            INSERT INTO messages VALUES (20,12,'user');
+        """)
+        row = dict(id=9,topic="Ник",content="Лада в этом чате — @white_radio.")
+        link = dict(id=9,quote=row["content"],endpoint="@white_radio")
+        infer = Mock(side_effect=[link,{"supported":True}])
+        self.assertEqual((12,"white_radio",[[9,skills.grounded_recall.fingerprint(row)]]),
+                         skills.resolve_profile_handle(db,20,"Кто такая Лада?","Лада",[row],infer))
+        for chat,decision in [(21,link),(20,dict(link,quote="не из записи")),(20,dict(link,endpoint="@other"))]:
+            self.assertIsNone(skills.resolve_profile_handle(db,chat,"Кто такая Лада?","Лада",[row],Mock(return_value=decision)))
+        self.assertIsNone(skills.resolve_profile_handle(db,20,"Кто такая Лада?","Лада",[row],
+                          Mock(side_effect=[link,{"supported":False}])))
+
+    def test_dossier_reply_to_bot_uses_recipient_only_when_identity_is_confirmed(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE messages(chat_id, message_id, reply_to_message_id, message_thread_id, role, user_uid, body);
+            CREATE TABLE users(uid,name,first_name);
+            INSERT INTO users VALUES (12,'white_radio','Lada'),(13,'green_radio','Mira');
+            INSERT INTO messages VALUES (20,1,NULL,4,'user',12,'Привет'),
+                (20,2,1,4,'bot',NULL,'Привет, Лада'),(20,3,2,4,'user',13,'Досье на Ладу'),
+                (21,1,NULL,4,'user',13,'Привет');
+        """)
+        ctx = dict(origin=3, profile_candidate_reply_id=2, forum_thread_id=4)
+        confirm = Mock(return_value={"recipient":True})
+        self.assertEqual((12,'white_radio'), skills.profile_reply_recipient(db,20,ctx,'Досье на Ладу',confirm))
+        self.assertIsNone(skills.profile_reply_recipient(db,20,ctx,'Досье на Миру',Mock(return_value={"recipient":False})))
+        for chat, params in [(21,ctx),(20,dict(ctx,forum_thread_id=7)),(20,dict(ctx,origin=1))]:
+            self.assertIsNone(skills.profile_reply_recipient(db,chat,params,'Досье на Ладу',confirm))
+        confirm.assert_called_once()
+
+    def test_confirmed_recipient_without_linked_records_falls_back_to_live_mentions(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE knowledge(id, chat_id, topic, content, deleted_at);
+            CREATE TABLE knowledge_subjects(knowledge_id, uid);
+            INSERT INTO knowledge VALUES (9,20,'Эфир','Ладу пригласили вести эфир.',NULL),
+              (10,21,'Ладу пригласили','Другой чат.',NULL);
+        """)
+        question = "Расскажи про Ладу"
+        def infer(prompt, payload):
+            if prompt == skills.PROFILE_CLAIMS:
+                self.assertEqual([9], [f["id"] for f in payload["facts"]])
+                return {"claims":[{"id":9,"quote":"Ладу пригласили вести эфир.","text":"Ладу пригласили вести эфир."}]}
+            if prompt == skills.PROFILE_CHECK:
+                return {"supported":[1]}
+            return {"kind":"profile","mention":"Ладу"}
+        with patch.object(skills,"profile_reply_recipient",return_value=(11,"radio_host")), \
+                patch.object(skills.grounded_recall,"complete",side_effect=infer):
+            result = skills.lookup(db, Mock(), 20, "bank", dict(mode="recall", question=question,named_profile=True))
+        self.assertEqual([9], [ref[0] for ref in result["sources"]])
+        self.assertEqual("Ладу пригласили вести эфир.",result["answer"])
+
+    def test_verified_identity_expands_only_its_profile_and_keeps_link_citation(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE knowledge(id, chat_id, topic, content, deleted_at);
+            CREATE TABLE knowledge_subjects(knowledge_id, uid);
+            CREATE TABLE users(uid,name);
+            CREATE TABLE messages(chat_id,user_uid,role);
+            INSERT INTO users VALUES (12,'white_radio'),(13,'green_radio');
+            INSERT INTO messages VALUES (20,12,'user'),(20,13,'user');
+            INSERT INTO knowledge VALUES (8,20,'Сова','Сова — @white_radio.',NULL),
+                (9,20,'Эфир','Ведёт утренний эфир.',NULL),(10,20,'Новости','Ведёт новости.',NULL);
+            INSERT INTO knowledge_subjects VALUES (9,12),(10,13);
+        """)
+        api = Mock()
+        api.request.return_value = {"results":[]}
+        responses = [{"kind":"profile","mention":"Сова"},
+                     {"endpoint":"@white_radio","id":8,"quote":"Сова — @white_radio."},
+                     {"supported":True}, {"claims":[{"id":9,"text":"Ведёт утренний эфир.","quote":"Ведёт утренний эфир."}]},
+                     {"supported":[1]}]
+        with patch.object(skills.grounded_recall,"complete",side_effect=responses) as infer:
+            result = skills.lookup(db,api,20,"bank",dict(mode="recall",question="Сова — что известно?",named_profile=True))
+        self.assertEqual([8,9],[ref[0] for ref in result["sources"]])
+        self.assertEqual([9],[f["id"] for f in infer.call_args.args[1]["facts"]])
+
+        db.execute("DELETE FROM knowledge_subjects WHERE uid=12")
+        db.execute("UPDATE knowledge SET content='@white_radio ведёт утренний эфир.' WHERE id=9")
+        responses[3]["claims"][0]["quote"] = "@white_radio ведёт утренний эфир."
+        with patch.object(skills.grounded_recall,"complete",side_effect=responses):
+            result = skills.lookup(db,api,20,"bank",dict(mode="recall",question="Сова — что известно?",named_profile=True))
+        self.assertEqual([8,9],[ref[0] for ref in result["sources"]])
+
+    def test_identity_conflicts_across_case_forms_and_beyond_the_shortlist(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE knowledge(id,chat_id,topic,content,deleted_at)")
+        db.executemany("INSERT INTO knowledge VALUES(?,20,'Радио',?,NULL)",
+                       [(1,"Сова — @first_host."),(2,"Сову называют @second_host.")])
+        api = Mock()
+        api.request.return_value = {"results":[]}
+        def disagree(prompt, payload):
+            if "facts" not in payload:
+                return {"kind":"profile","mention":"Сову"}
+            self.assertEqual({1,2},{row["id"] for row in payload["facts"]})
+            return {}
+        args = dict(mode="recall",question="Расскажи про Сову",named_profile=True)
+        with patch.object(skills.grounded_recall,"complete",side_effect=disagree), \
+                patch.object(skills,"supported_profile") as writer:
+            self.assertFalse(skills.lookup(db,api,20,"bank",args)["sources"])
+            db.executemany("INSERT INTO knowledge VALUES(?,20,'Эфир','Совой звали ведущего.',NULL)",
+                           [(i,) for i in range(3,26)])
+            api.reset_mock()
+            self.assertFalse(skills.lookup(db,api,20,"bank",args)["sources"])
+            api.request.assert_not_called()
+            writer.assert_not_called()
+
+    def test_two_hop_identity_requires_every_quote_and_returns_both_fingerprints(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE knowledge(id,chat_id,topic,content,deleted_at);
+            CREATE TABLE users(uid,name);
+            CREATE TABLE messages(chat_id,user_uid,role);
+            INSERT INTO knowledge VALUES (1,20,'Ник','Сова — это Маяк.',NULL),
+              (2,20,'Другой ник','Маяк — @radio_host.',NULL),
+              (3,21,'Иной чат','Маяк — @someone_else.',NULL);
+            INSERT INTO users VALUES (12,'radio_host');
+            INSERT INTO messages VALUES (20,12,'user');
+        """)
+        first = {"endpoint":"Маяк","id":1,"quote":"Сова — это Маяк."}
+        second = {"endpoint":"@radio_host","id":2,"quote":"Маяк — @radio_host."}
+        def run(last):
+            infer = Mock(side_effect=[first,{"supported":True},last,{"supported":True}])
+            return skills.resolve_profile_handle(db,20,"Расскажи про Сову","Сову",
+                                                  skills.matching_identity_rows(db,20,"Сову"),infer)
+        uid,handle,refs = run(second)
+        self.assertEqual((12,"radio_host"),(uid,handle))
+        self.assertEqual([1,2],[ref[0] for ref in refs])
+        self.assertIsNone(run(dict(second,quote="@radio_host")))
+        db.execute("UPDATE knowledge SET deleted_at=1 WHERE id=2")
+        self.assertIsNone(run(second))
+
+    def test_stage_name_collision_needs_a_separate_cited_account_link(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE knowledge(id,chat_id,topic,content,deleted_at);
+            CREATE TABLE users(uid,name);
+            CREATE TABLE messages(chat_id,user_uid,role);
+            INSERT INTO knowledge VALUES(1,20,'Сцена','Сова выступает под именем Raven.',NULL),
+                (2,20,'Радио','@raven ведёт эфир.',NULL);
+            INSERT INTO users VALUES(12,'raven'),(13,'radio_host');
+            INSERT INTO messages VALUES(20,12,'user'),(20,13,'user');
+        """)
+        def resolve(decisions):
+            return skills.resolve_profile_handle(db,20,"Кто такая Сова?","Сова",
+                skills.matching_identity_rows(db,20,"Сова"),Mock(side_effect=decisions))
+        first = [{"endpoint":"Raven","id":1},{"supported":True}]
+        self.assertIsNone(resolve([{"endpoint":"@Raven","id":1}]))
+        self.assertIsNone(resolve(first + [{"endpoint":"@raven","id":2}]))
+        db.execute("INSERT INTO knowledge VALUES(3,20,'Ник','Raven подписан в Telegram как @radio_host.',NULL)")
+        uid,handle,refs = resolve(first + [{"endpoint":"@radio_host","id":3},{"supported":True}])
+        self.assertEqual((13,"radio_host"),(uid,handle))
+        self.assertEqual([1,3],[r[0] for r in refs])
+
+    def test_direct_handle_precedes_alias_cutoff_and_requires_unique_chat_member(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE knowledge(id,chat_id,topic,content,deleted_at);
+            CREATE TABLE knowledge_subjects(knowledge_id, uid);
+            CREATE TABLE users(uid,name);
+            CREATE TABLE messages(chat_id,user_uid,role);
+            INSERT INTO users VALUES(12,'radio_host'),(13,'RADIO_HOST');
+            INSERT INTO messages VALUES(20,12,'user'),(21,13,'user');
+            INSERT INTO knowledge VALUES(40,20,'Эфир','Ведёт новости.',NULL);
+            INSERT INTO knowledge_subjects VALUES(40,12);
+        """)
+        db.executemany("INSERT INTO knowledge VALUES(?,20,'Упоминание','@radio_host в чате.',NULL)",
+                       [(n,) for n in range(25)])
+        db.execute("INSERT INTO knowledge VALUES(41,20,'Эфир','Ведёт прогноз.',NULL)")
+        db.execute("INSERT INTO knowledge_subjects VALUES(41,12)")
+        api = Mock()
+        params = dict(question="Досье на @Radio_Host", mode="recall", named_profile=True)
+        with patch.object(skills.grounded_recall,"complete",return_value={"kind":"profile","mention":"Radio_Host"}), \
+                patch.object(skills,"supported_profile",return_value={"answer":"Ведёт новости.","sources":[[40,"hash"]]}) as profile:
+            result = skills.lookup(db,api,20,"bank",params)
+            self.assertEqual([41,40],[r["id"] for r in profile.call_args.args[1]])
+            self.assertEqual([[40,"hash"]],result["sources"])
+            self.assertEqual([],skills.lookup(db,api,22,"bank",params)["sources"])
+            db.execute("INSERT INTO messages VALUES(20,13,'user')")
+            self.assertEqual([],skills.lookup(db,api,20,"bank",params)["sources"])
+            profile.assert_called_once()
+            api.request.assert_not_called()
 
     def test_explicit_reply_content_keeps_the_mentioned_person(self):
         api = Mock()
