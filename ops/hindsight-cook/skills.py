@@ -38,7 +38,7 @@ def source(db, chat, item):
     return [key, hashlib.sha256((row["topic"]+"\0"+row["content"]).encode()).hexdigest()]
 
 
-PROFILE_CLAIMS = """Составь краткую справку об участнике по записям. Выбери до трёх разных содержательных сведений:
+PROFILE_CLAIMS = """Составь краткую справку об участнике по записям, до 55 слов и 510 знаков суммарно. Важнейшее поставь первым. Выбери до трёх разных содержательных сведений:
 чем человек занимается, какие проекты ведёт, какие у него интересы или вклад в сообщество. Учитывай фокус вопроса.
 Предпочитай конкретные занятия и собственные высказывания участника; разовую ссору или шутку не превращай в характеристику.
 Не выводи личные качества или чувствительные сведения из косвенных признаков. Пиши связно, не повторяй имя в каждом предложении.
@@ -99,10 +99,15 @@ def supported_profile(question, rows, infer):
     verdict = infer(PROFILE_CHECK, {"question": question, "claims": candidates, "facts": facts}).get("supported")
     if not isinstance(verdict, list) or any(type(n) is not int or not 1 <= n <= len(candidates) for n in verdict):
         return empty
-    kept = [claim for claim in candidates if claim["number"] in verdict]
-    answer = " ".join(claim["text"] for claim in kept)
-    if len(answer) > 510 or len(answer.split()) > 55:
-        return empty
+    kept = []
+    answer = ""
+    for claim in candidates:
+        if claim["number"] not in verdict:
+            continue
+        combined = (answer + " " + claim["text"]).strip()
+        if len(combined) <= 510 and len(combined.split()) <= 55:
+            kept.append(claim)
+            answer = combined
     refs = [[key, grounded_recall.fingerprint(cited[key])] for key in dict.fromkeys(c["id"] for c in kept)]
     return {"answer": answer, "sources": refs}
 

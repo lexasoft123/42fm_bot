@@ -78,6 +78,16 @@ class RecallShortlistTest(unittest.TestCase):
         self.assertEqual([1], [r[0] for r in result["sources"]])
         self.assertEqual(2, len(infer.call_args.args[1]["claims"]))
 
+    def test_profile_length_limits_keep_whole_verified_claims_with_matching_citations(self):
+        for long_text in ["слово " * 56, "а" * 511, "второе " * 55]:
+            rows = [{"id":n, "content":text.strip(),"topic":"эфир"} for n,text in
+                    enumerate(["Первая запись.",long_text,"Третья запись."],1)]
+            claims = [dict(id=r["id"], text=r["content"], quote=r["content"]) for r in rows]
+            infer = Mock(side_effect=[{"claims":claims},{"supported":[1,2,3]}])
+            result = skills.supported_profile("Что известно?",rows,infer)
+            self.assertEqual("Первая запись. Третья запись.",result["answer"])
+            self.assertEqual([1,3],[r[0] for r in result["sources"]])
+
     def test_explicit_reply_content_keeps_the_mentioned_person(self):
         api = Mock()
         api.request.return_value = {"results":[]}
