@@ -208,6 +208,21 @@ class RecallShortlistTest(unittest.TestCase):
             result = skills.lookup(db,api,20,"bank",dict(mode="recall",question="Сова — что известно?",named_profile=True))
         self.assertEqual([8,9],[ref[0] for ref in result["sources"]])
 
+    def test_unresolved_nickname_asks_for_subject_without_quoting_speculation(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE knowledge(id,chat_id,topic,content,deleted_at)")
+        db.execute("INSERT INTO knowledge VALUES(1,20,'Сова','Кто-то считает, что Сова работает на радио.',NULL)")
+        api = Mock()
+        api.request.return_value = {"results":[]}
+        decisions = [{"kind":"profile","mention":"Сову"},{"endpoint":"@radio_host","id":1}]
+        with patch.object(skills.grounded_recall,"complete",side_effect=decisions):
+            result = skills.lookup(db,api,20,"bank",dict(mode="recall",question="Досье на Сову",named_profile=True))
+        self.assertEqual("profile_subject",result["clarification"])
+        self.assertEqual([],result["sources"])
+        self.assertFalse(result.get("answer"))
+
     def test_identity_conflicts_across_case_forms_and_beyond_the_shortlist(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
@@ -309,10 +324,40 @@ class RecallShortlistTest(unittest.TestCase):
             result = skills.lookup(db,api,20,"bank",params)
             self.assertEqual([41,40],[r["id"] for r in profile.call_args.args[1]])
             self.assertEqual([[40,"hash"]],result["sources"])
-            self.assertEqual([],skills.lookup(db,api,22,"bank",params)["sources"])
+            self.assertEqual("profile_reply",skills.lookup(db,api,22,"bank",params)["clarification"])
             db.execute("INSERT INTO messages VALUES(20,13,'user')")
-            self.assertEqual([],skills.lookup(db,api,20,"bank",params)["sources"])
+            self.assertEqual("profile_reply",skills.lookup(db,api,20,"bank",params)["clarification"])
             profile.assert_called_once()
+            api.request.assert_not_called()
+
+        db.execute("DELETE FROM messages WHERE user_uid=13")
+        db.execute("DELETE FROM knowledge")
+        with patch.object(skills.grounded_recall,"complete",return_value={"kind":"profile","mention":"Radio_Host"}):
+            result = skills.lookup(db,api,20,"bank",params)
+            self.assertEqual([],result["sources"])
+            self.assertNotIn("clarification",result)
+
+    def test_profile_tool_accepts_a_handle_only_followup(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE knowledge(id,chat_id,topic,content,deleted_at);
+            CREATE TABLE knowledge_subjects(knowledge_id,uid);
+            CREATE TABLE users(uid,name);
+            CREATE TABLE messages(chat_id,user_uid,role);
+            INSERT INTO users VALUES(12,'radio_host');
+            INSERT INTO messages VALUES(20,12,'user');
+            INSERT INTO knowledge VALUES(40,20,'Эфир','Ведёт новости.',NULL);
+            INSERT INTO knowledge_subjects VALUES(40,12);
+        """)
+        result = {"sources":[[40,"hash"]],"answer":"Ведёт новости."}
+        api = Mock()
+        with patch.object(skills.grounded_recall,"complete") as classify, \
+                patch.object(skills,"supported_profile",return_value=result):
+            reply = skills.lookup(db,api,20,"bank",dict(mode="recall",named_profile=True,question="@radio_host"))
+            self.assertEqual(result["sources"],reply["sources"])
+            classify.assert_not_called()
             api.request.assert_not_called()
 
     def test_explicit_reply_content_keeps_the_mentioned_person(self):

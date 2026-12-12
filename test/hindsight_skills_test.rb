@@ -84,6 +84,19 @@ class HindsightSkillsTest < BotTest
     refute params.key?('recall_subject')
   end
 
+  def test_unresolved_profile_renders_only_the_subject_question
+    task = BackgroundTask.create!(chat_id: 20, task_type: 'hindsight_memory',
+      params: { mode: 'recall', question: 'Досье на Сову' }.to_json)
+    result = { 'chat_id' => 20, 'status' => 'ok', 'clarification' => 'profile_subject',
+               'answer' => 'Непроверенный профиль', 'sources' => [] }
+    assert_equal 'О ком собрать досье? Укажи @ник участника или попроси досье в ответ на его сообщение.',
+                 HindsightMemory.render(task, result)
+    assert_equal 'Попроси досье в ответ на сообщение этого участника.',
+                 HindsightMemory.render(task, result.merge('clarification' => 'profile_reply'))
+    assert_equal HindsightMemory::MISS, HindsightMemory.render(task, result.except('clarification'))
+    assert_equal HindsightMemory::OFFLINE, HindsightMemory.render(task, result.merge('chat_id' => 9))
+  end
+
   def test_definition_miss_asks_for_usage_without_repeating_an_unsupported_answer
     task = BackgroundTask.create!(chat_id: 20, task_type: 'hindsight_memory',
       params: { mode: 'recall', question: 'Что означает «лунозвон»?' }.to_json)

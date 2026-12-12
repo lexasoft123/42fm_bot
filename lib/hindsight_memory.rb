@@ -102,6 +102,14 @@ module HindsightMemory
   def self.render(task, result)
     return OFFLINE unless result.is_a?(Hash) && result['chat_id'] == task.chat_id && result['status'] == 'ok'
     refs = result['sources']
+    if refs == [] && task.params_hash['mode'] == 'recall'
+      case result['clarification']
+      when 'profile_reply'
+        return 'Попроси досье в ответ на сообщение этого участника.'
+      when 'profile_subject'
+        return 'О ком собрать досье? Укажи @ник участника или попроси досье в ответ на его сообщение.'
+      end
+    end
     if refs == [] && task.params_hash['mode'] == 'recall' && task.params_hash['question'].to_s.match?(/\bпрапор(?:а|у|ом|е|ы|ов|ам|ами|ах)?\b/i)
       return 'По фактам чата не могу надёжно установить, кого называют «прапором».'
     end

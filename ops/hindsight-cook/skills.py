@@ -332,7 +332,12 @@ def lookup(db, api, chat, name, p):
 
     profile_name = None
     unresolved_reply = type(p.get("profile_candidate_reply_id")) is int and target is None
-    if p["mode"] == "recall" and (p.get("named_profile") is True or unresolved_reply):
+    # The agent sees the conversation and can request a profile when the reply
+    # supplies only its missing handle. The standalone classifier sees no history.
+    supplied_handle = TELEGRAM_MENTION.fullmatch(question.strip())
+    if p["mode"] == "recall" and p.get("named_profile") is True and supplied_handle:
+        profile_name = supplied_handle[0]
+    elif p["mode"] == "recall" and (p.get("named_profile") is True or unresolved_reply):
         decision = infer("Классифицируй тип ожидаемого ответа. fact — нужен конкретный ответ, например "
                          "дата, причина, событие, цитата, занятие или предпочтение. profile — нужна общая "
                          "справка о человеке по нескольким разным темам. other — иной запрос. "
@@ -348,6 +353,7 @@ def lookup(db, api, chat, name, p):
             if explicit:
                 recipient = chat_account(db, chat, explicit)
                 if not recipient:
+                    response["clarification"] = "profile_reply"
                     return response
                 profile_name = "@" + explicit
             else:
@@ -364,6 +370,8 @@ def lookup(db, api, chat, name, p):
                     return response
             matched = matching_identity_rows(db, chat, profile_name)
             if matched is None:
+                if not recipient:
+                    response["clarification"] = "profile_subject"
                 return response
             if recipient:
                 # The identity is established. Check literal mentions for evidence
@@ -411,6 +419,8 @@ def lookup(db, api, chat, name, p):
                     result["sources"] = bridges + [ref for ref in result["sources"] if ref not in bridges]
                     response.update(result)
                     return response
+            else:
+                response["clarification"] = "profile_subject"
             return response
 
     if p["mode"] == "recall":
