@@ -37,11 +37,12 @@ class TelegramRichClient
   MAX_CHARS       = 32_768            # Rich message text limit (UTF-8 characters)
   DEFAULT_TIMEOUT = 4                 # seconds — keep short; runs on the single-threaded loop
 
-  def initialize(token:, timeout: DEFAULT_TIMEOUT, base_url: API_BASE, http_post: nil)
+  def initialize(token:, timeout: DEFAULT_TIMEOUT, base_url: API_BASE, http_post: nil, persistent: false)
     @token    = token.to_s
     @timeout  = timeout
     @base_url = base_url
     @http_post = http_post           # injectable for tests: ->(url, json_body) { response_body_string }
+    @persistent = persistent
     raise Error, 'missing telegram token' if @token.empty?
   end
 
@@ -66,6 +67,21 @@ class TelegramRichClient
     result('editMessageText', chat_id: chat_id, message_id: message_id, rich_message: markdown_payload(markdown))
   end
 
+  def send_preview(chat_id:, text:, message_thread_id: nil, reply_to_message_id: nil)
+    send_payload(chat_id, preview_payload(text), message_thread_id, reply_to_message_id)
+  end
+
+  def edit_preview(chat_id:, message_id:, text:)
+    result('editMessageText', chat_id: chat_id, message_id: message_id, rich_message: preview_payload(text))
+  end
+
+  def close
+    connection, @connection = @connection, nil
+    connection.finish if connection&.started?
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+    nil
+  end
+
   # Bypass Markdown parsing on a definite formatting error. Keep the whole
   # literal reply behind a spoiler since malformed markup may hide its bounds.
   def edit_literal(chat_id:, message_id:, text:)
@@ -76,6 +92,10 @@ class TelegramRichClient
 
   def literal_payload(text)
     { blocks: [{ type: 'paragraph', text: { type: 'spoiler', text: text } }], skip_entity_detection: true }
+  end
+
+  def preview_payload(text)
+    { blocks: [{ type: 'paragraph', text: text }], skip_entity_detection: true }
   end
 
   def send_payload(chat_id, rich, message_thread_id, reply_to_message_id)
@@ -135,24 +155,35 @@ class TelegramRichClient
     return @http_post.call(url, json) if @http_post
 
     uri  = URI.parse(url)
+    http = connection_for(uri)
+    req = Net::HTTP::Post.new(uri.request_uri, 'Content-Type' => 'application/json')
+    req.body = json
+    http.request(req).body
+  rescue Net::ReadTimeout => e
+    close
+    raise Ambiguous, "read timeout after send: #{e.class}"
+  rescue Rejected, Ambiguous
+    raise
+  rescue => e
+    close
+    if TaskDeliveryErrors.pre_send_connection_error?(e) || e.is_a?(SocketError)
+      raise Rejected, "connection failed before send: #{e.class}"
+    end
+    # Unknown transport state → conservatively treat as maybe-sent.
+    raise Ambiguous, "transport error: #{e.class}: #{e.message}"
+  end
+
+  def connection_for(uri)
+    return @connection if @connection&.started?
+
     http = Net::HTTP.new(uri.host, uri.port)
     http.use_ssl       = uri.scheme == 'https'
     http.open_timeout  = @timeout
     http.write_timeout = @timeout
     http.read_timeout  = @timeout
     http.max_retries   = 0
-    req = Net::HTTP::Post.new(uri.request_uri, 'Content-Type' => 'application/json')
-    req.body = json
-    http.request(req).body
-  rescue Net::ReadTimeout => e
-    raise Ambiguous, "read timeout after send: #{e.class}"
-  rescue Rejected, Ambiguous
-    raise
-  rescue => e
-    if TaskDeliveryErrors.pre_send_connection_error?(e) || e.is_a?(SocketError)
-      raise Rejected, "connection failed before send: #{e.class}"
-    end
-    # Unknown transport state → conservatively treat as maybe-sent.
-    raise Ambiguous, "transport error: #{e.class}: #{e.message}"
+    http.keep_alive_timeout = @timeout + 2
+    @connection = http.start if @persistent
+    http
   end
 end

@@ -116,7 +116,10 @@ class MessageResponder
       jobs = BackgroundTask.agent_media_for_message(@chat_id, message.message_id)
                             .where(task_type: 'image_generate').where.not(telegram_status_message_id: nil)
       managed = publish_image_statuses(jobs)
-      return if managed.one? && result.payload == ImageJobStatus.queue_confirmation(managed.first.id)
+      if managed.one? && result.payload == ImageJobStatus.queue_confirmation(managed.first.id)
+        result.meta[:reply_progress]&.live_reply&.abandon
+        return
+      end
     end
     LOGGER.debug "[chat=#{@chat_id}] #{self.class.name}#respond: delivering #{result&.type}"
     deliver(result)
@@ -267,10 +270,16 @@ class MessageResponder
     return unless result
     case result.type
     when :text
-      return if result.payload.to_s.strip.empty?
       progress = result.meta[:reply_progress]
+      live = progress.live_reply if progress.respond_to?(:live_reply)
+      if result.payload.to_s.strip.empty?
+        live&.abandon
+        return
+      end
       if progress && !frames
         return if progress.enqueue(result.payload) { |prefixes| deliver(result, frames: prefixes) }
+
+        frames = [] if live&.published?
       end
 
       sender = MessageSender.new(
@@ -283,9 +292,11 @@ class MessageResponder
         body = frames ? (sender.delivered_text || result.payload) : result.payload
         attrs = { chat_id: @chat_id, reply_to_message_id: result.meta[:reply_to_message_id],
                   message_thread_id: @message.message_thread_id, role: 'bot' }
-        if frames && sender.preview_receipt
-          receipts = [sender.preview_receipt, [sent_id, body]].map { |id, content| attrs.merge(message_id: id, body: content) }
-          TelegramReplyReceipts.record(@chat_id, message.message_id, receipts)
+        if (frames && sender.preview_receipt) || live&.message_id
+          receipts = [sender.preview_receipt, [sent_id, body]].compact.map do |id, content|
+            attrs.merge(message_id: id, body: content)
+          end
+          TelegramReplyReceipts.record(@chat_id, message.message_id, receipts, replace_body: !!live&.message_id)
         else
           ActiveRecord::Base.connection_pool.with_connection { Message.create(**attrs, message_id: sent_id, body: body) }
         end

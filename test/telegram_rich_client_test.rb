@@ -1,5 +1,6 @@
 require_relative 'test_helper'
 require 'json'
+require 'ostruct'
 require 'telegram/bot'
 require_relative '../lib/telegram_rich_client'
 require_relative '../lib/telegram_reply_progress'
@@ -27,6 +28,33 @@ class TelegramRichClientTest < Minitest::Test
     assert_equal 7, body['message_thread_id']
     assert_equal 9, body.dig('reply_parameters', 'message_id')
     refute body['rich_message'].key?('skip_entity_detection')
+  end
+
+  def test_persistent_session_reuses_one_connection_until_closed
+    requests = []
+    connection = OpenStruct.new
+    connection.define_singleton_method(:started?) { !!self.active }
+    connection.define_singleton_method(:start) { self.active = true; self }
+    connection.define_singleton_method(:finish) { self.active = false }
+    connection.define_singleton_method(:request) do |req|
+      requests << req.path.split('/').last
+      OpenStruct.new(body: '{"ok":true,"result":{"message_id":88}}')
+    end
+    constructions = 0
+    build = ->(*) { constructions += 1; connection }
+    rich = TelegramRichClient.new(token: 'T', persistent: true)
+
+    Net::HTTP.stub(:new, build) do
+      rich.send_preview(chat_id: 1, text: 'Привет')
+      rich.edit_preview(chat_id: 1, message_id: 88, text: 'Привет!')
+      rich.edit_rich(chat_id: 1, message_id: 88, markdown: '**Привет!**')
+      assert connection.started?
+      rich.close
+    end
+
+    assert_equal 1, constructions
+    assert_equal %w[sendRichMessage editMessageText editMessageText], requests
+    refute connection.started?
   end
 
   def test_edits_rich_text_by_message_id
@@ -181,6 +209,29 @@ class TelegramReplyProgressTest < Minitest::Test
     end
 
     assert_equal [['sendChatAction', { chat_id: 1, message_thread_id: 8, action: 'typing' }]] * 2, @requests
+  end
+
+  def test_live_private_preview_is_updated_during_the_turn_without_replaying_final_text
+    progress = build_progress(private_chat: true)
+    @api.stub(:connection, @transport) do
+      progress.track do
+        progress.preview_answer('Это первые')
+        progress.call
+        assert_equal ['', 'Это первые'], @requests.map { |_, payload| payload[:text] }
+        progress.preview_answer('Это первые слова ||секрет||')
+        @now += 0.5
+        progress.call
+        assert_equal 2, @requests.size
+        @now += 0.5
+        progress.call
+        assert_equal ['', 'Это первые', 'Это первые слова'], @requests.map { |_, payload| payload[:text] }
+      end
+    end
+
+    assert_equal [57, 57, 57], @requests.map { |_, payload| payload[:draft_id] }
+    TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
+      assert progress.enqueue('Это уже проверенный ответ.') { |frames| assert_empty frames }
+    end
   end
 
   def test_typing_timeout_allows_the_next_heartbeat

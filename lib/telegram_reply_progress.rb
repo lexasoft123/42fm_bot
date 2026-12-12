@@ -1,6 +1,7 @@
 require 'timeout'
 require 'concurrent-ruby'
 require_relative 'telegram_rich_client'
+require_relative 'telegram_live_reply'
 
 # Shows Telegram progress during generation and schedules
 # the reveal of the finalized reply off the update listener.
@@ -8,7 +9,7 @@ class TelegramReplyProgress
   TELEGRAM_TIMEOUT = 1
   TYPING_INTERVAL = 3.5
   THINKING_DRAFT_INTERVAL = 20 # Telegram drafts expire after 30 seconds.
-  HEARTBEAT_TICK = 1
+  HEARTBEAT_TICK = 0.25
   FRAME_INTERVAL = 0.4
   FINAL_DRAFT_DWELL = 0.8
   MAX_DRAFT_SECONDS = 4.5
@@ -65,17 +66,37 @@ class TelegramReplyProgress
     @private_chat = private_chat
     @clock = clock || -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
     @progress_lock = Mutex.new
+    @live_reply = TelegramLiveReply.new(api: api, target: @target, origin: message_id, clock: @clock,
+                                        send_draft: ->(text) { send_draft(:send_message_draft, text: text) })
   end
+
+  attr_reader :live_reply
 
   def track
     call(:thinking)
     heartbeat = Concurrent::TimerTask.new(execution_interval: HEARTBEAT_TICK) { call }
     heartbeat.execute
-    yield
+    result = yield
+    completed = true
+    result
   ensure
     heartbeat&.shutdown
     # Finish any generation status update before the answer draft starts.
     @progress_lock.synchronize { @finished = true }
+    if !completed
+      @live_reply.abandon
+    elsif !@live_reply.published?
+      @live_reply.close
+    end
+  end
+
+  def preview_answer(text)
+    if text
+      boundary = [protected_content_offset(text), text.index('<')].compact.min
+      text = text[0...boundary] if boundary
+      text = limit_draft_units(text)
+    end
+    @live_reply.offer(text)
   end
 
   def call(phase = nil)
@@ -85,8 +106,13 @@ class TelegramReplyProgress
     begin
       return if @finished
 
-      # Let an earlier reply finish animating before showing a new draft.
-      can_draft = draft_available? && !IN_FLIGHT.key?(@target.fetch(:chat_id))
+      # Let an earlier reply finish animating before showing a new preview.
+      busy = IN_FLIGHT.key?(@target.fetch(:chat_id))
+      can_draft = draft_available? && !busy
+      rich = !busy && rich_preview_enabled?
+      if can_draft || rich
+        return if phase ? @live_reply.preview_pending? : @live_reply.flush(drafts: can_draft, rich: rich)
+      end
       status = @tool_status if can_draft && @api.respond_to?(:send_rich_message_draft)
       status_changed = status != @last_tool_status
       now = @clock.call
@@ -112,8 +138,8 @@ class TelegramReplyProgress
     return false unless @message_id.is_a?(Integer) && @message_id.positive?
 
     chat_id = @target.fetch(:chat_id)
-    frames = render_frames(reply)
-    if frames.empty?
+    frames = @live_reply.published? ? [] : render_frames(reply)
+    if frames.empty? && !@live_reply.published?
       LOGGER.debug "[chat=#{chat_id}] Telegram reply preview skipped: no eligible prefix"
       return false
     end
@@ -165,6 +191,27 @@ class TelegramReplyProgress
   end
 
   private
+
+  def rich_preview_enabled?
+    return false unless Settings.respond_to?(:telegram)
+
+    settings = Settings.telegram
+    settings['rich_messages'] && !settings['token'].to_s.empty?
+  end
+
+  def limit_draft_units(text)
+    return text if text.encode(Encoding::UTF_16LE).bytesize <= MAX_DRAFT_UNITS * 2
+
+    visible = +''
+    units = 0
+    text.each_grapheme_cluster do |cluster|
+      units += cluster.encode(Encoding::UTF_16LE).bytesize / 2
+      break if units > MAX_DRAFT_UNITS
+
+      visible << cluster
+    end
+    visible
+  end
 
   def draft_available?
     @private_chat && @message_id.is_a?(Integer) && @message_id.positive? && @api.respond_to?(:send_message_draft)

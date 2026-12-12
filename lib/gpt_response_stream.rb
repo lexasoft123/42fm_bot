@@ -5,9 +5,10 @@ require 'json'
 class GptResponseStream
   class Invalid < StandardError; end
 
-  def initialize(anthropic:, progress:)
+  def initialize(anthropic:, progress:, &answer_preview)
     @anthropic = anthropic
     @progress = progress
+    @answer_preview = answer_preview
     @phase = :thinking
     @buffer = ''.b
     @data = []
@@ -20,6 +21,7 @@ class GptResponseStream
   end
 
   def feed(fragment)
+    @preview_changed = false
     @buffer << fragment.to_s.b
     while (newline = @buffer.index("\n"))
       line = @buffer.slice!(0..newline).chomp
@@ -31,6 +33,7 @@ class GptResponseStream
       end
     end
     @progress.call(@phase) unless @done
+    @answer_preview.call(preview_text) if @answer_preview && @preview_changed
   end
 
   def result
@@ -86,6 +89,8 @@ class GptResponseStream
     %w[content reasoning_content refusal].each do |key|
       append(@message, key, delta[key]) if delta[key].is_a?(String)
     end
+    @preview_changed ||= delta['content'].to_s != '' || delta['refusal'].to_s != '' || Array(delta['tool_calls']).any?
+    @preview_changed ||= %w[content_filter content_policy_violation refusal tool_calls function_call].include?(@finish_reason)
     @phase = :answer unless delta['content'].to_s.empty?
     @phase = :thinking unless delta['reasoning_content'].to_s.empty?
     (delta['tool_calls'] || []).each do |fragment|
@@ -111,6 +116,7 @@ class GptResponseStream
       raise Invalid, 'duplicate block' if @blocks[index]
 
       @blocks[index] = event.fetch('content_block').dup
+      @preview_changed ||= %w[text tool_use].include?(@blocks[index]['type'])
       @open_blocks[index] = +''
     when 'content_block_delta'
       index = index_for(event)
@@ -130,6 +136,7 @@ class GptResponseStream
       end
     when 'message_delta'
       @response.merge!(event.fetch('delta'))
+      @preview_changed ||= %w[refusal tool_use].include?(@response['stop_reason'])
       (@response['usage'] ||= {}).merge!(event['usage']) if event['usage']
     when 'message_stop'
       @done = true
@@ -142,6 +149,7 @@ class GptResponseStream
     case delta['type']
     when 'text_delta'
       append(block, 'text', delta['text'])
+      @preview_changed = true
       @phase = :answer
     when 'thinking_delta'
       append(block, 'thinking', delta['thinking'])
@@ -150,6 +158,20 @@ class GptResponseStream
       append(block, 'signature', delta['signature'])
     when 'input_json_delta'
       input << delta.fetch('partial_json')
+    end
+  end
+
+  def preview_text
+    if @anthropic
+      return if %w[refusal tool_use].include?(@response['stop_reason'])
+      return unless @blocks.values.all? { |block| %w[text thinking redacted_thinking].include?(block['type']) }
+
+      @blocks.sort.filter_map { |_, block| block['text'] if block['type'] == 'text' }.join("\n")
+    else
+      return unless @tools.empty? && @message['refusal'].to_s.empty?
+      return if %w[content_filter content_policy_violation refusal tool_calls function_call].include?(@finish_reason)
+
+      @message['content']&.dup
     end
   end
 

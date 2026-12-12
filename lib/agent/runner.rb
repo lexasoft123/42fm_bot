@@ -305,7 +305,7 @@ module Agent
       MAX_ITERATIONS.times do |i|
         @turn_iterations = i + 1
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        raw = request_model(messages, system_prompt, tools)
+        raw = request_model(messages, system_prompt, tools, live_answer: true)
         unless raw
           return '' unless @user_initiated
           if queued_search_enabled? && compound_photo_search_edit?
@@ -772,11 +772,33 @@ module Agent
                     system_prompt: system_prompt, report_errors: @report_errors)
     end
 
-    def request_model(messages, system_prompt, tools)
+    def request_model(messages, system_prompt, tools, live_answer: false)
       gpt = new_gpt(messages, system_prompt)
       return gpt.call_raw(tools: tools) unless @progress
+      return gpt.call_raw(tools: tools, progress: @progress) unless @progress.respond_to?(:preview_answer)
 
-      gpt.call_raw(tools: tools, progress: @progress)
+      @progress.preview_answer(nil)
+      return gpt.call_raw(tools: tools, progress: @progress) unless live_answer && live_answer_allowed?
+
+      gpt.call_raw(tools: tools, progress: @progress) do |text|
+        @progress.preview_answer(safe_live_answer(text))
+      end
+    end
+
+    def live_answer_allowed?
+      @user_initiated && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
+        !factual_search_required? && !medical_factual_request? && !exact_quote_request? &&
+        !attribution_request?(@text) && !proof_followup? && !private_proof_followup? &&
+        !task_status_request_args && !operational_followup_request? && !image_request_unanswered? &&
+        !photo_lookup_requested? && !image_content_question? && !@last_action_payload
+    end
+
+    def safe_live_answer(text)
+      return if text.to_s.strip.empty? || text.lstrip.start_with?('{', '[')
+      return if text.match?(/\A\s*\x60{3}\s*(?:json|xml)\b/i)
+      return if integrity_violation?(text) || sanitize_telegram_identity_links(text) != text
+
+      text
     end
 
     # Render prompt template, split on CACHE_BREAK_MARKER, return [system_prompt, user_content].

@@ -15,11 +15,35 @@ module TelegramReplyReceipts
   end
 
   def pending?(chat, origin)
-    origin.is_a?(Integer) && File.file?(path(chat, origin))
+    origin.is_a?(Integer) && (File.file?(path(chat, origin)) || File.file?(preview_path(chat, origin)))
   end
 
-  def record(chat, origin, rows)
+  def record(chat, origin, rows, replace_body: false)
+    rows = rows.map { |attrs| attrs.merge(replace_body: true) } if replace_body
     write(path(chat, origin), rows)
+  end
+
+  def record_preview(chat, origin, attrs)
+    write(preview_path(chat, origin), [attrs], flush: false)
+  end
+
+  def preview_path(chat, origin)
+    File.join(directory, "#{Integer(chat)}-#{Integer(origin)}-preview.json")
+  end
+
+  def discard_preview(chat, origin, message_id)
+    path = preview_path(chat, origin)
+    begin
+      File.open(path) do |io|
+        io.flock(File::LOCK_EX)
+        File.unlink(path) if File.exist?(path)
+      end
+    rescue Errno::ENOENT
+      # The pending receipt may already have been written to history.
+    end
+    ActiveRecord::Base.connection_pool.with_connection do
+      Message.where(chat_id: chat, message_id: message_id, reply_to_message_id: origin, role: 'bot').delete_all
+    end
   end
 
   def record_job_status(task_id, attrs, version)
@@ -34,7 +58,7 @@ module TelegramReplyReceipts
     File.join(directory, "job-#{Integer(task_id)}.json")
   end
 
-  def write(file, rows)
+  def write(file, rows, flush: true)
     directory = File.dirname(file)
     FileUtils.mkdir_p(directory, mode: 0o700)
     Tempfile.create('.pending-', directory) do |tmp|
@@ -42,7 +66,7 @@ module TelegramReplyReceipts
       tmp.fsync
       File.rename(tmp.path, file)
     end
-    flush(file)
+    flush(file) if flush
   end
 
   def flush_pending
@@ -59,7 +83,9 @@ module TelegramReplyReceipts
         Message.transaction do
           rows.each do |attrs|
             status = attrs.delete('job_status')
-            Message.find_or_create_by!(attrs.slice('chat_id', 'message_id')) { |row| row.assign_attributes(attrs) }
+            replace_body = attrs.delete('replace_body')
+            message = Message.find_or_create_by!(attrs.slice('chat_id', 'message_id')) { |row| row.assign_attributes(attrs) }
+            message.update!(body: attrs.fetch('body')) if replace_body && message.body != attrs.fetch('body')
             if status
               BackgroundTask.where(id: status.fetch('task_id'), chat_id: attrs.fetch('chat_id'),
                                    task_type: 'image_generate', telegram_status_message_id: -1)

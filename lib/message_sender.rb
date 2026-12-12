@@ -52,9 +52,21 @@ class MessageSender
 
     logger.debug "#{self.class.name}#send: '#{text.slice(0, 80)}' to #{chat.title} took=#{took_ms}ms"
     first_id
+  ensure
+    @rich_client.close if @rich_client.respond_to?(:close)
   end
 
   def send_animated(progress, frames)
+    live = progress.live_reply if progress.respond_to?(:live_reply)
+    if live&.published?
+      @delivery_error = live.delivery_error
+      return if @delivery_error
+      return send unless live.message_id
+
+      @rich_client = live.rich_client
+      @delivered_text = live.last_text.to_s.empty? ? '…' : live.last_text
+      return finalize_preview(live.message_id, progress)
+    end
     return send if progress.reveal_draft(text, frames)
     return send unless rich_enabled?
 
@@ -70,9 +82,17 @@ class MessageSender
     end
 
     @delivered_text = frames.first
+    finalize_preview(sent_id, progress, frames.drop(1))
+  ensure
+    @rich_client.close if @rich_client.respond_to?(:close)
+  end
+
+  def finalize_preview(sent_id, progress, frames = nil)
     begin
-      rate_limit = reveal_intermediate_frames(sent_id, progress, frames.drop(1))
-      rate_limit ? wait_for_edit_limit(progress, rate_limit) : progress.pause
+      if frames
+        rate_limit = reveal_intermediate_frames(sent_id, progress, frames)
+        rate_limit ? wait_for_edit_limit(progress, rate_limit) : progress.pause
+      end
       edit_final_reply(sent_id, progress)
       @delivered_text = text
     rescue TelegramRichClient::Uneditable => e
@@ -88,6 +108,7 @@ class MessageSender
     end
     sent_id
   end
+  private :finalize_preview
 
   def send_sticker
     bot.api.sendChatAction(chat_id: chat.id, action: 'typing')
@@ -207,7 +228,7 @@ class MessageSender
   end
 
   def rich_client
-    @rich_client ||= TelegramRichClient.new(token: Settings.telegram['token'])
+    @rich_client ||= TelegramRichClient.new(token: Settings.telegram['token'], persistent: true)
   end
 
   # Common chat_id (+ optional forum thread) params for media sends, merged

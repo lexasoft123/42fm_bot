@@ -1226,6 +1226,50 @@ class GptHelpersWrapperTest < BotTest
     assert_equal [4242], Message.where(role: 'bot').pluck(:message_id)
   end
 
+  def test_live_group_preview_is_finalized_in_place_even_after_its_receipt_was_flushed
+    requests = []
+    api = Object.new
+    api.define_singleton_method(:send_chat_action) { |**| true }
+    client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
+      requests << [url.split('/').last, JSON.parse(body)]
+      '{"ok":true,"result":{"message_id":4242}}'
+    })
+    responder = deliver_responder(api: api, thread_id: 99)
+    now = 0
+    progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99, clock: -> { now })
+    answer = '**Проверенный ответ.**'
+
+    Dir.mktmpdir do |dir|
+      TelegramReplyReceipts.stub(:directory, dir) do
+        Settings.stub(:telegram, Settings.telegram.merge('rich_messages' => true)) do
+          TelegramRichClient.stub(:new, client) do
+            progress.track do
+              progress.preview_answer('Ответ ещё')
+              progress.call
+              assert_equal %w[sendRichMessage], requests.map(&:first)
+              assert TelegramReplyReceipts.pending?(100, 7)
+              TelegramReplyReceipts.flush_pending
+              assert_equal 'Ответ ещё', Message.find_by!(message_id: 4242).body
+              now += 1
+              progress.preview_answer('Ответ ещё набирается')
+              progress.call
+              assert_equal %w[sendRichMessage editMessageText], requests.map(&:first)
+            end
+            TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
+              responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
+            end
+          end
+        end
+      end
+    end
+
+    assert_equal %w[sendRichMessage editMessageText editMessageText], requests.map(&:first)
+    assert_equal [4242, 4242], requests.drop(1).map { |_, payload| payload['message_id'] }
+    assert_equal [7, 99], [requests.first.last.dig('reply_parameters', 'message_id'), requests.first.last['message_thread_id']]
+    assert_equal answer, Message.find_by!(message_id: 4242).body
+    assert_equal 1, Message.where(role: 'bot').count
+  end
+
   # Blank/whitespace text neither sends nor persists (prevents the Telegram
   # "message text is empty" 400 from blank agent responses).
   def test_deliver_blank_text_sends_and_persists_nothing

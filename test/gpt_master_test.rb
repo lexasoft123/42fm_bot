@@ -79,6 +79,26 @@ module HTTPartyStub
 end
 
 class GptMasterStreamTest < BotTest
+  def test_live_preview_contains_only_answer_text_and_stops_when_a_tool_appears
+    events = [
+      { choices: [{ index: 0, delta: { reasoning_content: 'private' } }] },
+      { choices: [{ index: 0, delta: { content: 'Первые слова' } }] },
+      { choices: [{ index: 0, delta: { content: ' ответа' } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [
+        { index: 0, id: 'tool-1', function: { name: 'weather', arguments: '{"city":"Riga"}' } }
+      ] }, finish_reason: 'tool_calls' }] },
+      '[DONE]'
+    ]
+    previews = []
+
+    streamed_post(events) do
+      final = master('openai').call_raw(progress: ->(_phase) {}, &previews.method(:<<))
+      assert_equal 'weather', final.dig('choices', 0, 'message', 'tool_calls', 0, 'function', 'name')
+    end
+
+    assert_equal [nil, 'Первые слова', 'Первые слова ответа', nil], previews
+  end
+
   def test_openai_stream_reconstructs_text_reasoning_tools_and_usage
     events = [
       { choices: [{ index: 0, delta: { reasoning_content: 'внутренний текст' } }] },

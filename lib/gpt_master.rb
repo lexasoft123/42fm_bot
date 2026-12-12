@@ -56,7 +56,7 @@ class GptMaster
     complete_text(structured: true)
   end
 
-  def call_raw(tools: [], progress: nil)
+  def call_raw(tools: [], progress: nil, &answer_preview)
     body = build_body
     body[:tools] = attach_tool_cache_control(tools)
     if progress
@@ -70,7 +70,7 @@ class GptMaster
     loop do
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       response, streamed = if progress
-        post_streamed_request(body, progress)
+        post_streamed_request(body, progress, &answer_preview)
       else
         [post_request(body), nil]
       end
@@ -218,13 +218,14 @@ class GptMaster
     @timeout || consume ? Timeout.timeout(timeout) { request.call } : request.call
   end
 
-  def post_streamed_request(body, progress)
+  def post_streamed_request(body, progress, &answer_preview)
+    answer_preview&.call(nil)
     progress.call(:thinking)
     stream = nil
     response = post_request(body) do |fragment|
       next unless fragment.code == 200 && fragment.http_response.content_type == 'text/event-stream'
 
-      stream ||= GptResponseStream.new(anthropic: anthropic?, progress: progress)
+      stream ||= GptResponseStream.new(anthropic: anthropic?, progress: progress, &answer_preview)
       stream.feed(fragment)
     end
     [response, stream&.result]

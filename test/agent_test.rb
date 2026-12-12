@@ -328,6 +328,38 @@ class RunnerTest < BotTest
   end
 
   # API returns text-only response — Runner returns it directly
+  def test_live_answer_callback_filters_unverified_claims_and_internal_markup
+    previews = []
+    progress = Object.new
+    progress.define_singleton_method(:preview_answer) { |text| previews << text }
+    gpt = Object.new
+    gpt.define_singleton_method(:call_raw) do |tools:, progress:, &preview|
+      preview.call('Жил-был рыжий кот.') if preview
+      preview.call('Задача #999 поставлена в очередь.') if preview
+      preview.call('<think>Скрытый текст') if preview
+      { 'complete' => true }
+    end
+    runner = build_runner(text: 'Придумай сказку про кота', user: @user, progress: progress)
+    runner.stub(:new_gpt, gpt) do
+      assert_equal({ 'complete' => true }, runner.send(:request_model, [], '', [], live_answer: true))
+    end
+    assert_equal [nil, 'Жил-был рыжий кот.', nil, nil], previews
+  end
+
+  def test_proof_followup_does_not_preview_unverified_answer
+    previews = []
+    progress = Object.new
+    progress.define_singleton_method(:preview_answer) { |text| previews << text }
+    gpt = Object.new
+    gpt.define_singleton_method(:call_raw) do |tools:, progress:, &preview|
+      preview.call('Это утверждение ещё не проверено.') if preview
+      { 'complete' => true }
+    end
+    runner = build_runner(text: 'Пруфани', user: @user, progress: progress)
+    runner.stub(:new_gpt, gpt) { runner.send(:request_model, [], '', [], live_answer: true) }
+    assert_equal [nil], previews
+  end
+
   def test_general_reply_instructions_apply_with_or_without_hindsight_enrollment
     stub_settings!(knowledge: { 'hindsight_chat_id' => 100 })
     Settings.chat_gpt['agent_prompt'] = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__)).dig('chat_gpt', 'agent_prompt')
