@@ -73,8 +73,9 @@ module HindsightMemory
       task = scope.create!(max_attempts: 24, delivery_status: 'pending', params: {
         mode: mode, origin: origin, question: question, ticket: SecureRandom.hex(16),
         context_refs: mode == 'recall' ? context_refs(ctx[:image_prompt_knowledge], ctx[:chat_id]) : [],
+        recall_subject: (ctx[:recall_subject].presence if mode == 'recall'),
         forum_thread_id: ctx[:forum_thread_id]
-      }.to_json)
+      }.compact.to_json)
     end
     Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: task.id,
       task_type: task.task_type, phase: 'queued', delivery: 'pending',

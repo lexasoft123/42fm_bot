@@ -36,6 +36,7 @@ module Agent
     end
 
     def run = 'ok'
+    def deferred_recall_receipt = nil
   end
 end
 
@@ -159,8 +160,16 @@ class GptChatExecuteTest < BotTest
     answer = 'Да. Слово «топот» одинаково читается в обе стороны.'
     runner = Object.new
     runner.define_singleton_method(:run) { answer }
+    runner.define_singleton_method(:deferred_recall_receipt) { nil }
     Agent::Runner.stub(:new, runner) do
       assert_equal answer, command('бот «Топот» — это палиндром?', type: 'supergroup').execute.payload
+    end
+  end
+
+  def test_queued_recall_leaves_delivery_to_the_worker
+    runner = Struct.new(:run, :deferred_recall_receipt).new('Ищу.', 'Ищу.')
+    Agent::Runner.stub(:new, runner) do
+      assert_equal :none, command('бот Кто тогда вёл эфир?').execute.type
     end
   end
 

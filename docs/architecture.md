@@ -335,6 +335,8 @@ Build-time hardening: rows whose embedding length differs from the chat's modal 
 
 The optional Hindsight recall and reflect tools enqueue user-initiated requests for a single enrolled chat. A private worker reads its queue and returns source IDs that the bot checks against live SQLite facts before replying in the original topic. The existing knowledge write path owns retention. Enrollment uses the configured Hindsight chat ID and the private worker exchange directory. Each delivered answer records the original question as its reply target in SQLite, including when persistence resumes from a Telegram receipt.
 
+For ordinary Telegram chat, a successful standalone Recall request sends its answer from the worker in reply to the original message. The bot suppresses the intermediate queue receipt for this path. Reflect and requests that combine memory with a separate action keep their normal feedback. When Recall is used on a reply, the selected quote or a bounded excerpt from the same-topic reply target disambiguates the search and answer. Live SQLite facts still supply the evidence. The optional draft check gets the question and its scoped reply target and has a three-second deadline. It requests more evidence only for a missing or contradicted detail about chat history.
+
 
 ### KnowledgeBase — `lib/knowledge_base.rb`
 Semantic RAG store:

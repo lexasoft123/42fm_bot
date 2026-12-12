@@ -82,7 +82,7 @@ module Commands
       end
       lookup = knowledge_query(text, reply_source) unless local_lookup
 
-      reply = Agent::Runner.new(
+      runner = Agent::Runner.new(
         text: text, original_request_text: original, context: history,
         knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup) : ''),
         local_chat_lookup: !local_lookup.nil?,
@@ -94,7 +94,10 @@ module Commands
         message_id: message.message_id,
         forum_thread_id: thread_id, forum_chat: forum_chat,
         private_chat: message.chat&.type == 'private'
-      ).run
+      )
+      reply = runner.run
+      return CommandResult.none if runner.deferred_recall_receipt && reply == runner.deferred_recall_receipt
+
       CommandResult.text(reply, reply_to_message_id: message.message_id)
     end
 

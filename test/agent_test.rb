@@ -346,10 +346,10 @@ class RunnerTest < BotTest
   end
 
   def test_initial_memory_abstention_gets_one_unforced_retry
-    FakeGptMaster.enqueue(anthropic_text('Не помню.'), anthropic_text('Не знаю.'))
+    FakeGptMaster.enqueue(anthropic_text('Не помню.'), 'GAP', anthropic_text('Не знаю.'))
     runner = build_runner(text: 'Кто предложил песню в чате?', user: @user, knowledge: '[{"fact":"Слушали радио"}]')
     HindsightMemory.stub(:enabled?, true) { assert_equal 'Не знаю.', runner.run }
-    assert_equal 2, runner.last_turn_metrics[:llm_calls]
+    assert_equal 3, runner.last_turn_metrics[:llm_calls]
     assert_equal 0, runner.last_turn_metrics[:tool_calls]
   end
 
@@ -359,6 +359,41 @@ class RunnerTest < BotTest
     HindsightMemory.stub(:enabled?, true) { assert_equal 'В переписке указан Антон.', runner.run }
     assert_equal 3, runner.last_turn_metrics[:llm_calls]
     assert_equal 0, runner.last_turn_metrics[:tool_calls]
+  end
+
+  def test_conversational_reply_with_injected_facts_keeps_its_direct_answer
+    answer = 'Да, можно перенести встречу.'
+    FakeGptMaster.enqueue(anthropic_text(answer), 'OK')
+    r = build_runner(text: 'А если просто перенести?', user: @user, reply_to_message_id: 7,
+      context: [{ 'id' => 7, 'role' => 'bot', 'msg' => 'Обсудим варианты встречи.' }].to_json,
+      knowledge: '[{"fact":"Ведущая — Лада"}]')
+    HindsightMemory.stub(:enabled?, true) { assert_equal answer, r.run }
+    assert_equal 2, r.last_turn_metrics[:llm_calls]
+    assert_equal 0, r.last_turn_metrics[:tool_calls]
+  end
+
+  def test_implicit_chat_memory_reply_can_still_escalate_to_recall
+    Agent::ToolRegistry.register(name: 'hindsight_recall', description: 'test', handler: ->(_args, ctx) {
+      assert_equal 'Вспоминали прошлый эфир.', ctx[:recall_subject]
+      Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 7,
+        task_type: 'hindsight_memory', delivery: 'pending', user_text: 'Ищу.')
+    })
+    FakeGptMaster.enqueue(anthropic_text('Это Антон.'), 'GAP', anthropic_tool_call('hindsight_recall', {}))
+    r = build_runner(text: 'А кто тогда вёл эфир?', user: @user, reply_to_message_id: 7,
+      context: [{ 'id' => 7, 'role' => 'bot', 'msg' => 'Вспоминали прошлый эфир.' }].to_json,
+      knowledge: '[{"fact":"Ведущая — Лада"}]')
+    HindsightMemory.stub(:enabled?, true) { assert_equal 'Ищу.', r.run }
+    review = FakeGptMaster.calls.find { |call| call[:method] == :call }
+    assert_equal 'Вспоминали прошлый эфир.', JSON.parse(review.fetch(:messages).first[:content]).fetch('reply_target').fetch('msg')
+    assert_equal 1, r.last_turn_metrics[:tool_calls]
+  end
+
+  def test_memory_review_can_complete_an_answer_using_already_supplied_facts
+    facts = [{ fact: 'Эфир вела Лада.' }, { fact: 'В гостях был Лев.' }]
+    FakeGptMaster.enqueue(anthropic_text('Вела Лада.'), 'GAP', anthropic_text('Вела Лада, в гостях был Лев.'))
+    r = build_runner(text: 'Кто вёл эфир и кто был гостем?', user: @user, knowledge: facts.to_json)
+    HindsightMemory.stub(:enabled?, true) { assert_equal 'Вела Лада, в гостях был Лев.', r.run }
+    assert_equal 0, r.last_turn_metrics[:tool_calls]
   end
 
   def test_optional_memory_review_transport_failure_preserves_the_answer
@@ -376,6 +411,7 @@ class RunnerTest < BotTest
     FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', {}), anthropic_text('Наверное, это Мира.'))
     runner = build_runner(text: 'Кто предложил песню в чате?', user: @user)
     HindsightMemory.stub(:enabled?, true) { assert_equal receipt, runner.run }
+    assert_equal receipt, runner.deferred_recall_receipt
     assert_equal 1, runner.last_turn_metrics[:llm_calls]
   end
 
