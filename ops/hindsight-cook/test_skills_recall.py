@@ -52,6 +52,20 @@ class RecallShortlistTest(unittest.TestCase):
             self.assertEqual(targeted["answer"],result["answer"])
             profile.assert_called_once()
 
+    def test_profile_evidence_includes_older_topics_beyond_ranked_matches(self):
+        rows = [{"id":i,"topic":"спор" if i>40 else f"проект {i}"} for i in reversed(range(1,51))]
+        evidence = skills.profile_evidence(rows, [(row["id"], "digest") for row in rows[:12]])
+        keys = [row["id"] for row in evidence]
+        self.assertIn(1,keys)
+        self.assertIn(40,keys)
+        self.assertEqual(len(keys),len(set(keys)))
+        self.assertEqual(24,len(keys))
+
+    def test_profile_keeps_lower_ranked_matches_if_topics_repeat(self):
+        rows = [{"id":i, "topic":"эфир"} for i in range(12)]
+        refs = [(row["id"], "digest") for row in rows]
+        self.assertEqual(rows, skills.profile_evidence(rows, refs))
+
     def test_profile_keeps_only_individually_supported_claims_and_citations(self):
         rows = [{"id":1,"topic":"эфир","content":"Лада вела эфир."},
                 {"id":2,"topic":"сцена","content":"Илья играл на сцене."}]
@@ -59,7 +73,7 @@ class RecallShortlistTest(unittest.TestCase):
             {"id":1,"text":"Лада вела эфир.","quote":"Лада вела эфир"},
             {"id":2,"text":"Лада играла на сцене.","quote":"Илья играл на сцене"},
             {"id":1,"text":"Лада живёт в Омске.","quote":"живёт в Омске"}]}, {"supported":[1]}])
-        result = skills.supported_profile("Что известно о Ладе?", "черновик", rows, infer)
+        result = skills.supported_profile("Что известно о Ладе?", rows, infer)
         self.assertEqual("Лада вела эфир.", result["answer"])
         self.assertEqual([1], [r[0] for r in result["sources"]])
         self.assertEqual(2, len(infer.call_args.args[1]["claims"]))
