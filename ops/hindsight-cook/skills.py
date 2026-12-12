@@ -12,6 +12,7 @@ import grounded_recall
 from mirror import API, FACT_FIELDS, bank, document
 
 EXCHANGE = Path("/exchange")
+RECALL_CANDIDATE_LIMIT = 8
 
 
 def source(db, chat, item):
@@ -71,7 +72,7 @@ def lookup(db, api, chat, name, p):
             return {"status": "ok", "chat_id": chat, "sources": []}
         if ref and ref not in response["sources"]:
             response["sources"].append(ref)
-        if p["mode"] == "recall" and len(response["sources"]) == 5:
+        if p["mode"] == "recall" and len(response["sources"]) == RECALL_CANDIDATE_LIMIT:
             break
     if p["mode"] == "reflect" and response["sources"] and not grounded_recall.ALIAS.search(question):
         facts = []
