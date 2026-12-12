@@ -101,19 +101,27 @@ class TelegramReplyProgress
   def enqueue(reply)
     return false unless @message_id.is_a?(Integer) && @message_id.positive?
 
-    frames = render_frames(reply)
-    return false if frames.empty?
-
     chat_id = @target.fetch(:chat_id)
-    return false unless IN_FLIGHT.put_if_absent(chat_id, @message_id).nil?
+    frames = render_frames(reply)
+    if frames.empty?
+      LOGGER.debug "[chat=#{chat_id}] Telegram reply preview skipped: no eligible prefix"
+      return false
+    end
+
+    unless IN_FLIGHT.put_if_absent(chat_id, @message_id).nil?
+      LOGGER.debug "[chat=#{chat_id}] Telegram reply preview skipped: chat already animating"
+      return false
+    end
 
     DELIVERY_POOL.post do
+      LOGGER.debug "[chat=#{chat_id}] Telegram reply preview started: #{frames.size} prefixes"
       yield frames
     ensure
       IN_FLIGHT.delete(chat_id)
     end
   rescue Concurrent::RejectedExecutionError
     IN_FLIGHT.delete(chat_id)
+    LOGGER.debug "[chat=#{chat_id}] Telegram reply preview skipped: workers busy"
     false
   end
 
@@ -129,19 +137,20 @@ class TelegramReplyProgress
 
     previews = protected_content_offset(reply) ? frames : frames + [reply]
     deadline = @clock.call + MAX_DRAFT_SECONDS
-    visible = false
+    acknowledged = 0
     previews.each_with_index do |preview, index|
       break if @clock.call >= deadline
 
       break unless send_draft(:send_message_draft, text: preview)
 
-      visible = true
+      acknowledged += 1
       pause(index == previews.length - 1 ? FINAL_DRAFT_DWELL : FRAME_INTERVAL)
     end
-    visible
+    LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram reply draft acknowledged: #{acknowledged}/#{previews.size}"
+    acknowledged.positive?
   rescue StandardError => e
     LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram draft failed: #{e.class}"
-    visible == true
+    acknowledged.to_i.positive?
   end
 
   private

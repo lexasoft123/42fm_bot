@@ -100,6 +100,21 @@ class MessageSenderRichTest < Minitest::Test
     assert_empty sent_messages
   end
 
+  def test_invalid_intermediate_formatting_does_not_skip_the_next_preview
+    rich = FakeRich.new(result: { 'message_id' => 777 })
+    rich.define_singleton_method(:edit_rich) do |**params|
+      super(**params)
+      raise TelegramRichClient::FormattingRejected if edits.one?
+      true
+    end
+
+    message_sender = sender(rich: rich, text: 'Полный ответ.')
+    assert_equal 777, message_sender.send_animated(NoPause.new(0), ['Пол', 'Полный', 'Полный от'])
+    assert_equal [777, 777, 777], rich.edits.map { |edit| edit.fetch(:message_id) }
+    assert_equal ['Полный', 'Полный от', 'Полный ответ.'], rich.edits.map { |edit| edit.fetch(:markdown) }
+    assert_nil message_sender.delivery_error
+  end
+
   def test_final_formatting_failure_recovers_on_the_original_message_without_exposing_spoilers
     requests = []
     rich = TelegramRichClient.new(token: 'T', http_post: lambda do |url, json|

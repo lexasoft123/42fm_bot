@@ -60,7 +60,10 @@ class MessageSender
 
     @delivery_error = nil
     sent_id = try_rich_send(frames.first)
-    return send if sent_id.nil?
+    if sent_id.nil?
+      logger.debug "[chat=#{chat.id}] Telegram reply preview skipped: first message rejected"
+      return send
+    end
     unless sent_id.is_a?(Integer)
       @delivery_error ||= TelegramRichClient::Ambiguous.new('Telegram reply preview has no message ID')
       return nil
@@ -165,8 +168,13 @@ class MessageSender
       edit_reply(message_id, frame)
       @delivered_text = frame
     rescue TelegramRichClient::RateLimited => e
+      logger.debug "[chat=#{chat.id}] Telegram reply preview edits rate limited"
       return e
-    rescue TelegramRichClient::Error
+    rescue TelegramRichClient::FormattingRejected
+      logger.debug "[chat=#{chat.id}] Telegram rejected formatting in a reply preview"
+      next
+    rescue TelegramRichClient::Error => e
+      logger.debug "[chat=#{chat.id}] Telegram reply preview edits stopped: #{e.class}"
       break
     end
     nil
