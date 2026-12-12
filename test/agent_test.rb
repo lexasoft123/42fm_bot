@@ -931,11 +931,12 @@ class RunnerTest < BotTest
   def test_denied_or_timed_out_search_returns_a_chat_reply
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk })
-    [{ allow: false }, ->(_) { raise Timeout::Error }].each do |decision|
+    [[{ allow: false }, 'Что именно нужно найти?'],
+     [->(_) { raise Timeout::Error }, Agent::ToolAuthorization::TIMEOUT_REPLY]].each do |decision, expected|
       FakeGptMaster.tool_decision = decision
       FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Пушкин', 'media_type' => 'photo' }))
       reply = build_runner(text: 'Найди фото Пушкина', user: @user, message_id: 71).run
-      assert_equal 'Что именно нужно найти?', reply
+      assert_equal expected, reply
       assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
     end
   end
@@ -1595,6 +1596,29 @@ class RunnerTest < BotTest
     refute_includes FakeGptMaster.calls.last[:tools].to_s, 'publish_card'
     build_runner(text: 'Теперь опубликуй.', user: @user).send(:execute_tool,'publish_card',{'title'=>'A'})
     assert_equal 2, checks.size
+  end
+
+  def test_authorization_timeout_reports_that_the_tool_never_started
+    FakeGptMaster.tool_decision = ->(_) { raise Timeout::Error }
+    Agent::ToolRegistry.register(name: 'publish_card', description: 'publish', handler: ->(*) { flunk 'posted' })
+    runner = build_runner(text: 'Опубликуй карточку.', user: @user)
+    FakeGptMaster.enqueue(anthropic_tool_call('publish_card', {}), nil)
+    warnings = []
+    LOGGER.stub(:warn, ->(msg) { warnings << msg }) do
+      assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.run
+    end
+    assert warnings.any? { |msg| msg.include?('Tool authorization timed out: publish_card') }
+  end
+
+  def test_compound_photo_search_reports_authorization_timeout_in_final_reply
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'searched' })
+    FakeGptMaster.tool_decision = ->(_) { raise Timeout::Error }
+    FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'белка', 'media_type' => 'photo' }),
+                          anthropic_text('Уточни, какое фото искать.'))
+    reply = build_runner(text: 'Найди фото белки и добавь шляпу', user: @user, message_id: 75).run
+    assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, reply
+    assert_empty BackgroundTask.where(chat_id: 100)
   end
 
   def test_proposal_denial_allows_a_corrected_target

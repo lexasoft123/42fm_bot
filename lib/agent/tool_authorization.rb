@@ -29,11 +29,13 @@ module Agent
       When allowing, return only JSON: {"allow":true,"source":null,"single_result":true,"multiple_instances":false,"omit_flags":[]}.
     TEXT
     DENIAL = 'Вызов остановлен до запуска инструмента. Провайдер не вызывался. Ответь на вопрос пользователя; если для действия нужно уточнение, задай один короткий вопрос.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :tool_denied)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, false)
-    DENIED = Decision.new(false, nil, false, false, [].freeze, false)
+    TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil)
+    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal)
 
-    TOOL_DENIED = DENIED.with(tool_denied: true)
+    TOOL_DENIED = DENIED.with(denial_reason: :tool)
+    TIMED_OUT = DENIED.with(denial_reason: :timeout)
 
     module_function
 
@@ -60,8 +62,10 @@ module Agent
           return DENIED unless rows.any? { |r| r['id'] == audio[:message_id] }
         end
       end
-      Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true, flags, false)
-    rescue JSON::ParserError, Timeout::Error, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError
+      Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true, flags, nil)
+    rescue Timeout::Error
+      TIMED_OUT
+    rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError
       DENIED
     end
 

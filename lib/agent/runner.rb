@@ -315,7 +315,7 @@ module Agent
             return finish_queued_search if @queued_search_inputs.any?
           end
           return deterministic_status_fallback || queue_explicit_search || deterministic_action_fallback ||
-            @search_denial_fallback ||
+            @search_denial_fallback || @action_timeout_reply ||
             (factual_search_required? && !search_evidence_complete? ? unverified_search_reply : SAFE_FAILURE_REPLY)
         end
 
@@ -1142,6 +1142,10 @@ module Agent
       decision = authorize_call(tool.name, input, description: tool.description, effect: tool.effect, uses_audio: tool.uses_audio)
       unless decision.allowed
         @route_rejected = true
+        if decision.denial_reason == :timeout
+          @action_timeout_reply = ToolAuthorization::TIMEOUT_REPLY
+          return @action_timeout_reply
+        end
         @offer_song_revision ||= name == 'compose_song' && SongRevision.lookup(@tool_ctx, @text, offer_only: true)
         return ToolAuthorization::DENIAL
       end
@@ -1261,11 +1265,14 @@ module Agent
       previous_seen = @queued_search_tool_seen
       @queued_search_inputs[key] ||= [kind, query]
       @queued_search_tool_seen = true
-      unless authorized_search?(queued_search_arguments)
+      decision = search_authorization(queued_search_arguments)
+      unless decision.allowed
         @search_denial_fallback = @denied_tools.include?('google_search') ? 'Уточни, что хочешь сделать.' : 'Что именно нужно найти?'
+        @search_denial_fallback = ToolAuthorization::TIMEOUT_REPLY if decision.denial_reason == :timeout
         @queued_search_inputs = previous
         @queued_search_tool_seen = previous_seen
         @route_rejected = true
+        return ToolAuthorization::TIMEOUT_REPLY if decision.denial_reason == :timeout
         return ToolAuthorization::DENIAL
       end
       yield if block_given?
@@ -1541,8 +1548,8 @@ module Agent
       { query: query, kind: kind, web_query: web_query, question: search_question, web_question: web_question }.compact
     end
 
-    def authorized_search?(arguments)
-      authorize_call('google_search', arguments, description: 'Queue an external web or media search and deliver its result.').allowed
+    def search_authorization(arguments)
+      authorize_call('google_search', arguments, description: 'Queue an external web or media search and deliver its result.')
     end
 
     def finish_queued_search(local_reply: nil, refinement: false)
@@ -1550,8 +1557,10 @@ module Agent
       args = queued_search_arguments(refinement: refinement)
       dependency_query = search_dependency_query
       web_query = args[:web_query]
-      unless authorized_search?(args)
+      decision = search_authorization(args)
+      unless decision.allowed
         @route_rejected = true
+        return local_reply.presence || ToolAuthorization::TIMEOUT_REPLY if decision.denial_reason == :timeout
         return local_reply.presence || 'Что именно нужно найти?'
       end
       @search_task = with_tool_progress('queue_web_search', queueing: true) do
@@ -1918,9 +1927,14 @@ module Agent
                    optional_flags: flags,
                    uses_audio: uses_audio }
       decision = @tool_decisions[JSON.generate(proposal)] ||= ToolAuthorization.decide(@tool_ctx, @text, proposal) do |payload|
-        Timeout.timeout(10) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
+        begin
+          Timeout.timeout(10) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
+        rescue Timeout::Error
+          alog :warn, "Tool authorization timed out: #{name}"
+          raise
+        end
       end
-      @denied_tools << name if decision.tool_denied
+      @denied_tools << name if decision.denial_reason == :tool
       decision
     end
 
@@ -2329,7 +2343,7 @@ module Agent
     end
 
     def compound_photo_search_reply
-      return 'Пришли фото или уточни, какое изображение искать.' unless @photo_search_attempted
+      return @search_denial_fallback || 'Пришли фото или уточни, какое изображение искать.' unless @photo_search_attempted
       outcome = @photo_search_outcome.to_s
       if outcome.match?(/\[media_delivery\s+status=(?:sent|partial)\b[^\]]*\baccepted_count=[1-9]\d*/i)
         'Фото найдено и отправлено. Ответь на нужное фото и попроси нужную правку.'
