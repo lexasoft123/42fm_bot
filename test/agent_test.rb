@@ -1584,6 +1584,87 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
   end
 
+  def test_tool_wide_denial_skips_rephrased_calls_for_this_turn_only
+    checks = []
+    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; { allow: false, denial_scope: 'tool' } }
+    Agent::ToolRegistry.register(name: 'publish_card', description: 'publish', handler: ->(*) { flunk 'posted' })
+    FakeGptMaster.enqueue(anthropic_tool_call('publish_card', {'title'=>'A'}),
+                          anthropic_tool_call('publish_card', {'title'=>'B'}), anthropic_text('Обсудим идеи.'))
+    assert_equal 'Обсудим идеи.', build_runner(text: 'Какие есть варианты?', user: @user).run
+    assert_equal 1, checks.size
+    refute_includes FakeGptMaster.calls.last[:tools].to_s, 'publish_card'
+    build_runner(text: 'Теперь опубликуй.', user: @user).send(:execute_tool,'publish_card',{'title'=>'A'})
+    assert_equal 2, checks.size
+  end
+
+  def test_proposal_denial_allows_a_corrected_target
+    used = []
+    FakeGptMaster.tool_decision = ->(proposal) {
+      if proposal['arguments']['title'] == 'B'
+        { allow: true, source: nil, omit_flags: [] }
+      else
+        { allow: false, denial_scope: 'proposal' }
+      end
+    }
+    Agent::ToolRegistry.register(name: 'publish_card', description: 'publish', handler: ->(args, _) { used << args['title']; 'done' })
+    runner = build_runner(text: 'Опубликуй B.', user: @user)
+    assert_equal Agent::ToolAuthorization::DENIAL, runner.send(:execute_tool,'publish_card',{'title'=>'A'})
+    runner.send(:execute_tool,'publish_card',{'title'=>'B'})
+    assert_equal ['B'], used
+  end
+
+  def test_denied_queued_search_does_not_suppress_an_authorized_action_in_the_same_batch
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    actions = []
+    Agent::ToolRegistry.register(name: 'publish_card', description: 'publish', handler: ->(*) { actions << 1; 'done' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'synchronous search' })
+    FakeGptMaster.tool_decision = ->(p) {
+      p['name'] == 'google_search' ? {allow: false, denial_scope: 'tool'} : {allow: true, source: nil, omit_flags: []}
+    }
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      {id: 'p', name: 'publish_card', input: {}},
+      {id: 's', name: 'google_search', input: {'query'=>'лишний поиск','media_type'=>'text'}}
+    ]), anthropic_text('Готово.'))
+    build_runner(text: 'Опубликуй карточку.', user: @user, message_id: 810).run
+    assert_equal [1], actions
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_queued_search_accepts_a_corrected_proposal_on_the_next_iteration
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'synchronous search' })
+    FakeGptMaster.tool_decision = ->(p) {
+      if p['arguments']['query'] == 'музей Прадо'
+        {allow: true, source: nil, omit_flags: []}
+      else
+        {allow: false, denial_scope: 'proposal'}
+      end
+    }
+    FakeGptMaster.enqueue(*['музей Орсе','музей Прадо'].map { |q|
+      anthropic_tool_call('google_search',{'query'=>q,'media_type'=>'text'})
+    })
+    build_runner(text: 'Найди музей Прадо', user: @user, message_id: 811).run
+    jobs = BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+    assert_equal 1, jobs.count
+    assert_equal 'музей Прадо', jobs.first.params_hash.fetch('query')
+  end
+
+  def test_rejected_compound_photo_and_factual_text_proposals_leave_budget_for_correction
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'synchronous search' })
+    [
+      ['Найди фото белки и добавь шляпу', 'photo', ['белки', 'белки фото'], 812],
+      ['Когда родился Пушкин?', 'text', ['чужая дата', 'другая дата', 'Пушкин дата рождения'], 813]
+    ].each do |request, type, queries, id|
+      FakeGptMaster.tool_decision = ->(p) {
+        p['arguments']['query'] == queries.last ? {allow: true, source: nil, omit_flags: []} : {allow: false, denial_scope: 'proposal'}
+      }
+      FakeGptMaster.enqueue(*queries.map { |q| anthropic_tool_call('google_search', {'query'=>q,'media_type'=>type}) })
+      build_runner(text: request, user: @user, message_id: id).run
+      assert_equal queries.last, BackgroundTask.where(task_type: WebSearch::TASK_TYPE).order(:id).last&.params_hash&.fetch('query')
+    end
+  end
+
   def test_a_music_reference_does_not_authorize_an_add_vocals_task
     FakeGptMaster.tool_decision = { allow: false }
     Agent::ToolRegistry.register(name: 'add_vocals', description: 'vocals', handler: ->(*_args) { flunk 'unsolicited task' })

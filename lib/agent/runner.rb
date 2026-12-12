@@ -99,6 +99,7 @@ module Agent
       # it would re-trigger image-gen on the very loop built to prevent that.
       @user_initiated = user_initiated
       @tools_enabled = tools_enabled
+      @denied_tools = []
       @excluded_tools = Array(excluded_tools).map(&:to_s)
       prose = status_request_prose(text)
       @direct_answer_requested = user_initiated && prose.match?(/(?:без (?:веб[- ]?)?поиска|не (?:гугли|ищи в интернете)|(?:сам(?:а)? (?:отвечай|ответь)|(?:отвечай|ответь) сам(?:а)?)(?=[.!?,\s]|\z)|without (?:web )?search|don.t search the web)/i)
@@ -305,6 +306,7 @@ module Agent
       MAX_ITERATIONS.times do |i|
         @turn_iterations = i + 1
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        tools = tools.reject { |t| @denied_tools.include?(t[:name] || t.dig(:function, :name)) } unless @denied_tools.empty?
         raw = request_model(messages, system_prompt, tools, live_answer: true)
         unless raw
           return '' unless @user_initiated
@@ -313,6 +315,7 @@ module Agent
             return finish_queued_search if @queued_search_inputs.any?
           end
           return deterministic_status_fallback || queue_explicit_search || deterministic_action_fallback ||
+            @search_denial_fallback ||
             (factual_search_required? && !search_evidence_complete? ? unverified_search_reply : SAFE_FAILURE_REPLY)
         end
 
@@ -501,9 +504,6 @@ module Agent
         alog :info, "iteration #{i + 1} [stop=#{stop} took=#{iter_ms}ms]: #{tool_calls.map { |t| "#{t[:name]}(#{t[:input].to_json})" }.join(', ')}"
         messages << build_assistant_message(raw)
 
-        if search_tool_available? && !local_search_only?
-          @queued_search_tool_seen ||= tool_calls.any? { |tc| tc[:name] == 'google_search' && queued_search_kind(tc[:input]) }
-        end
         memory_reads_only &&= tool_calls.all? { |tc| %w[load_messages knowledge_search hindsight_recall hindsight_reflect].include?(tc[:name]) }
         # Recall receives the original request. A rewritten SQLite query can
         # describe an independent question, even within the same sentence.
@@ -513,6 +513,12 @@ module Agent
             tc[:name] == 'knowledge_search' && tc[:input] == { 'query' => (@tool_ctx[:memory_question] || @text) }
           end
         ordered_calls = duplicate_lookup && tool_calls.first[:name] == 'knowledge_search' ? tool_calls.reverse : tool_calls
+        # Establish whether the proposed search is authorized before applying
+        # its companion-action restrictions, even when the model lists it last.
+        if search_tool_available? && !local_search_only?
+          searches, others = ordered_calls.partition { |tc| tc[:name] == 'google_search' }
+          ordered_calls = searches + others
+        end
         ordered_calls.each do |tc|
           generate_image_called = true if tc[:name] == 'generate_image'
           tool_t0  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -979,6 +985,8 @@ module Agent
                              message: 'tools are disabled for this turn')
       end
 
+      return ToolAuthorization::DENIAL if @denied_tools.include?(name.to_s)
+
       if %w[google_search fetch_page].include?(name.to_s) && personal_event_context?
         return 'Это вопрос о прошлом событии в чате. Проверь локальные факты или историю.'
       end
@@ -1100,7 +1108,7 @@ module Agent
         end
         @photo_clarification = false
         @photo_subject_matched = true
-        @photo_search_attempted = true if compound_photo_search_edit? && input['media_type'] == 'photo'
+        compound_photo = compound_photo_search_edit? && input['media_type'] == 'photo'
       end
 
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && factual_search_required?
@@ -1108,7 +1116,6 @@ module Agent
         if query.empty? || @text_search_queries.size >= 2 || @text_search_queries.include?(query)
           return 'Поисковый лимит исчерпан или запрос повторяется; сообщи, что проверить не удалось.'
         end
-        @text_search_queries << query
       end
 
       tool = ToolRegistry.find(name)
@@ -1121,7 +1128,12 @@ module Agent
         messages = Settings.replies&.dig('admin_denied') rescue nil
         return messages&.sample || "Ошибка: недостаточно прав для #{name}"
       end
-      return collect_queued_search(input) if name == 'google_search' && queued_search_enabled?
+      if name == 'google_search' && queued_search_enabled?
+        return collect_queued_search(input) do
+          @photo_search_attempted = true if compound_photo
+          @text_search_queries << query if query
+        end
+      end
 
       if tool.resolve_target
         input = tool.resolve_target.call(input, effective_ctx)
@@ -1133,6 +1145,8 @@ module Agent
         @offer_song_revision ||= name == 'compose_song' && SongRevision.lookup(@tool_ctx, @text, offer_only: true)
         return ToolAuthorization::DENIAL
       end
+      @photo_search_attempted = true if compound_photo
+      @text_search_queries << query if query
       input = input.merge(decision.omit_flags.to_h { |key| [key, false] }) if decision.omit_flags.any?
       if name == 'compose_song' && @user_initiated
         revision = SongRevision.lookup(@tool_ctx, @text)
@@ -1243,7 +1257,18 @@ module Agent
         return PROOF_CLARIFICATION unless query
       end
       key = kind == :web ? :web : :media
+      previous = @queued_search_inputs.dup
+      previous_seen = @queued_search_tool_seen
       @queued_search_inputs[key] ||= [kind, query]
+      @queued_search_tool_seen = true
+      unless authorized_search?(queued_search_arguments)
+        @search_denial_fallback = @denied_tools.include?('google_search') ? 'Уточни, что хочешь сделать.' : 'Что именно нужно найти?'
+        @queued_search_inputs = previous
+        @queued_search_tool_seen = previous_seen
+        @route_rejected = true
+        return ToolAuthorization::DENIAL
+      end
+      yield if block_given?
       'Запрос принят для постановки в очередь.'
     end
 
@@ -1490,7 +1515,7 @@ module Agent
       finish_queued_search(local_reply: reply)
     end
 
-    def finish_queued_search(local_reply: nil, refinement: false)
+    def queued_search_arguments(refinement: false)
       media = @queued_search_inputs[:media]
       web_query = @queued_search_inputs[:web]&.last
       if !media && photo_lookup_requested?
@@ -1513,19 +1538,28 @@ module Agent
       else
         dependency_query || @text
       end
+      { query: query, kind: kind, web_query: web_query, question: search_question, web_question: web_question }.compact
+    end
+
+    def authorized_search?(arguments)
+      authorize_call('google_search', arguments, description: 'Queue an external web or media search and deliver its result.').allowed
+    end
+
+    def finish_queued_search(local_reply: nil, refinement: false)
       return local_reply.presence || 'Веб-поиск сейчас недоступен.' unless search_tool_available?
-      search_args = { query: query, kind: kind, web_query: web_query, question: search_question, web_question: web_question }.compact
-      decision = authorize_call('google_search', search_args, description: 'Queue an external web or media search and deliver its result.')
-      unless decision.allowed
+      args = queued_search_arguments(refinement: refinement)
+      dependency_query = search_dependency_query
+      web_query = args[:web_query]
+      unless authorized_search?(args)
         @route_rejected = true
         return local_reply.presence || 'Что именно нужно найти?'
       end
       @search_task = with_tool_progress('queue_web_search', queueing: true) do
         ::WebSearch.enqueue(
           chat_id: @chat_id, user_uid: @user.uid, message_id: @message_id,
-          forum_thread_id: @tool_ctx[:forum_thread_id], query: query, kind: kind,
-          question: media && !@public_nickname_search ? @text : search_question,
-          web_query: media ? web_query : nil, web_question: web_question,
+          forum_thread_id: @tool_ctx[:forum_thread_id], query: args[:query], kind: args[:kind],
+          question: args[:kind] != :web && !@public_nickname_search ? @text : args[:question],
+          web_query: args[:kind] != :web ? web_query : nil, web_question: args[:web_question],
           reply_to_message_id: @tool_ctx[:reply_to_message_id],
           forum_chat: @tool_ctx[:forum_chat]
         )
@@ -1874,6 +1908,7 @@ module Agent
     end
 
     def authorize_call(name, args, description:, effect: :external_read, uses_audio: false)
+      return ToolAuthorization::TOOL_DENIED if @denied_tools.include?(name)
       return ToolAuthorization::LOCAL_READ if effect == :read
       @tool_decisions ||= {}
       flags = ToolRegistry.find(name)&.parameters.to_h.select do |key, spec|
@@ -1882,9 +1917,11 @@ module Agent
       proposal = { name: name, effect: effect, description: description, arguments: args,
                    optional_flags: flags,
                    uses_audio: uses_audio }
-      @tool_decisions[JSON.generate(proposal)] ||= ToolAuthorization.decide(@tool_ctx, @text, proposal) do |payload|
+      decision = @tool_decisions[JSON.generate(proposal)] ||= ToolAuthorization.decide(@tool_ctx, @text, proposal) do |payload|
         Timeout.timeout(10) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
       end
+      @denied_tools << name if decision.tool_denied
+      decision
     end
 
     def factual_search_required?
@@ -2289,10 +2326,10 @@ module Agent
         return
       end
       execute_tool('google_search', { 'query' => Array(photo_lookup_subject).join(' '), 'media_type' => 'photo' })
-      @photo_search_attempted = true
     end
 
     def compound_photo_search_reply
+      return 'Пришли фото или уточни, какое изображение искать.' unless @photo_search_attempted
       outcome = @photo_search_outcome.to_s
       if outcome.match?(/\[media_delivery\s+status=(?:sent|partial)\b[^\]]*\baccepted_count=[1-9]\d*/i)
         'Фото найдено и отправлено. Ответь на нужное фото и попроси нужную правку.'
