@@ -3,7 +3,7 @@
 # force-requires every declared param); the LLM enrichment step downstream
 # turns the request into a full image prompt with chat context.
 Agent::ToolRegistry.register(
-  name: 'make_award',
+  name: 'make_award', effect: :paid,
   description: 'Рисует шуточную награду (медаль/диплом/грамоту) для участника чата и отправляет картинкой. Используй когда просят «награди X за Y», «вручи медаль», «дай орден», или по результатам суда (challenge_rule сам подскажет когда). Награда должна быть ехидной, в духе чата.',
   parameters: {
     'recipient' => { type: 'string', description: 'Кому награда (имя/username участника)' },

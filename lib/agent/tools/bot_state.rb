@@ -134,7 +134,7 @@ module Agent
 end
 
 Agent::ToolRegistry.register(
-  name: 'inspect_bot_state',
+  name: 'inspect_bot_state', effect: :read,
   description: 'Read-only диагностика внутреннего состояния бота. Используй по просьбе администратора проверить очередь, активную/зависшую задачу, состояние TaskRunner или фактически настроенные модели. view=overview показывает рантайм/модели/агрегаты; view=tasks — до 5 последних задач текущего чата; task_id — одну задачу. Секреты и внешние URL редактируются.',
   parameters: {
     'task_id' => { type: 'integer', description: 'Необязательный ID задачи для подробной проверки; задача должна принадлежать текущему чату', optional: true },

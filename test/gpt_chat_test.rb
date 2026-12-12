@@ -101,6 +101,11 @@ class GptChatMatchTest < BotTest
     Commands::REGISTRY.find { |klass| klass.new(ctx).match? }
   end
 
+  def test_addressed_go_ahead_on_another_users_song_brief_dispatches_to_agent
+    target = OpenStruct.new(from: OpenStruct.new(id: 12), text: 'Бот сделай трек про весну', message_id: 80)
+    assert_equal Commands::GptChat, winner(ctx_for('Бот ебашь', reply_to: target))
+  end
+
   def test_bare_private_text_dispatches_to_gpt_chat
     assert_equal Commands::GptChat, winner(ctx_for('как дела', type: 'private'))
   end

@@ -2,7 +2,7 @@ require_relative '_suno_language_rule'
 require_relative '../../pending_audio_request'
 
 Agent::ToolRegistry.register(
-  name: 'cover_audio',
+  name: 'cover_audio', effect: :paid, uses_audio: true,
   description: 'Сделать музыкальный кавер прикреплённого пользователем трека — Suno переделывает в новом стиле. Используй когда: к сообщению ПРИКРЕПЛЁН аудиофайл И пользователь хочет именно кавер/переделку/в стиле X (e.g. "сделай метал-кавер", "переделай как 80-е"). НЕ используй для добавления вокала к инструменталке (add_vocals), генерации с нуля (compose_song) и для "убери вокал" / "сделай минус" / "караоке" ИЗ ОРИГИНАЛЬНОЙ записи — это separate_vocals (cover_audio перегенерирует музыку заново). ВАЖНО: Suno НЕ умеет сохранять оригинальный текст исходного mp3 — он либо поёт твои `lyrics` дословно, либо сам генерит новый текст из `topic`. Возвращает 2 клипа.',
   parameters: {
     'style'         => { type: 'string', description: 'Целевой стиль на английском, через запятую. Без имён артистов. Пример: "synthwave, retro 80s, analog synth, neon, nostalgic". НЕ дублируй сюда стиль из lyrics/topic — стиль идёт ТОЛЬКО в этот параметр.' },
@@ -13,7 +13,7 @@ Agent::ToolRegistry.register(
     'vocal_gender'  => { type: 'string', description: 'Опционально: "m" или "f". Игнорируется если instrumental=true.' },
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
     'instrumental'  => { type: 'boolean', description: 'true если нужен инструментальный кавер в НОВОМ стиле (без вокала), e.g. "сделай инструментальную джаз-версию", или исходный трек инструментальный и пользователь не просит добавить вокал. По умолчанию false (с вокалом). При instrumental=true `lyrics`/`topic` игнорируются. Если нужен минус/караоке САМОЙ записи (оригинальная музыка без голоса) — это не сюда, а separate_vocals.' },
-    'with_cover_art' => { type: 'boolean', description: 'true если пользователь хочет ещё и обложку. См. compose_song.' },
+    'with_cover_art' => { type: 'boolean', separate_consent: true, description: 'true если пользователь хочет ещё и обложку. См. compose_song.' },
     'model'         => SUNO_MODEL_PARAM,
     'retry_of_task_id' => { type: 'integer', optional: true, description: 'Только для ПОВТОРА неудавшегося кавера: номер task из служебного события cover_failed ("task #N"). Берёт исходник и параметры той задачи (пустые аргументы заполнятся из неё), так что повтор работает и без прикреплённого файла.' },
   },

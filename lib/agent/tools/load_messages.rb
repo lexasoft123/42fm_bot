@@ -1,5 +1,5 @@
 Agent::ToolRegistry.register(
-  name: 'load_messages',
+  name: 'load_messages', effect: :read,
   description: 'Загружает окно сообщений из истории чата относительно message_id (поле id или reply_to в контексте). direction: "before" — раньше анкера, "after" — позже, "around" — вокруг. Используй чтобы восстановить ветку при ссылке на сообщение вне окна контекста. Результат фильтруется по тому же треду, что и анкер.',
   parameters: {
     'anchor_id' => { type: 'integer', description: 'Telegram message_id, относительно которого загрузить историю' },

@@ -1,5 +1,5 @@
 Agent::ToolRegistry.register(
-  name: 'remember',
+  name: 'remember', effect: :write,
   description: 'Сохраняет запись в scratchpad — твою рабочую память между сообщениями. НЕ для фактов о мире (knowledge_add) и не для одноразовых ответов на текущий вопрос (он уже в чате).
 Используй когда:
 - пообещал пользователю что-то на будущее («вернусь к этому», «после X сделаю Y») → intentions
@@ -21,7 +21,7 @@ Agent::ToolRegistry.register(
 )
 
 Agent::ToolRegistry.register(
-  name: 'forget',
+  name: 'forget', effect: :write,
   description: 'Удаляет запись из scratchpad по id (формат "sp-NNN", который ты видишь в блоке scratchpad).',
   parameters: { 'id' => { type: 'string', description: 'ID записи, например "sp-001"' } },
   handler: ->(args, ctx) {

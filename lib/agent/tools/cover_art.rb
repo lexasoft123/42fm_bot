@@ -1,10 +1,32 @@
 SONG_TASK_TYPES = %w[suno_generate suno_add_vocals suno_cover_audio].freeze
 
+module CoverArtSource
+  module_function
+
+  def resolve(args, ctx)
+    songs = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: SONG_TASK_TYPES, status: 'done')
+                          .where.not(external_id: [nil, ''])
+    messages = Message.where(chat_id: ctx[:chat_id], role: 'bot')
+    topic = ctx[:forum_thread_id]
+    if ctx[:forum_chat] || !topic.nil?
+      songs = songs.where("json_valid(params) AND json_extract(params, '$.forum_thread_id') IS ?", topic)
+      messages = messages.where(message_thread_id: topic)
+    end
+    id = args['suno_task_id'].to_s.strip.presence
+    id ||= messages.find_by(message_id: ctx[:reply_to_message_id])&.bg_task_external_id if ctx[:reply_to_message_id]
+    source = id.present? ? songs.find_by(external_id: id) : songs.order(id: :desc).first
+    return args.merge('suno_task_id' => source.external_id, 'source_title' => source.params_hash['title']) if source
+
+    Agent::ToolResult.action(status: :failed, action: 'cover_art',
+      user_text: 'Не нашла готовую песню в этой теме. Ответь на песню, для которой нужна обложка.')
+  end
+end
+
 Agent::ToolRegistry.register(
-  name: 'cover_art',
-  description: 'Сгенерировать обложку (2 PNG-картинки) для песни, которую бот уже сгенерировал в этом чате. Используй когда пользователь просит обложку для прошлой/последней песни. Если пользователь ОТВЕЧАЕТ (replies) на конкретное аудио-сообщение бота — берётся именно та песня (через bg_task_external_id из messages.). Иначе — последняя успешная песня в чате (любого типа: compose_song / add_vocals / cover_audio). Если хочешь конкретную — передай suno_task_id явно.',
+  name: 'cover_art', effect: :paid, resolve_target: CoverArtSource.method(:resolve),
+  description: 'Сгенерировать обложку (2 PNG-картинки) для песни, которую бот уже сгенерировал в этом чате. Используй когда пользователь просит обложку для прошлой/последней песни. Если пользователь ОТВЕЧАЕТ (replies) на конкретное аудио-сообщение бота — берётся именно та песня (через bg_task_external_id из messages.). Иначе — последняя успешная песня в текущей теме (любого типа: compose_song / add_vocals / cover_audio). Если хочешь конкретную — передай suno_task_id явно.',
   parameters: {
-    'suno_task_id' => { type: 'string', description: 'Опциональный Suno taskId (external_id из background_tasks) конкретной песни. Если пусто — будет резолв через reply_to (если есть) или последняя готовая песня в чате.' },
+    'suno_task_id' => { type: 'string', optional: true, description: 'Опциональный Suno taskId (external_id из background_tasks) конкретной песни. Если пусто — будет резолв через reply_to (если есть) или последняя готовая песня в чате.' },
   },
   handler: ->(args, ctx) {
     role = ctx[:user]&.role
@@ -17,36 +39,11 @@ Agent::ToolRegistry.register(
       )
     end
 
-    suno_task_id = args['suno_task_id'].to_s.strip
-    source = nil
+    target = CoverArtSource.resolve(args, ctx)
+    next target if target.is_a?(Agent::ToolResult)
 
-    # Resolution chain: explicit arg → reply target → most recent.
-    if suno_task_id.empty? && ctx[:reply_to_message_id]
-      bot_msg = Message.find_by(chat_id: ctx[:chat_id], role: 'bot',
-                                message_id: ctx[:reply_to_message_id])
-      if bot_msg && bot_msg.bg_task_external_id
-        source = BackgroundTask.where(chat_id: ctx[:chat_id],
-                                      task_type: SONG_TASK_TYPES, status: 'done')
-                               .where(external_id: bot_msg.bg_task_external_id).first
-        suno_task_id = bot_msg.bg_task_external_id
-      end
-    end
-
-    if suno_task_id.empty?
-      source = BackgroundTask.where(chat_id: ctx[:chat_id],
-                                    task_type: SONG_TASK_TYPES, status: 'done')
-                             .where.not(external_id: nil).order(id: :desc).first
-      unless source
-        next Agent::ToolResult.deferred(
-          user_text:    'В этом чате я ещё не пела — попроси сначала песню, потом смогу нарисовать к ней обложку.',
-          intent:       'нарисовать обложку, как только в чате появится песня',
-          retry_in_min: nil
-        )
-      end
-      suno_task_id = source.external_id
-    end
-
-    source_title = source&.params_hash&.dig('title')
+    suno_task_id = target.fetch('suno_task_id')
+    source_title = target['source_title']
     task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'suno_cover_art',
       max_attempts: 60,

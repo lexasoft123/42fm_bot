@@ -11,7 +11,7 @@ require_relative '../../telegram_file'
 # feature shipped — older messages have no stored file_id and the tool says
 # so instead of failing.
 Agent::ToolRegistry.register(
-  name: 'view_image',
+  name: 'view_image', effect: :external_read,
   description: 'Загружает картинку из сообщения в истории чата, чтобы ты мог её увидеть и проанализировать. Передай message_id сообщения с photo: true (поле id в контексте). Картинка из ТЕКУЩЕГО сообщения уже видна тебе напрямую — view_image нужен только для более старых сообщений.',
   parameters: {
     'message_id' => { type: 'integer', description: 'Telegram message_id сообщения с photo: true из контекста' },

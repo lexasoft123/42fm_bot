@@ -10,7 +10,7 @@ require_relative '../image_gen/catalog'
 require_relative '../web_search'
 require_relative '../chat_context'
 require_relative '../chat_context/local_lookup'
-require_relative 'suno_consent'
+require_relative 'tool_authorization'
 require_relative 'song_revision'
 
 module Agent
@@ -516,9 +516,9 @@ module Agent
         return finish_queued_search if @queued_search_inputs.any? && !@public_nickname_search
         return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
 
-        if tool_calls.one? && tool_calls.first[:name] == 'compose_song' && @last_action_tool == 'compose_song' && song_brief_only?
+        if tool_calls.one? && tool_calls.first[:name] == 'compose_song' && @last_action_tool == 'compose_song' && @single_song
           return @last_action_payload.fetch(:message) if @last_action_payload[:status] == 'failed'
-          if standalone_composition_brief? && (receipt = trusted_simple_acknowledgement)
+          if (receipt = trusted_simple_acknowledgement)
             return receipt
           end
         end
@@ -932,21 +932,6 @@ module Agent
                              message: 'tool is unavailable for this turn')
       end
 
-      if @user_initiated && SunoConsent::OPERATIONS.key?(name)
-        allowed = authorized_suno_operations
-        if name == 'compose_song'
-          @tool_ctx[:song_revision] = SongRevision.lookup(@tool_ctx, @text)
-          allowed = allowed | [name] if @tool_ctx[:song_revision]
-        end
-        unless allowed.include?(name)
-          @offer_song_revision ||= name == 'compose_song' && SongRevision.lookup(@tool_ctx, @text, offer_only: true)
-          @route_rejected = true
-          return 'Платная обработка требует просьбы пользователя. Если запрос — об отзыве, дай отзыв по доступным данным. Иначе уточни нужное действие.'
-        end
-        if input.is_a?(Hash) && input['with_cover_art'] == true && !allowed.include?('cover_art')
-          input = input.merge('with_cover_art' => false)
-        end
-      end
       if %w[google_search fetch_page].include?(name) && supplied_text_for_explanation?
         return 'Объясни исходный текст пользователя. В этом запросе не нужно искать или перепроверять источник.'
       end
@@ -1081,6 +1066,25 @@ module Agent
         return messages&.sample || "Ошибка: недостаточно прав для #{name}"
       end
       return collect_queued_search(input) if name == 'google_search' && queued_search_enabled?
+
+      if tool.resolve_target
+        input = tool.resolve_target.call(input, effective_ctx)
+        return materialize_result(input) if input.is_a?(Agent::ToolResult)
+      end
+      decision = authorize_call(tool.name, input, description: tool.description, effect: tool.effect, uses_audio: tool.uses_audio)
+      unless decision.allowed
+        @route_rejected = true
+        @offer_song_revision ||= name == 'compose_song' && SongRevision.lookup(@tool_ctx, @text, offer_only: true)
+        return ToolAuthorization::DENIAL
+      end
+      input = input.merge(decision.omit_flags.to_h { |key| [key, false] }) if decision.omit_flags.any?
+      if name == 'compose_song' && @user_initiated
+        revision = SongRevision.lookup(@tool_ctx, @text)
+        source = decision.source
+        effective_ctx = effective_ctx.merge(song_revision: revision, request_text: source ? source.fetch('msg') : @text,
+          song_brief_id: (source&.fetch('id') || @message_id unless decision.multiple_instances))
+        @single_song = decision.single_result
+      end
 
       cache_key = image_effective_cache_key(input, effective_ctx) if name.to_s == 'generate_image'
       if cache_key && @image_call_cache.key?(cache_key)
@@ -1422,6 +1426,15 @@ module Agent
         "Проверь по источникам: #{proof_subject || query}"
       else
         dependency_query || @text
+      end
+      search_tool = ToolRegistry.find('google_search')
+      return local_reply.presence || 'Что именно нужно найти?' unless @tools_enabled && !@excluded_tools.include?('google_search') &&
+        (!search_tool&.admin_only || @user.role == 'admin')
+      search_args = { query: query, kind: kind, web_query: web_query, question: search_question, web_question: web_question }.compact
+      decision = authorize_call('google_search', search_args, description: 'Queue an external web or media search and deliver its result.')
+      unless decision.allowed
+        @route_rejected = true
+        return local_reply.presence || 'Что именно нужно найти?'
       end
       @search_task = ::WebSearch.enqueue(
         chat_id: @chat_id, user_uid: @user.uid, message_id: @message_id,
@@ -1771,31 +1784,21 @@ module Agent
     # Section headers delimit the supplied lyrics. Only the user's brief can
     # request research. The complete lyrics still reach the composer.
     def routing_text
-      @routing_text ||= begin
-        request = @text.to_s
-        brief = SunoConsent.instruction_text(request)
-        if @user_initiated && brief != request && SunoConsent.operations_in(brief).include?('compose_song')
-          brief
-        else
-          request
-        end
+      @routing_text ||= @text.to_s.split(/^\s*\[(?:verse|chorus|bridge|intro|outro|куплет|припев|бридж|интро|аутро)\b[^\]\n]*\]/i, 2).first.to_s
+    end
+
+    def authorize_call(name, args, description:, effect: :external_read, uses_audio: false)
+      return ToolAuthorization::LOCAL_READ if effect == :read
+      @tool_decisions ||= {}
+      flags = ToolRegistry.find(name)&.parameters.to_h.select do |key, spec|
+        spec.is_a?(Hash) && spec[:separate_consent] && args.is_a?(Hash) && args[key] == true
+      end.keys
+      proposal = { name: name, effect: effect, description: description, arguments: args,
+                   optional_flags: flags,
+                   uses_audio: uses_audio }
+      @tool_decisions[JSON.generate(proposal)] ||= ToolAuthorization.decide(@tool_ctx, @text, proposal) do |payload|
+        Timeout.timeout(10) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
       end
-    end
-
-    def song_brief_only?
-      authorized_suno_operations == ['compose_song'] && !factual_search_required? &&
-        !separate_search_action_requested? && !routing_text.match?(/(?:и|затем|and|then)\s+(?:скажи|расскажи|объясни|tell|explain)/i)
-    end
-
-    # End early only when the entire instruction is a music command and any
-    # following lines are music metadata. Other requests continue the tool loop.
-    def standalone_composition_brief?
-      lines = routing_text.lines.map(&:strip).reject(&:empty?)
-      command = lines.shift.to_s.sub(SunoConsent::REQUEST_PREFIX, '')
-      match = SunoConsent::OPERATIONS.fetch('compose_song').match(command)
-      return false unless match && match.post_match.match?(/\A[.!]*\z/)
-
-      lines.all? { |line| line.match?(/\A(?:[-—–]+|(?:style|genre|bpm|стиль|жанр|темп):[^;!?]*)\z/i) }
     end
 
     def factual_search_required?
@@ -1804,13 +1807,6 @@ module Agent
       return false if supplied_text_for_explanation? || local_search_only? || personal_event_context?
       return true if medical_factual_request?
       factual_clauses_for_evidence.any?
-    end
-
-    def authorized_suno_operations
-      @authorized_suno_operations ||= SunoConsent.operations_for(
-        @text, audio: @audio, context: @context, reply_id: @tool_ctx[:reply_to_message_id],
-        forum_thread_id: @tool_ctx[:forum_thread_id], user_uid: @user.uid
-      )
     end
 
     def supplied_text_for_explanation?
