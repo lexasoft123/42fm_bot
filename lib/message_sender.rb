@@ -4,6 +4,9 @@ require './lib/telegram_rich_client'
 require_relative 'task_handlers/task_delivery_errors'
 
 class MessageSender
+  MAX_PREVIEW_SECONDS = 4.5
+  MAX_EDIT_COOLDOWN_SECONDS = 5
+
   attr_reader :bot
   attr_reader :text
   attr_reader :chat
@@ -52,6 +55,7 @@ class MessageSender
   end
 
   def send_animated(progress, frames)
+    return send if progress.reveal_draft(text, frames)
     return send unless rich_enabled?
 
     @delivery_error = nil
@@ -63,17 +67,10 @@ class MessageSender
     end
 
     @delivered_text = frames.first
-    frames.drop(1).each do |frame|
-      progress.pause
-      edit_reply(sent_id, frame)
-      @delivered_text = frame
-    rescue TelegramRichClient::Error
-      break
-    end
-
-    progress.pause
     begin
-      edit_final_reply(sent_id)
+      rate_limit = reveal_intermediate_frames(sent_id, progress, frames.drop(1))
+      rate_limit ? wait_for_edit_limit(progress, rate_limit) : progress.pause
+      edit_final_reply(sent_id, progress)
       @delivered_text = text
     rescue TelegramRichClient::Uneditable => e
       replacement = try_rich_send(text, recover_formatting: true)
@@ -159,8 +156,36 @@ class MessageSender
     rich_client.edit_rich(chat_id: chat.id, message_id: message_id, markdown: markdown)
   end
 
-  def edit_final_reply(message_id)
-    edit_reply(message_id, text)
+  def reveal_intermediate_frames(message_id, progress, frames)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + MAX_PREVIEW_SECONDS
+    frames.each do |frame|
+      progress.pause
+      break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+      edit_reply(message_id, frame)
+      @delivered_text = frame
+    rescue TelegramRichClient::RateLimited => e
+      return e
+    rescue TelegramRichClient::Error
+      break
+    end
+    nil
+  end
+
+  def wait_for_edit_limit(progress, error)
+    seconds = error.retry_after || 1
+    raise error unless seconds.between?(0, MAX_EDIT_COOLDOWN_SECONDS)
+
+    progress.pause(seconds)
+  end
+
+  def edit_final_reply(message_id, progress)
+    begin
+      edit_reply(message_id, text)
+    rescue TelegramRichClient::RateLimited => e
+      wait_for_edit_limit(progress, e)
+      edit_reply(message_id, text)
+    end
   rescue TelegramRichClient::FormattingRejected
     rich_client.edit_literal(chat_id: chat.id, message_id: message_id, text: text)
   rescue TelegramRichClient::Ambiguous => uncertain

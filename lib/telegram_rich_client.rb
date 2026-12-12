@@ -19,6 +19,15 @@ class TelegramRichClient
   class Rejected < Error; end
   class FormattingRejected < Rejected; end
   class Uneditable < Rejected; end
+
+  class RateLimited < Rejected
+    attr_reader :retry_after
+
+    def initialize(retry_after)
+      @retry_after = retry_after
+      super('Telegram edit rate limit reached')
+    end
+  end
   # Possibly delivered: the request went out but the response never arrived
   # (read timeout / unknown transport state). The caller must NOT fall back, or
   # it risks a DUPLICATE message in the chat.
@@ -96,6 +105,11 @@ class TelegramRichClient
     unless parsed['ok']
       description = parsed['description']
       return true if method == 'editMessageText' && parsed['error_code'] == 400 && description.to_s.match?(/message is not modified/i)
+      if method == 'editMessageText' && parsed['error_code'] == 429
+        params = parsed['parameters']
+        retry_after = Integer(params['retry_after'], exception: false) if params.is_a?(Hash)
+        raise RateLimited.new(retry_after)
+      end
 
       if method == 'editMessageText' && parsed['error_code'] == 400 && description.to_s.match?(/message (?:can't|can not|cannot) be edited/i)
         raise Uneditable, "not ok: #{description}"

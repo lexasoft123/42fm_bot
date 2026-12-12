@@ -36,6 +36,7 @@ class MessageSenderRichTest < Minitest::Test
 
   NoPause = Struct.new(:ticks) do
     def pause = self.ticks += 1
+    def reveal_draft(*) = false
   end
 
   def setup
@@ -149,6 +150,45 @@ class MessageSenderRichTest < Minitest::Test
     assert_equal 777, msg.send_animated(NoPause.new(0), ['Пол'])
     assert_instance_of TelegramRichClient::Ambiguous, msg.delivery_error
     assert_equal 1, rich.calls.length
+  end
+
+  def test_animated_reply_skips_remaining_previews_and_waits_for_the_final_edit
+    rich = FakeRich.new(result: { 'message_id' => 777 })
+    rich.define_singleton_method(:edit_rich) do |**params|
+      super(**params)
+      raise TelegramRichClient::RateLimited.new(2) if edits.one?
+      true
+    end
+    pauses = []
+    progress = NoPause.new(0)
+    progress.define_singleton_method(:pause) { |seconds = :frame| pauses << seconds }
+    message_sender = sender(rich: rich, text: 'Полный ответ.')
+
+    assert_equal 777, message_sender.send_animated(progress, ['Пол', 'Полный', 'Полный от'])
+    assert_equal [:frame, 2], pauses
+    assert_equal ['Полный', 'Полный ответ.'], rich.edits.map { |edit| edit.fetch(:markdown) }
+    assert_equal [777, 777], rich.edits.map { |edit| edit.fetch(:message_id) }
+    assert_equal 'Полный ответ.', message_sender.delivered_text
+    assert_nil message_sender.delivery_error
+  end
+
+  def test_animated_reply_retries_the_final_edit_after_a_short_rate_limit
+    rich = FakeRich.new(result: { 'message_id' => 777 })
+    rich.define_singleton_method(:edit_rich) do |**params|
+      super(**params)
+      raise TelegramRichClient::RateLimited.new(1) if edits.one?
+      true
+    end
+    pauses = []
+    progress = NoPause.new(0)
+    progress.define_singleton_method(:pause) { |seconds = :frame| pauses << seconds }
+    message_sender = sender(rich: rich, text: 'Полный ответ.')
+
+    assert_equal 777, message_sender.send_animated(progress, ['Пол'])
+    assert_equal [:frame, 1], pauses
+    assert_equal [{ chat_id: -100, message_id: 777, markdown: 'Полный ответ.' }] * 2, rich.edits
+    assert_equal 'Полный ответ.', message_sender.delivered_text
+    assert_nil message_sender.delivery_error
   end
 
   def test_rejected_rich_falls_back_to_classic

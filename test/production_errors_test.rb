@@ -1100,7 +1100,7 @@ class GptHelpersWrapperTest < BotTest
     assert_equal 'sendRichMessage', requests.first.first
     assert_equal 7, requests.first.last.dig('reply_parameters', 'message_id')
     assert_equal 99, requests.first.last['message_thread_id']
-    assert_equal [4242, 4242, 4242], requests.drop(1).map { |method, body|
+    assert_equal [4242, 4242, 4242, 4242], requests.drop(1).map { |method, body|
       assert_equal 'editMessageText', method
       body.fetch('message_id')
     }
@@ -1160,6 +1160,41 @@ class GptHelpersWrapperTest < BotTest
     literal = requests.last.last
     assert_equal ['spoiler', answer], literal.dig('rich_message', 'blocks', 0, 'text').values_at('type', 'text')
     assert_equal [7, 99], [literal.dig('reply_parameters', 'message_id'), literal['message_thread_id']]
+  end
+
+  def test_private_animated_text_persists_only_the_formatted_final_send
+    requests = []
+    api = Object.new
+    api.define_singleton_method(:send_message_draft) do |**payload|
+      requests << ['sendMessageDraft', payload]
+      true
+    end
+    client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
+      requests << [url.split('/').last, JSON.parse(body)]
+      '{"ok":true,"result":{"message_id":4242}}'
+    })
+    responder = deliver_responder(api: api, thread_id: 99)
+    progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99, private_chat: true)
+    settings = Settings.telegram.merge('rich_messages' => true)
+    answer = '**Проверенный ответ.**'
+
+    Settings.stub(:telegram, settings) do
+      TelegramRichClient.stub(:new, client) do
+        progress.stub(:pause, nil) do
+          TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
+            responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
+          end
+        end
+      end
+    end
+
+    drafts = requests[0...-1]
+    assert_operator drafts.size, :>, 1
+    assert drafts.all? { |method, body| method == 'sendMessageDraft' && body[:draft_id] == 7 && body[:message_thread_id] == 99 }
+    assert_equal answer, drafts.last.last[:text]
+    assert_equal 'sendRichMessage', requests.last.first
+    assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
+    assert_equal [4242], Message.where(role: 'bot').pluck(:message_id)
   end
 
   # Blank/whitespace text neither sends nor persists (prevents the Telegram

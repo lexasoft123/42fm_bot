@@ -48,6 +48,15 @@ class TelegramRichClientTest < Minitest::Test
     assert_equal true, client.edit_rich(chat_id: 1, message_id: 42, markdown: 'Ответ')
   end
 
+  def test_edit_rate_limit_preserves_telegram_cooldown
+    client = TelegramRichClient.new(token: 'T', http_post: ->(*) {
+      { ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 2 } }.to_json
+    })
+
+    error = assert_raises(TelegramRichClient::RateLimited) { client.edit_rich(chat_id: 1, message_id: 42, markdown: 'Ответ') }
+    assert_equal 2, error.retry_after
+  end
+
   def test_omits_optional_fields
     cap = {}
     c = TelegramRichClient.new(token: 'T', http_post: ->(_u, j) { cap[:json] = j; ok_body })
@@ -192,7 +201,7 @@ class TelegramReplyProgressTest < Minitest::Test
     reply = 'Видимый текст перед спойлером ||секрет||'
     pool.stub(:post, run_inline) do
       assert progress.enqueue(reply) { |frames|
-        assert_equal 3, frames.size
+        assert_operator frames.size, :>, 1
         assert frames.each_cons(2).all? { |a, b| b.start_with?(a) && b.length > a.length }
         assert frames.all? { |frame| reply.start_with?(frame) && !frame.include?('секрет') }
         assert TelegramReplyProgress.delivering?(1, 57)
@@ -201,9 +210,65 @@ class TelegramReplyProgressTest < Minitest::Test
     refute TelegramReplyProgress.delivering?(1, 57)
   end
 
+  def test_long_reply_starts_small_and_grows_within_the_edit_budget
+    progress = build_progress
+    reply = '👩‍🎤' + ('а' * 159)
+    pool = TelegramReplyProgress::DELIVERY_POOL
+    pool.stub(:post, ->(&work) { work.call; true }) do
+      assert progress.enqueue(reply) { |frames|
+        assert_equal '👩‍🎤аааа', frames.first
+        assert_equal 9, frames.size
+        lengths = (frames + [reply]).map { |frame| frame.grapheme_clusters.length }
+        assert lengths.each_cons(2).all? { |a, b| (b - a).between?(1, 18) }
+      }
+    end
+  end
+
+  def test_private_draft_appends_plain_text_with_the_same_id_and_topic
+    progress = build_progress(private_chat: true)
+    reply = '**Добрый вечер.** Как дела?'
+    pauses = []
+    @api.stub(:connection, @transport) do
+      progress.stub(:pause, ->(seconds) { pauses << seconds }) do
+        assert progress.reveal_draft(reply, ['**Доб', '**Добрый вечер.**'])
+      end
+    end
+
+    assert_equal ['sendMessageDraft'] * 3, @requests.map(&:first)
+    assert_equal [57, 57, 57], @requests.map { |_method, params| params.fetch(:draft_id) }
+    assert_equal [8, 8, 8], @requests.map { |_method, params| params.fetch(:message_thread_id) }
+    assert_equal ['**Доб', '**Добрый вечер.**', reply], @requests.map { |_method, params| params.fetch(:text) }
+    assert_equal [0.4, 0.4, 0.8], pauses
+    refute @requests.any? { |_method, params| params.key?(:parse_mode) }
+  end
+
+  def test_protected_text_is_reserved_for_the_formatted_final_reply
+    progress = build_progress(private_chat: true)
+    @api.stub(:connection, @transport) do
+      progress.stub(:pause, nil) do
+        assert progress.reveal_draft('Вот подсказка. ||Секрет||', ['Вот п', 'Вот подсказка.'])
+      end
+    end
+
+    assert_equal ['Вот п', 'Вот подсказка.'], @requests.map { |_method, params| params.fetch(:text) }
+  end
+
+  def test_rejected_first_private_draft_allows_a_message_preview_fallback
+    progress = build_progress(private_chat: true)
+    @api.stub(:connection, -> { raise Timeout::Error }) do
+      refute progress.reveal_draft('Готовый ответ', ['Готов'])
+    end
+  end
+
+  def test_group_progress_uses_no_drafts
+    refute build_progress.reveal_draft('Ответ для группы', ['Ответ'])
+    assert_empty @requests
+  end
+
   private
 
-  def build_progress
-    TelegramReplyProgress.new(api: @api, chat_id: 1, message_id: 57, thread_id: 8, clock: -> { @now })
+  def build_progress(private_chat: false)
+    TelegramReplyProgress.new(api: @api, chat_id: 1, message_id: 57, thread_id: 8,
+                              private_chat: private_chat, clock: -> { @now })
   end
 end
