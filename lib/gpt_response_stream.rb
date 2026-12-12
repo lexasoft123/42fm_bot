@@ -4,6 +4,18 @@ require 'json'
 # execution, evidence checks, and telemetry still consume a complete turn.
 class GptResponseStream
   class Invalid < StandardError; end
+  class ProviderError < Invalid
+    attr_reader :details, :codes, :before_output
+
+    def initialize(event, before_output:)
+      super('provider returned a stream error')
+      error = event['error'] || event
+      @details = error.is_a?(Hash) ? error : { 'message' => error }
+      @codes = [event, @details].flat_map { |part| part.values_at('code', 'type', 'status', 'status_code') }
+                                .compact.map { |value| value.to_s.downcase }.uniq
+      @before_output = before_output
+    end
+  end
 
   def initialize(anthropic:, progress:, &answer_preview)
     @anthropic = anthropic
@@ -72,11 +84,29 @@ class GptResponseStream
 
     event = JSON.parse(data.force_encoding(Encoding::UTF_8))
     raise Invalid, 'invalid event' unless event.is_a?(Hash)
-    raise Invalid, 'provider returned a stream error' if event['error'] || event['type'] == 'error'
+    if event['error'] || event['type'] == 'error'
+      raise ProviderError.new(event, before_output: !output_started?)
+    end
 
     @anthropic ? receive_anthropic(event) : receive_openai(event)
   rescue JSON::ParserError, TypeError, NoMethodError
     raise Invalid, 'invalid event data'
+  end
+
+  def output_started?
+    if @anthropic
+      return true if @response['stop_reason']
+
+      @blocks.values.any? do |block|
+        case block['type']
+        when 'thinking', 'redacted_thinking' then false
+        when 'text' then !block['text'].to_s.empty?
+        else true
+        end
+      end
+    else
+      @finish_reason || !@tools.empty? || !@message['content'].to_s.empty? || !@message['refusal'].to_s.empty?
+    end
   end
 
   def receive_openai(event)

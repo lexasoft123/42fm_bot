@@ -15,6 +15,7 @@ class GptMaster
   TRANSPORT_ERRORS = [Timeout::Error, IOError, SocketError, SystemCallError, OpenSSL::SSL::SSLError,
                       Net::HTTPBadResponse, Net::ProtocolError].freeze
   REFUSAL_CODES = %w[content_filter content_policy_violation refusal].freeze
+  STREAM_REFUSAL_CODES = (REFUSAL_CODES + %w[content_safety_filter policy_violation safety_violation moderation_blocked]).freeze
   INCOMPLETE_STOPS = %w[length max_tokens model_context_window_exceeded tool_use tool_calls function_call pause_turn].freeze
 
   # Default API URLs per api_type (used when provider has no explicit api_url)
@@ -68,6 +69,7 @@ class GptMaster
     retries = 0
     t0 = nil
     reply_progress = progress
+    recovering_stream = false
     loop do
       reply_progress.checkpoint! if reply_progress.respond_to?(:checkpoint!)
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -85,7 +87,7 @@ class GptMaster
         stop = stop_reason(parsed)
         LOGGER.debug("#{tag}#call_raw: stop_reason=#{stop} took=#{took_ms}ms")
         dump_gpt(method: 'call_raw', body: body, response: parsed, stop: stop, took_ms: took_ms)
-        if streamed && (REFUSAL_CODES.include?(stop) || structured_refusal?(parsed))
+        if (streamed || recovering_stream) && (REFUSAL_CODES.include?(stop) || structured_refusal?(parsed))
           raise RefusalError, 'Provider declined request'
         end
         return parsed
@@ -94,7 +96,7 @@ class GptMaster
         body.delete(:stream)
         body.delete(:stream_options)
         progress = nil
-      elsif response.code == 529 && retries < MAX_RETRIES
+      elsif response.code == 529 && retries < MAX_RETRIES && !recovering_stream
         retries += 1
         delay = RETRY_DELAYS[retries - 1]
         LOGGER.warn "#{tag}#call_raw: overloaded, retry #{retries}/#{MAX_RETRIES} in #{delay}s"
@@ -107,6 +109,18 @@ class GptMaster
         report_provider_error('call_raw', response.code, detail)
         return nil
       end
+    rescue GptResponseStream::ProviderError => e
+      codes = e.codes
+      if codes.intersect?(STREAM_REFUSAL_CODES) || e.details['message'].to_s.match?(/content safety filter|content policy violation/i)
+        raise RefusalError, 'Provider declined request'
+      end
+      raise unless progress && tools.empty? && e.before_output && recoverable_stream_error?(e)
+
+      LOGGER.warn "#{tag}#call_raw: provider stream failed before answer text; trying one buffered request"
+      body.delete(:stream)
+      body.delete(:stream_options)
+      progress = nil
+      recovering_stream = true
     end
   rescue GptResponseStream::Invalid => e
     took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
@@ -251,6 +265,15 @@ class GptMaster
     %w[stream stream_options].include?(error['param']) ||
       (message.match?(/\bstream(?:_options|ing)?\b/i) &&
         message.match?(/\b(?:unsupported|unknown|unrecognized|unexpected|not supported)\b/i))
+  end
+
+  def recoverable_stream_error?(error)
+    return false if error.details['message'].to_s.match?(/rate[ _-]?limit|too many requests/i)
+    return false if error.codes.any? do |code|
+      code.match?(/\A4\d\d\z|invalid_request|authenticat|unauthori[sz]|permission|forbidden|not_found|rate.?limit|quota|billing|balance|payment_required|context_length/)
+    end
+
+    error.codes.any? { |code| %w[500 502 503 504 529 server_error internal_server_error overloaded_error service_unavailable].include?(code) }
   end
 
   def text_call_outcome(parsed, stop)

@@ -256,16 +256,93 @@ class GptMasterStreamTest < BotTest
     refute requests.last.key?('stream_options')
   end
 
+  def test_early_provider_stream_error_gets_one_buffered_text_request
+    events = [
+      { choices: [{ index: 0, delta: { reasoning_content: 'private' } }] },
+      { error: { code: 'server_error' } }
+    ]
+    response = FakeResponse.new(200, { 'choices' => [{ 'message' => { 'content' => 'Recovered answer' } }] })
+
+    streamed_post(events, buffered: response) do |_request, requests|
+      reply = master('openai').call_raw(progress: ->(_phase) {})
+
+      assert_equal 'Recovered answer', reply.dig('choices', 0, 'message', 'content')
+      assert_equal 2, requests.length
+      assert requests.first.fetch('stream')
+      assert_equal requests.first.except('stream', 'stream_options'), requests.last
+    end
+  end
+
+  def test_provider_stream_error_after_partial_text_does_not_repeat_the_request
+    events = [
+      { choices: [{ index: 0, delta: { content: 'partial' } }] },
+      { error: { code: 'server_error' } }
+    ]
+
+    streamed_post(events) do
+      assert_nil master('openai').call_raw(progress: ->(_phase) {})
+    end
+  end
+
+  def test_in_stream_refusal_does_not_request_a_buffered_reply
+    streamed_post([{ error: { code: 'content_policy_violation' } }]) do
+      assert_raises(GptMaster::RefusalError) { master('openai').call_raw(progress: ->(_phase) {}) }
+    end
+  end
+
+  def test_in_stream_rate_limit_does_not_request_a_buffered_reply
+    streamed_post([{ error: { status: 429, type: 'rate_limit_error' } }]) do
+      assert_nil master('openai').call_raw(progress: ->(_phase) {})
+    end
+  end
+
+  def test_unclassified_and_rate_limited_stream_errors_stop_after_one_request
+    [
+      { error: { message: 'Rate limit exceeded' } },
+      { status: 429, error: { code: 'server_error' } },
+      { error: { code: 'unknown_error' } }
+    ].each do |event|
+      streamed_post([event]) do |_request, requests|
+        assert_nil master('openai').call_raw(progress: ->(_phase) {})
+        assert_equal 1, requests.length
+      end
+    end
+  end
+
+  def test_provider_stream_error_with_tools_enabled_does_not_repeat_the_request
+    tool = { type: 'function', function: { name: 'weather', description: 'Get weather', parameters: {} } }
+    streamed_post([{ error: { code: 'server_error' } }]) do
+      assert_nil master('openai').call_raw(tools: [tool], progress: ->(_phase) {})
+    end
+  end
+
+  def test_failed_buffered_recovery_does_not_retry_again
+    response = FakeResponse.new(529, { 'error' => { 'type' => 'overloaded_error' } })
+
+    streamed_post([{ error: { code: 'server_error' } }], buffered: response) do |_request, requests|
+      assert_nil master('openai').call_raw(progress: ->(_phase) {})
+      assert_equal 2, requests.length
+    end
+  end
+
   private
 
   def master(setting)
     GptMaster.new([{ role: 'user', content: 'request' }], setting: setting, report_errors: false)
   end
 
-  def streamed_post(events)
+  def streamed_post(events, buffered: nil)
     request = {}
+    requests = []
     post = lambda do |_url, body:, **, &consume|
-      request.merge!(JSON.parse(body))
+      requests << JSON.parse(body)
+      unless consume
+        raise 'Unexpected buffered provider request' unless buffered && requests.length == 2
+
+        return buffered
+      end
+
+      request.merge!(requests.last)
       http = Net::HTTPOK.new('1.1', '200', 'OK')
       http['Content-Type'] = 'text/event-stream; charset=utf-8'
       wire = events.map { |event| "data: #{event.is_a?(String) ? event : event.to_json}\r\n\r\n" }.join.b
@@ -274,7 +351,7 @@ class GptMasterStreamTest < BotTest
       end
       FakeResponse.new(200, {})
     end
-    HTTPartyStub.with_post(post) { yield request }
+    HTTPartyStub.with_post(post) { yield request, requests }
   end
 end
 
