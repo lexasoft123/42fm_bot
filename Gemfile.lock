@@ -185,7 +185,7 @@ GEM
     sqlite3 (2.9.3-x86_64-linux-gnu)
     sqlite3 (2.9.3-x86_64-linux-musl)
     stringio (3.2.0)
-    telegram-bot-ruby (2.7.0)
+    telegram-bot-ruby (2.10.0)
       dry-struct (~> 1.6)
       faraday (~> 2.0)
       faraday-multipart (~> 1.0)
@@ -241,7 +241,7 @@ DEPENDENCIES
   sk_google_custom_search_api (~> 2.0.1)
   socksify
   sqlite3 (~> 2.9)
-  telegram-bot-ruby (~> 2)
+  telegram-bot-ruby (~> 2.10)
   translit
   unicode_utils
   wahwah

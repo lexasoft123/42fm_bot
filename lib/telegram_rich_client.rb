@@ -7,12 +7,9 @@ require_relative 'task_handlers/task_delivery_errors'
 # sends a message via `sendRichMessage` using the Rich Markdown field (GitHub
 # Flavored Markdown — which our LLM already emits).
 #
-# Why not the gem? `Telegram::Bot::Api#method_missing` has an ENDPOINTS
-# whitelist (`return super unless ENDPOINTS.key?(endpoint)`), so
-# `bot.api.sendRichMessage` raises NoMethodError. The gem's public `Api#call`
-# WOULD work, but it uses the gem's global 20s connection timeout — far too
-# long for the single-threaded `bot.listen` loop. This client exists solely to
-# pin a SHORT per-call timeout so a stalled rich call can't freeze every chat.
+# Final delivery needs short per-call timeouts and the raw acknowledgement
+# to distinguish a rejected send from one Telegram may already have accepted.
+# Ephemeral previews use the Telegram gem's native draft endpoint.
 # It's a plain Net::HTTP POST, so on prod it rides the socksify-patched proxy
 # automatically, same as every other outbound request.
 class TelegramRichClient

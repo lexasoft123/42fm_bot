@@ -1,6 +1,6 @@
 source 'https://rubygems.org'
 
-gem 'telegram-bot-ruby', '~> 2'
+gem 'telegram-bot-ruby', '~> 2.10'
 gem 'activerecord', '~> 7.2'
 gem 'activesupport', '~> 7.2'
 gem 'i18n'

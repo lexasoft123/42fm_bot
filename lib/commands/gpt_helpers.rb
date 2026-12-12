@@ -1,10 +1,15 @@
 require_relative '../chat_context'
+require_relative '../telegram_reply_progress'
 
 module Commands
   module GptHelpers
     include ChatContext
 
     private
+
+    def reply_progress(forum_chat:)
+      TelegramReplyProgress.for(api: bot&.api, message: message, forum_chat: forum_chat)
+    end
 
     # Convenience wrappers that pass chat_id from command context
     def get_chat_context

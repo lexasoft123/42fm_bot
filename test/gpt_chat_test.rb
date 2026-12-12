@@ -139,13 +139,13 @@ class GptChatExecuteTest < BotTest
     OpenStruct.new(
       text: text, message_id: 100, reply_to_message: nil,
       photo: nil, message_thread_id: nil, from: OpenStruct.new(id: 1),
-      chat: OpenStruct.new(type: type)
+      chat: OpenStruct.new(id: -100123, type: type)
     )
   end
 
-  def command(text, type: 'private')
+  def command(text, type: 'private', bot: nil)
     ctx = CommandContext.new(
-      bot: nil, message: msg(text, type: type), user: @user,
+      bot: bot, message: msg(text, type: type), user: @user,
       chat_id: -100123, radio: nil, reply_master: nil, cmd: text.downcase
     )
     c = Commands::GptChat.new(ctx)
@@ -171,6 +171,36 @@ class GptChatExecuteTest < BotTest
     Agent::Runner.stub(:new, runner) do
       assert_equal :none, command('бот Кто тогда вёл эфир?').execute.type
     end
+  end
+
+  def test_private_chat_previews_the_returned_answer_and_preserves_reply_target
+    drafts = []
+    api = Object.new
+    api.define_singleton_method(:send_rich_message_draft) do |**payload|
+      drafts << payload
+      true
+    end
+    runner_factory = lambda do |progress:, **|
+      runner = Object.new
+      runner.define_singleton_method(:run) do
+        progress.call(:thinking)
+        'Ответ из Runner'
+      end
+      runner.define_singleton_method(:deferred_recall_receipt) { nil }
+      runner
+    end
+    settings = Settings.telegram.merge('rich_messages' => true, 'reply_streaming' => true)
+    Settings.stub(:telegram, settings) do
+      Agent::Runner.stub(:new, runner_factory) do
+        result = command('Привет', bot: OpenStruct.new(api: api)).execute
+        assert_equal 'Ответ из Runner', result.payload
+        assert_equal 100, result.meta[:reply_to_message_id]
+      end
+    end
+
+    assert_equal [100, 100], drafts.map { |draft| draft.fetch(:draft_id) }
+    assert_equal ['<tg-thinking>Думаю…</tg-thinking>', 'Ответ из Runner'],
+      drafts.map { |draft| draft.dig(:rich_message, :markdown) }
   end
 
   def test_count_uses_local_history_regardless_of_hindsight_enrollment

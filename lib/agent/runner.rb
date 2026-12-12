@@ -78,7 +78,8 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
+      @progress = progress if user_initiated
       @text       = text
       @context    = context
       @knowledge  = knowledge
@@ -303,7 +304,7 @@ module Agent
       MAX_ITERATIONS.times do |i|
         @turn_iterations = i + 1
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        raw = new_gpt(messages, system_prompt).call_raw(tools: tools)
+        raw = request_model(messages, system_prompt, tools)
         unless raw
           return '' unless @user_initiated
           if queued_search_enabled? && compound_photo_search_edit?
@@ -549,6 +550,7 @@ module Agent
       return queued if queued
       alog :warn, "MAX_ITERATIONS (#{MAX_ITERATIONS}) reached, forcing no-tool finalizer"
       messages << build_tool_budget_instruction
+      @progress&.call(:thinking)
       text = new_gpt(messages, system_prompt).call
       if text.nil? || text.strip.empty?
         alog :warn, "forced-final produced empty reply even with explicit instruction — falling back to stub"
@@ -767,6 +769,13 @@ module Agent
       GptMaster.new(messages, setting: @setting,
                     chat_id: @chat_id, user_uid: @user&.uid, purpose: 'agent',
                     system_prompt: system_prompt, report_errors: @report_errors)
+    end
+
+    def request_model(messages, system_prompt, tools)
+      gpt = new_gpt(messages, system_prompt)
+      return gpt.call_raw(tools: tools) unless @progress
+
+      gpt.call_raw(tools: tools, progress: @progress)
     end
 
     # Render prompt template, split on CACHE_BREAK_MARKER, return [system_prompt, user_content].
@@ -1086,6 +1095,7 @@ module Agent
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
+      @progress&.call(:tool)
       result = tool.handler.call(input, effective_ctx)
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'photo' && @photo_search_attempted && compound_photo_search_edit?
         @photo_search_outcome = result.to_s
@@ -1705,7 +1715,7 @@ module Agent
         correction_messages = messages.dup
         correction_messages << build_assistant_message(raw)
         append_user_nudge(correction_messages, INTEGRITY_NUDGE)
-        corrected_raw = new_gpt(correction_messages, system_prompt).call_raw(tools: tools)
+        corrected_raw = request_model(correction_messages, system_prompt, tools)
         if corrected_raw && extract_tool_calls(corrected_raw).empty?
           corrected = extract_text(corrected_raw).to_s
           return finalize_output(corrected, messages: correction_messages, system_prompt: system_prompt,

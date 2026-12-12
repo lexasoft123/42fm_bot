@@ -2,6 +2,7 @@ require 'httparty'
 require 'json'
 require 'timeout'
 require_relative 'agent/error_reporter'
+require_relative 'gpt_response_stream'
 
 class GptMaster
   class BalanceError < StandardError; end
@@ -55,24 +56,41 @@ class GptMaster
     complete_text(structured: true)
   end
 
-  def call_raw(tools: [])
+  def call_raw(tools: [], progress: nil)
     body = build_body
     body[:tools] = attach_tool_cache_control(tools)
+    if progress
+      body[:stream] = true
+      body[:stream_options] = { include_usage: true } unless anthropic?
+    end
     LOGGER.debug("#{tag}#call_raw [#{@model}]: #{tools.size} tools")
 
     retries = 0
+    t0 = nil
     loop do
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      response = post_request(body)
+      response, streamed = if progress
+        post_streamed_request(body, progress)
+      else
+        [post_request(body), nil]
+      end
       took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
       if response.code == 200
-        parsed = usable_body(response, 'call_raw', body: body, took_ms: took_ms)
+        parsed = streamed || usable_body(response, 'call_raw', body: body, took_ms: took_ms)
         return nil unless parsed
         record_usage(parsed) if @record_usage
         stop = stop_reason(parsed)
         LOGGER.debug("#{tag}#call_raw: stop_reason=#{stop} took=#{took_ms}ms")
         dump_gpt(method: 'call_raw', body: body, response: parsed, stop: stop, took_ms: took_ms)
+        if streamed && (REFUSAL_CODES.include?(stop) || structured_refusal?(parsed))
+          raise RefusalError, 'Provider declined request'
+        end
         return parsed
+      elsif progress && streaming_unsupported?(response)
+        LOGGER.info "#{tag}#call_raw: provider declined streaming parameters, using buffered response"
+        body.delete(:stream)
+        body.delete(:stream_options)
+        progress = nil
       elsif response.code == 529 && retries < MAX_RETRIES
         retries += 1
         delay = RETRY_DELAYS[retries - 1]
@@ -87,6 +105,12 @@ class GptMaster
         return nil
       end
     end
+  rescue GptResponseStream::Invalid => e
+    took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
+    LOGGER.warn "#{tag}#call_raw: #{e.message} took=#{took_ms}ms"
+    report_provider_error('call_raw', 200, e.message)
+    dump_gpt(method: 'call_raw', body: body, response: { 'unusable_200' => e.message }, stop: nil, took_ms: took_ms)
+    nil
   rescue StandardError => e
     raise unless transport_error?(e)
 
@@ -188,9 +212,32 @@ class GptMaster
       (defined?(SOCKSError) && error.is_a?(SOCKSError))
   end
 
-  def post_request(body)
-    request = -> { HTTParty.post(@api_url, body: body.to_json, headers: headers, timeout: @timeout || 300) }
-    @timeout ? Timeout.timeout(@timeout) { request.call } : request.call
+  def post_request(body, &consume)
+    timeout = @timeout || 300
+    request = -> { HTTParty.post(@api_url, body: body.to_json, headers: headers, timeout: timeout, &consume) }
+    @timeout || consume ? Timeout.timeout(timeout) { request.call } : request.call
+  end
+
+  def post_streamed_request(body, progress)
+    progress.call(:thinking)
+    stream = nil
+    response = post_request(body) do |fragment|
+      next unless fragment.code == 200 && fragment.http_response.content_type == 'text/event-stream'
+
+      stream ||= GptResponseStream.new(anthropic: anthropic?, progress: progress)
+      stream.feed(fragment)
+    end
+    [response, stream&.result]
+  end
+
+  def streaming_unsupported?(response)
+    return false unless [400, 422].include?(response.code)
+
+    error = error_payload(response)
+    message = error['message'].to_s
+    %w[stream stream_options].include?(error['param']) ||
+      (message.match?(/\bstream(?:_options|ing)?\b/i) &&
+        message.match?(/\b(?:unsupported|unknown|unrecognized|unexpected|not supported)\b/i))
   end
 
   def text_call_outcome(parsed, stop)

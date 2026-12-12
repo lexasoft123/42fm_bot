@@ -1,0 +1,169 @@
+require 'json'
+
+# Reconstructs the same response shape as a buffered completion so tool
+# execution, evidence checks, and telemetry still consume a complete turn.
+class GptResponseStream
+  class Invalid < StandardError; end
+
+  def initialize(anthropic:, progress:)
+    @anthropic = anthropic
+    @progress = progress
+    @phase = :thinking
+    @buffer = ''.b
+    @data = []
+    @response = {}
+    @message = { 'role' => 'assistant', 'content' => nil }
+    @tools = {}
+    @blocks = {}
+    @open_blocks = {}
+    @done = false
+  end
+
+  def feed(fragment)
+    @buffer << fragment.to_s.b
+    while (newline = @buffer.index("\n"))
+      line = @buffer.slice!(0..newline).chomp
+      if line.empty?
+        receive(@data.join("\n")) unless @data.empty?
+        @data.clear
+      elsif line.start_with?('data:')
+        @data << line.delete_prefix('data:').delete_prefix(' ')
+      end
+    end
+    @progress.call(@phase) unless @done
+  end
+
+  def result
+    raise Invalid, 'incomplete event stream' unless @done && @buffer.empty? && @data.empty?
+
+    if @anthropic
+      unless @message_started && @response['stop_reason'].is_a?(String) && @open_blocks.empty?
+        raise Invalid, 'incomplete message blocks'
+      end
+      @response.merge('content' => @blocks.sort.map(&:last))
+    else
+      raise Invalid, 'missing finish reason' unless @finish_reason.is_a?(String)
+
+      tools = @tools.sort.map(&:last)
+      tools.each do |tool|
+        id, function = tool.values_at('id', 'function')
+        unless !id.empty? && !function['name'].empty? && JSON.parse(function['arguments']).is_a?(Hash)
+          raise Invalid, 'incomplete tool call'
+        end
+      end
+      @message['tool_calls'] = tools unless tools.empty?
+      @response.merge('choices' => [{ 'message' => @message, 'finish_reason' => @finish_reason }])
+    end
+  rescue JSON::ParserError
+    raise Invalid, 'invalid tool arguments'
+  end
+
+  private
+
+  def receive(data)
+    raise Invalid, 'event after stream completion' if @done
+    if data == '[DONE]' && !@anthropic
+      @done = true
+      return
+    end
+
+    event = JSON.parse(data.force_encoding(Encoding::UTF_8))
+    raise Invalid, 'invalid event' unless event.is_a?(Hash)
+    raise Invalid, 'provider returned a stream error' if event['error'] || event['type'] == 'error'
+
+    @anthropic ? receive_anthropic(event) : receive_openai(event)
+  rescue JSON::ParserError, TypeError, NoMethodError
+    raise Invalid, 'invalid event data'
+  end
+
+  def receive_openai(event)
+    %w[id model usage].each { |key| @response[key] = event[key] if event[key] }
+    choice = event['choices']&.find { |item| item['index'] == 0 }
+    return unless choice
+
+    @finish_reason = choice['finish_reason'] if choice['finish_reason']
+    delta = choice['delta'] || {}
+    %w[content reasoning_content refusal].each do |key|
+      append(@message, key, delta[key]) if delta[key].is_a?(String)
+    end
+    @phase = :answer unless delta['content'].to_s.empty?
+    @phase = :thinking unless delta['reasoning_content'].to_s.empty?
+    (delta['tool_calls'] || []).each do |fragment|
+      index = index_for(fragment)
+      tool = @tools[index] ||= { 'id' => '', 'type' => 'function', 'function' => { 'name' => '', 'arguments' => '' } }
+      append(tool, 'id', fragment['id'])
+      function = fragment['function'] || {}
+      append(tool['function'], 'name', function['name'])
+      append(tool['function'], 'arguments', function['arguments'])
+    end
+  end
+
+  def receive_anthropic(event)
+    case event['type']
+    when 'message_start'
+      message = event.fetch('message')
+      raise Invalid, 'invalid message start' if @message_started || !message.is_a?(Hash)
+
+      @response = message.dup
+      @message_started = true
+    when 'content_block_start'
+      index = index_for(event)
+      raise Invalid, 'duplicate block' if @blocks[index]
+
+      @blocks[index] = event.fetch('content_block').dup
+      @open_blocks[index] = +''
+    when 'content_block_delta'
+      index = index_for(event)
+      raise Invalid, 'delta outside a block' unless @open_blocks.key?(index)
+
+      apply_anthropic_delta(@blocks[index], @open_blocks[index], event.fetch('delta'))
+    when 'content_block_stop'
+      index = index_for(event)
+      input = @open_blocks.delete(index)
+      raise Invalid, 'missing block start' unless input
+
+      unless input.empty?
+        parsed = JSON.parse(input)
+        raise Invalid, 'invalid tool arguments' unless parsed.is_a?(Hash)
+
+        @blocks[index]['input'] = parsed
+      end
+    when 'message_delta'
+      @response.merge!(event.fetch('delta'))
+      (@response['usage'] ||= {}).merge!(event['usage']) if event['usage']
+    when 'message_stop'
+      @done = true
+    end
+  rescue KeyError
+    raise Invalid, 'incomplete message event'
+  end
+
+  def apply_anthropic_delta(block, input, delta)
+    case delta['type']
+    when 'text_delta'
+      append(block, 'text', delta['text'])
+      @phase = :answer
+    when 'thinking_delta'
+      append(block, 'thinking', delta['thinking'])
+      @phase = :thinking
+    when 'signature_delta'
+      append(block, 'signature', delta['signature'])
+    when 'input_json_delta'
+      input << delta.fetch('partial_json')
+    end
+  end
+
+  def index_for(event)
+    index = event['index']
+    raise Invalid, 'invalid block index' unless index.is_a?(Integer) && index >= 0
+
+    index
+  end
+
+  def append(target, key, part)
+    return if part.nil?
+    raise Invalid, 'invalid text fragment' unless part.is_a?(String)
+
+    (target[key] ||= +'') << part
+  end
+end

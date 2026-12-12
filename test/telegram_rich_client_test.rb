@@ -1,6 +1,10 @@
 require_relative 'test_helper'
 require 'json'
+require 'telegram/bot'
 require_relative '../lib/telegram_rich_client'
+require_relative '../lib/telegram_reply_progress'
+
+LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
 
 # Unit tests for the Rich Messages HTTP client. The HTTP layer is injected
 # (`http_post`) so nothing hits the network.
@@ -92,5 +96,67 @@ class TelegramRichClientTest < Minitest::Test
 
   def test_missing_token_raises
     assert_raises(TelegramRichClient::Error) { TelegramRichClient.new(token: '') }
+  end
+end
+
+class TelegramReplyProgressTest < Minitest::Test
+  def setup
+    @requests = []
+    @now = 0
+    @api = Telegram::Bot::Api.new('local-test')
+    @transport = Object.new
+    requests = @requests
+    @transport.define_singleton_method(:post) do |path, params|
+      requests << [path.split('/').last, params]
+      Struct.new(:status, :body).new(200, '{"ok":true,"result":true}')
+    end
+  end
+
+  def test_private_status_and_final_preview_share_a_draft_and_topic
+    progress = build_progress(rich: true)
+    @api.stub(:connection, @transport) do
+      progress.call(:thinking)
+      progress.call(:answer)
+      @now += 2
+      progress.call(:tool)
+      progress.preview('**Проверенный ответ**')
+    end
+
+    assert_equal ['sendRichMessageDraft'] * 3, @requests.map(&:first)
+    assert_equal [57], @requests.map { |_path, body| body[:draft_id] }.uniq
+    assert_equal [8], @requests.map { |_path, body| body[:message_thread_id] }.uniq
+    assert_equal ['<tg-thinking>Думаю…</tg-thinking>', '<tg-thinking>Выполняю запрос…</tg-thinking>', '**Проверенный ответ**'],
+      @requests.map { |_path, body| JSON.parse(body.fetch(:rich_message)).fetch('markdown') }
+  end
+
+  def test_group_progress_uses_topic_typing_and_throttles_requests
+    progress = build_progress(rich: false)
+    @api.stub(:connection, @transport) do
+      progress.call(:thinking)
+      progress.call(:answer)
+      @now += 4
+      progress.call(:tool)
+      progress.preview('final')
+    end
+
+    assert_equal [['sendChatAction', { chat_id: 1, message_thread_id: 8, action: 'typing' }]] * 2, @requests
+  end
+
+  def test_failed_draft_degrades_to_typing
+    progress = build_progress(rich: true)
+    @api.stub(:connection, -> { raise Timeout::Error }) { progress.call(:thinking) }
+    @now += 4
+    @api.stub(:connection, @transport) do
+      progress.call(:answer)
+      progress.preview('final')
+    end
+
+    assert_equal ['sendChatAction'], @requests.map(&:first)
+  end
+
+  private
+
+  def build_progress(rich:)
+    TelegramReplyProgress.new(api: @api, chat_id: 1, draft_id: 57, thread_id: 8, rich: rich, clock: -> { @now })
   end
 end

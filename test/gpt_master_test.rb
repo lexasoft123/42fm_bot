@@ -55,6 +55,13 @@ class FakeResponse
 end
 
 module HTTPartyStub
+  def self.with_post(post)
+    HTTParty.define_singleton_method(:post, post)
+    yield
+  ensure
+    HTTParty.singleton_class.remove_method(:post)
+  end
+
   def self.with_response(response)
     HTTParty.define_singleton_method(:post) { |*_| response }
     yield
@@ -68,6 +75,117 @@ module HTTPartyStub
     yield
   ensure
     HTTParty.singleton_class.remove_method(:post) rescue nil
+  end
+end
+
+class GptMasterStreamTest < BotTest
+  def test_openai_stream_reconstructs_text_reasoning_tools_and_usage
+    events = [
+      { choices: [{ index: 0, delta: { reasoning_content: 'внутренний текст' } }] },
+      { choices: [{ index: 0, delta: { content: 'Привет', tool_calls: [
+        { index: 0, id: 'tool-1', function: { name: 'weather', arguments: '{"city":' } }
+      ] } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [
+        { index: 0, function: { arguments: '"Москва"}' } }
+      ] }, finish_reason: 'tool_calls' }] },
+      { choices: [], usage: { prompt_tokens: 17, completion_tokens: 9 } },
+      '[DONE]'
+    ]
+    phases = []
+    streamed_post(events) do |request|
+      result = master('deepseek_override').call_raw(progress: phases.method(:<<))
+      message = result.dig('choices', 0, 'message')
+      assert_equal 'Привет', message['content']
+      assert_equal 'внутренний текст', message['reasoning_content']
+      assert_equal 'tool-1', message.dig('tool_calls', 0, 'id')
+      assert_equal({ 'city' => 'Москва' }, JSON.parse(message.dig('tool_calls', 0, 'function', 'arguments')))
+      assert_equal({ 'include_usage' => true }, request.fetch('stream_options'))
+      assert_equal true, request.fetch('stream')
+    end
+
+    assert_equal %i[thinking answer], phases.uniq
+    assert_equal [17, 9], ApiUsage.first.values_at(:input_tokens, :output_tokens)
+  end
+
+  def test_anthropic_stream_preserves_thinking_signature_and_tool_input
+    events = [
+      { type: 'message_start', message: { usage: { input_tokens: 7 }, content: [] } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'private' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 't', name: 'weather', input: {} } },
+      { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"city":"Рига"}' } },
+      { type: 'content_block_stop', index: 1 },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+      { type: 'message_stop' }
+    ]
+    streamed_post(events) do |request|
+      result = master('agent').call_raw(progress: ->(_phase) {})
+      assert_equal 'sig', result.dig('content', 0, 'signature')
+      assert_equal 'private', result.dig('content', 0, 'thinking')
+      assert_equal({ 'city' => 'Рига' }, result.dig('content', 1, 'input'))
+      refute request.key?('stream_options')
+    end
+    assert_equal [7, 5], ApiUsage.first.values_at(:input_tokens, :output_tokens)
+  end
+
+  def test_interrupted_stream_returns_no_completion
+    events = [{ choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: 'stop' }] }]
+    streamed_post(events) do
+      assert_nil master('openai').call_raw(progress: ->(_phase) {})
+    end
+    assert_equal 0, ApiUsage.count
+  end
+
+  def test_filtered_stream_discards_text_sent_before_refusal
+    events = [
+      { choices: [{ index: 0, delta: { content: 'filtered draft' } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }] },
+      '[DONE]'
+    ]
+    streamed_post(events) do
+      assert_raises(GptMaster::RefusalError) { master('openai').call_raw(progress: ->(_phase) {}) }
+    end
+  end
+
+  def test_provider_can_reject_streaming_and_receive_a_buffered_request
+    requests = []
+    post = lambda do |_url, body:, **|
+      requests << JSON.parse(body)
+      if requests.one?
+        FakeResponse.new(400, { 'error' => { 'param' => 'stream_options' } })
+      else
+        FakeResponse.new(200, { 'choices' => [{ 'message' => { 'content' => 'ok' } }] })
+      end
+    end
+    HTTPartyStub.with_post(post) do
+      assert_equal 'ok', master('openai').call_raw(progress: ->(_phase) {}).dig('choices', 0, 'message', 'content')
+    end
+    assert_equal true, requests.first['stream']
+    refute requests.last.key?('stream')
+    refute requests.last.key?('stream_options')
+  end
+
+  private
+
+  def master(setting)
+    GptMaster.new([{ role: 'user', content: 'request' }], setting: setting, report_errors: false)
+  end
+
+  def streamed_post(events)
+    request = {}
+    post = lambda do |_url, body:, **, &consume|
+      request.merge!(JSON.parse(body))
+      http = Net::HTTPOK.new('1.1', '200', 'OK')
+      http['Content-Type'] = 'text/event-stream; charset=utf-8'
+      wire = events.map { |event| "data: #{event.is_a?(String) ? event : event.to_json}\r\n\r\n" }.join.b
+      wire.bytes.each_slice(7) do |bytes|
+        consume.call(HTTParty::ResponseFragment.new(bytes.pack('C*'), http, nil))
+      end
+      FakeResponse.new(200, {})
+    end
+    HTTPartyStub.with_post(post) { yield request }
   end
 end
 
