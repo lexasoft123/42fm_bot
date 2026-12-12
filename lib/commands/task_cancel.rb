@@ -1,5 +1,6 @@
 require_relative '../task_cancellation'
 require_relative '../audio_attachment'
+require_relative '../image_job_status'
 
 module Commands
   class TaskCancel < Base
@@ -18,6 +19,9 @@ module Commands
         task_id: task_id, chat_id: chat_id, user_id: user.uid,
         forum_thread_id: forum_thread_id
       )
+      if outcome[:status] == :cancelled && bot&.api && ImageJobStatus.sync(task_id, bot.api) == :synced
+        return CommandResult.none
+      end
 
       text = case outcome[:status]
       when :cancelled

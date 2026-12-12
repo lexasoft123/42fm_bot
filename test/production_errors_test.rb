@@ -1058,6 +1058,35 @@ class GptHelpersWrapperTest < BotTest
     assert_equal 'hi there', Message.where(role: 'bot').last.body
   end
 
+  def test_agent_image_receipt_becomes_the_only_status_message
+    requests = []
+    api = Object.new
+    api.define_singleton_method(:sendMessage) do |**payload|
+      requests << payload
+      OpenStruct.new(message_id: 501)
+    end
+    responder = deliver_responder(api: api, thread_id: 99)
+    dispatch = lambda do |_context|
+      responder.instance_variable_set(:@matched_command, Commands::GptChat)
+      job = BackgroundTask.enqueue_agent_media!(
+        { chat_id: 100, user_initiated: true, message_id: 7 }, task_type: 'image_generate',
+        max_attempts: 60, params: { forum_thread_id: 99 }
+      )
+      CommandResult.text("Задача ##{job.id} поставлена в очередь.", reply_to_message_id: 7)
+    end
+
+    Dir.mktmpdir do |dir|
+      TelegramReplyReceipts.stub(:directory, dir) do
+        responder.stub(:dispatch, dispatch) { responder.respond }
+      end
+    end
+
+    assert_equal 1, requests.size
+    assert_equal [7, 99], [requests.first.dig(:reply_parameters, :message_id), requests.first[:message_thread_id]]
+    assert_equal 501, BackgroundTask.find_by!(task_type: 'image_generate').telegram_status_message_id
+    assert_equal 1, Message.where(chat_id: 100, role: 'bot').count
+  end
+
   # Text replies thread the originating message_thread_id into both the
   # Telegram send and the persisted row (forum-topic correctness).
   def test_deliver_text_propagates_thread_id

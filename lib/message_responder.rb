@@ -5,6 +5,7 @@ require 'unicode_utils'
 
 require './lib/message_sender'
 require_relative 'telegram_reply_receipts'
+require_relative 'image_job_status'
 require './lib/telegram_file'
 require './lib/reply_master'
 require './lib/gogolmogol'
@@ -111,6 +112,12 @@ class MessageResponder
     )
 
     result = dispatch(ctx)
+    if @matched_command == Commands::GptChat && result&.type == :text
+      jobs = BackgroundTask.agent_media_for_message(@chat_id, message.message_id)
+                            .where(task_type: 'image_generate').where.not(telegram_status_message_id: nil)
+      managed = publish_image_statuses(jobs)
+      return if managed.one? && result.payload == ImageJobStatus.queue_confirmation(managed.first.id)
+    end
     LOGGER.debug "[chat=#{@chat_id}] #{self.class.name}#respond: delivering #{result&.type}"
     deliver(result)
   rescue => e
@@ -178,13 +185,23 @@ class MessageResponder
 
     since = Time.at(message.date.to_i) - 60
     tasks = BackgroundTask.agent_media_for_message(@chat_id, message.message_id)
-                          .where('created_at >= ?', since).pluck(:id)
+                          .where('created_at >= ?', since).to_a
     return false if tasks.empty?
 
-    receipt = tasks.map { |task_id| "##{task_id}" }.join(', ')
-    deliver(CommandResult.text("Для этого запроса уже созданы задачи #{receipt}.",
-                               reply_to_message_id: message.message_id))
+    legacy = tasks - publish_image_statuses(tasks)
+    if legacy.any?
+      receipt = legacy.map { |task| "##{task.id}" }.join(', ')
+      deliver(CommandResult.text("Для этого запроса уже созданы задачи #{receipt}.",
+                                 reply_to_message_id: message.message_id))
+    end
     true
+  end
+
+  def publish_image_statuses(tasks)
+    tasks.select do |task|
+      task.task_type == 'image_generate' &&
+        ImageJobStatus.publish(task, @bot.api, thread_id: message.message_thread_id)
+    end
   end
 
   # SQLite "database is locked". The sqlite3 adapter raises it as a plain

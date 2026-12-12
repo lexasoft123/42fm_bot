@@ -1,5 +1,6 @@
 require_relative 'agent_event_emitter'
 require_relative 'task_delivery_errors'
+require_relative '../image_job_status'
 require_relative '../telegram_file'
 require_relative '../model_provider_client'
 require 'faraday'
@@ -536,6 +537,7 @@ class ImageGenTaskHandler
       return :failed
     end
 
+    ImageJobStatus.sync(task.id, api) if task.telegram_status_message_id&.positive?
     send_result = send_photo(api, task.chat_id, url, caption_for(p),
                              forum_thread_id: p['forum_thread_id']) do
       next false if p['delivery_ambiguous']

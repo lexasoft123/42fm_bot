@@ -4,6 +4,7 @@ require 'openssl'
 require 'socket'
 require 'set'
 require_relative 'agent/error_reporter'
+require_relative 'image_job_status'
 require_relative 'task_handlers/task_delivery_errors'
 
 class TaskRunner
@@ -114,6 +115,7 @@ class TaskRunner
   # still runs after a DB/dispatcher failure.
   def poll_cycle
     dispatch_pending
+    ImageJobStatus.sync_pending(@api)
   rescue => e
     LOGGER.error "#{self.class.name}: #{e.class}: #{e.message}"
     Agent::ErrorReporter.report_global(source: 'task_runner.poller', error: e)
@@ -142,6 +144,11 @@ class TaskRunner
     task = BackgroundTask.find_by(id: dispatch_id)
     return unless task && task.status == 'pending'
 
+    if task.task_type == 'image_generate' && task.telegram_status_message_id == 0
+      ImageJobStatus.publish(task, @api)
+      task.reload
+    end
+
     # Queued work gets one atomic first-start claim. Later poll/delivery cycles
     # remain dispatchable, but their phase is owned by the handler and must not
     # be rewritten to processing on every poll.
@@ -149,6 +156,7 @@ class TaskRunner
       return unless task.claim_start!
       task.reload
     end
+    ImageJobStatus.sync(task.id, @api) if task.telegram_status_message_id&.positive?
 
     handler_class = self.class.handler_for(task.task_type)
     unless handler_class
@@ -221,6 +229,8 @@ class TaskRunner
     elsif task.status == 'pending' && task.lifecycle_phase != 'retrying'
       task.mark_retrying!
     end
+  ensure
+    ImageJobStatus.sync(task.id, @api) if task&.telegram_status_message_id&.positive?
   end
 
   def deterministic_failure_event?(task)
@@ -257,7 +267,8 @@ class TaskRunner
       end
     else
       task.mark_failed!(reason)
-      unless task.task_type == 'web_search'
+      status_available = task.telegram_status_message_id&.positive? && task.telegram_status_version != 'uneditable'
+      unless task.task_type == 'web_search' || status_available
         notify_chat(task.chat_id, notice, forum_thread_id: Agent::ErrorReporter.task_forum_thread_id(task))
       end
     end

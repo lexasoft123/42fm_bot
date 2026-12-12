@@ -1,5 +1,6 @@
 require_relative 'image_failure_notice'
 require_relative 'task_delivery_errors'
+require_relative '../image_job_status'
 
 class FailureNoticeHandler
   DeliveryError = Class.new(StandardError)
@@ -8,6 +9,16 @@ class FailureNoticeHandler
     p = task.params_hash
     forum_thread_id = p['forum_thread_id']
     receipt = p['delivery_receipt']
+
+    if task.parent_task_id && !receipt
+      case ImageJobStatus.sync_failure_notice(task, api)
+      when :synced
+        task.mark_done!({ replied: false, user_notified: true }, delivery_status: 'delivered')
+        return :done
+      when :retry
+        return :pending
+      end
+    end
 
     unless receipt.is_a?(Hash)
       text = delivery_text(task, p)

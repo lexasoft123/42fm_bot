@@ -19,7 +19,22 @@ module TelegramReplyReceipts
   end
 
   def record(chat, origin, rows)
-    file = path(chat, origin)
+    write(path(chat, origin), rows)
+  end
+
+  def record_job_status(task_id, attrs, version)
+    write(job_status_path(task_id), [attrs.merge(job_status: { task_id: task_id, version: version })])
+  end
+
+  def job_status_pending?(task_id)
+    File.file?(job_status_path(task_id))
+  end
+
+  def job_status_path(task_id)
+    File.join(directory, "job-#{Integer(task_id)}.json")
+  end
+
+  def write(file, rows)
     directory = File.dirname(file)
     FileUtils.mkdir_p(directory, mode: 0o700)
     Tempfile.create('.pending-', directory) do |tmp|
@@ -43,7 +58,14 @@ module TelegramReplyReceipts
       ActiveRecord::Base.connection_pool.with_connection do
         Message.transaction do
           rows.each do |attrs|
+            status = attrs.delete('job_status')
             Message.find_or_create_by!(attrs.slice('chat_id', 'message_id')) { |row| row.assign_attributes(attrs) }
+            if status
+              BackgroundTask.where(id: status.fetch('task_id'), chat_id: attrs.fetch('chat_id'),
+                                   task_type: 'image_generate', telegram_status_message_id: -1)
+                            .update_all(telegram_status_message_id: attrs.fetch('message_id'),
+                                        telegram_status_version: status.fetch('version'))
+            end
           end
         end
       end

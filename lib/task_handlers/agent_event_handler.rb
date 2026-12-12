@@ -2,6 +2,7 @@ require 'cgi'
 require_relative '../agent/scratchpad'
 require_relative 'image_failure_notice'
 require_relative 'task_delivery_errors'
+require_relative '../image_job_status'
 
 class AgentEventHandler
   include ChatContext
@@ -31,6 +32,16 @@ class AgentEventHandler
         task.mark_done!({ event_type: event_type, replied: false, user_notified: true })
       end
       return :done
+    end
+
+    if task.parent_task_id && !p['reply_receipt']
+      case ImageJobStatus.sync_failure_notice(task, api)
+      when :synced
+        task.mark_done!({ event_type: event_type, replied: false, user_notified: true }, delivery_status: 'delivered')
+        return :done
+      when :retry
+        return :pending
+      end
     end
 
     text, fallback_used = cached_or_generated_reply(task, api, p, event_type, summary,
