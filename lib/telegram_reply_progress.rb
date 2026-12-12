@@ -30,6 +30,16 @@ class TelegramReplyProgress
   )
   IN_FLIGHT = Concurrent::Map.new
 
+  # Docker normally allows ten seconds between TERM and KILL. Give an accepted
+  # preview time to finish its final edit and persist the Telegram receipt.
+  def self.install_shutdown_hook
+    at_exit do
+      DELIVERY_POOL.shutdown
+      LOGGER.warn('Telegram reply delivery drain timed out') unless DELIVERY_POOL.wait_for_termination(8)
+    end
+    Signal.trap('TERM') { exit }
+  end
+
   def self.delivering?(chat_id, message_id)
     message_id && IN_FLIGHT[chat_id] == message_id
   end
@@ -139,6 +149,7 @@ class TelegramReplyProgress
     deadline = @clock.call + MAX_DRAFT_SECONDS
     acknowledged = 0
     previews.each_with_index do |preview, index|
+      break unless DELIVERY_POOL.running?
       break if @clock.call >= deadline
 
       break unless send_draft(:send_message_draft, text: preview)

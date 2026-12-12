@@ -1,6 +1,6 @@
 require './lib/reply_markup_formatter'
 require './lib/app_configurator'
-require './lib/telegram_rich_client'
+require_relative 'telegram_reply_progress'
 require_relative 'task_handlers/task_delivery_errors'
 
 class MessageSender
@@ -162,6 +162,7 @@ class MessageSender
   def reveal_intermediate_frames(message_id, progress, frames)
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + MAX_PREVIEW_SECONDS
     frames.each do |frame|
+      break unless TelegramReplyProgress::DELIVERY_POOL.running?
       progress.pause
       break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
 

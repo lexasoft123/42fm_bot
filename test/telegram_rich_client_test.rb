@@ -194,6 +194,40 @@ class TelegramReplyProgressTest < Minitest::Test
     assert_equal ['sendChatAction'], @requests.map(&:first)
   end
 
+  def test_term_waits_for_an_accepted_reply_delivery
+    child = <<~'RUBY'
+      require './lib/telegram_reply_progress'
+      require 'logger'
+      LOGGER = Logger.new(IO::NULL)
+      TelegramReplyProgress.install_shutdown_hook
+      progress = TelegramReplyProgress.new(api: nil, chat_id: 1, message_id: 57, thread_id: nil)
+      STDOUT.sync = true
+      progress.enqueue('Достаточно длинный ответ.') do
+        puts 'accepted'
+        sleep 0.01 while TelegramReplyProgress::DELIVERY_POOL.running?
+        puts 'completed'
+      end
+      sleep
+    RUBY
+    io = IO.popen([RbConfig.ruby, '-e', child])
+    Timeout.timeout(10) do
+      assert_equal "accepted\n", io.gets
+      Process.kill('TERM', io.pid)
+      assert_equal "completed\n", io.gets
+      io.close
+      assert_predicate $?, :success?
+    end
+  ensure
+    if io && !io.closed?
+      begin
+        Process.kill('KILL', io.pid)
+      rescue Errno::ESRCH
+        # The child exited while the test was handling the failure.
+      end
+      io.close
+    end
+  end
+
   def test_reveal_frames_grow_and_keep_spoilers_hidden
     progress = build_progress
     pool = TelegramReplyProgress::DELIVERY_POOL

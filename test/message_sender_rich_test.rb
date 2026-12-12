@@ -84,6 +84,17 @@ class MessageSenderRichTest < Minitest::Test
     assert_empty sent_messages
   end
 
+  def test_shutdown_skips_intermediate_edits_and_delivers_the_final_answer
+    rich = FakeRich.new(result: { 'message_id' => 777 })
+    message_sender = sender(rich: rich, text: 'Полный ответ.')
+    TelegramReplyProgress::DELIVERY_POOL.stub(:running?, false) do
+      assert_equal 777, message_sender.send_animated(NoPause.new(0), ['Пол', 'Полный'])
+    end
+    assert_equal ['Полный ответ.'], rich.edits.map { |edit| edit.fetch(:markdown) }
+    assert_equal 'Полный ответ.', message_sender.delivered_text
+    assert_nil message_sender.delivery_error
+  end
+
   def test_animated_reply_retries_the_final_edit_by_id_after_an_ambiguous_result
     rich = FakeRich.new(result: { 'message_id' => 777 })
     rich.define_singleton_method(:edit_rich) do |**params|

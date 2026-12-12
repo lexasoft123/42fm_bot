@@ -15,6 +15,8 @@ begin
   GPT_LOGGER     = config.gpt_logger
   logger = LOGGER
 
+  TelegramReplyProgress.install_shutdown_hook
+
   logger.debug 'Starting telegram bot'
 
   @radio = Radio.new
