@@ -3808,13 +3808,14 @@ class RunnerTest < BotTest
     assert_equal 12, tctx[:forum_thread_id]
   end
 
-  # Audio on the message itself: "attached" wording, all Suno options listed.
+  # An attachment supplies metadata for the model and a file ID for tools.
   def test_audio_hint_for_attached_audio
     audio = { file_id: 'F', title: 'Демо', duration: 178, mime_type: 'audio/mpeg', source: :message }
     runner = build_runner(text: 'сделай кавер', user: @user, audio: audio)
     hint = runner.send(:audio_hint)
     assert_match(/К сообщению прикреплён аудиофайл/, hint)
-    assert_match(/separate_vocals/, hint)
+    assert_includes hint, 'Звук в модель не передан'
+    refute_includes hint, 'separate_vocals'
     assert_equal :message, runner.instance_variable_get(:@tool_ctx)[:audio_source]
   end
 
