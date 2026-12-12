@@ -431,6 +431,16 @@ class RunnerTest < BotTest
     assert_equal 1, r.last_turn_metrics[:tool_calls]
   end
 
+  def test_requester_uid_is_distinct_from_message_id_for_same_name_speakers
+    rows = [{ 'id' => 301, 'role' => 'user', 'who' => { 'uid' => 302, 'first_name' => 'Лина' }, 'msg' => 'Я играю на флейте.' }]
+    user = OpenStruct.new(uid: 301, name: nil, first_name: 'Лина', role: 'member')
+    runner = build_runner(text: 'Кто из нас играет на флейте?', user: user, requester_uid: 301, message_id: 302, context: rows.to_json)
+    prompt = runner.send(:build_initial_content).join
+    assert_includes prompt, 'Автор текущего запроса: who.uid=301.'
+    event = build_runner(text: 'Событие', user: user, requester_uid: 301, user_initiated: false, context: rows.to_json)
+    refute_includes event.send(:build_initial_content).join, 'Автор текущего запроса:'
+  end
+
   def test_routing_prompt_identifies_the_actual_replied_to_author
     rows = [7, 8].map { |id| { 'id' => id, 'role' => 'user', 'who' => { 'uid' => 100 + id }, 'msg' => 'Обсуждаем эфир' } }
     runner = build_runner(text: 'Расскажи о нём', user: @user, reply_to_message_id: 7, context: rows.to_json)

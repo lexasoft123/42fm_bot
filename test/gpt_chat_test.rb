@@ -249,6 +249,17 @@ class GptChatExecuteTest < BotTest
     end
   end
 
+  def test_sender_chat_does_not_identify_its_anonymous_sender_as_the_requester
+    chat = command('бот привет', type: 'supergroup')
+    input = chat.send(:message)
+    input.from.id = @user.uid
+    chat.execute
+    assert_equal @user.uid, Agent::Runner.last_kwargs[:requester_uid]
+    input.sender_chat = input.chat
+    chat.execute
+    assert_nil Agent::Runner.last_kwargs[:requester_uid]
+  end
+
   def test_prefixed_text_is_stripped_before_the_agent
     command('бот привет').execute
     assert_equal 'привет', Agent::Runner.last_kwargs[:text]

@@ -78,7 +78,7 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
       @progress = progress if user_initiated
       @text       = text
       @context    = context
@@ -98,6 +98,7 @@ module Agent
       # request, so the draw-directive watchdog must stay OFF there — otherwise
       # it would re-trigger image-gen on the very loop built to prevent that.
       @user_initiated = user_initiated
+      @requester_uid = requester_uid
       @tools_enabled = tools_enabled
       @denied_tools = []
       @excluded_tools = Array(excluded_tools).map(&:to_s)
@@ -838,6 +839,9 @@ module Agent
         .gsub('{CONTEXT}')    { @context.to_s }
         .gsub('{KNOWLEDGE}')  { @knowledge.to_s }
         .gsub('{SCRATCHPAD}') { scratchpad }
+      if @user_initiated && @requester_uid.is_a?(Integer) && @requester_uid.positive? && @requester_uid == @user&.uid
+        content += "\nАвтор текущего запроса: who.uid=#{@requester_uid}. В истории who.uid обозначает аккаунт, id — сообщение."
+      end
       if (target = proof_reply)
         reply = target.slice('id', 'role', 'who')
         content += "\nТекущий запрос отправлен в ответ на это сообщение из истории: #{JSON.generate(reply)}."

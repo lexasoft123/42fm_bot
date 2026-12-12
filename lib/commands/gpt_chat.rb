@@ -89,7 +89,7 @@ module Commands
           knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup) : ''),
           local_chat_lookup: !local_lookup.nil?,
           public_nickname_search: local_lookup&.public_search,
-          radio: radio, chat_id: chat_id, user: user, api: bot&.api,
+          radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,
           image: replied_image, phrase: phrase, audio: audio,
           photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,
           reply_to_message_id: message.reply_to_message&.message_id,

@@ -7,6 +7,12 @@ module Commands
 
     private
 
+    def requester_uid
+      return if message.try(:sender_chat)
+
+      message.try(:from)&.id
+    end
+
     def with_reply_progress(forum_chat:, turn: nil)
       progress = TelegramReplyProgress.for(api: bot&.api, message: message, forum_chat: forum_chat, turn: turn)
       return yield nil unless progress

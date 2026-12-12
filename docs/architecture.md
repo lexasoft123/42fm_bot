@@ -1300,3 +1300,5 @@ The bot handles explicit requests about the last 1–300 saved messages locally 
 If the DeepSeek grounding endpoint rejects a paid request with HTTP 402, the skills worker records the time in the enrolled chat’s private exchange directory. The agent leaves Recall and Reflect out of its tool list for five minutes and continues to offer SQLite knowledge search. The marker has no effect on other chats or on delivery of an answer the worker has already verified.
 
 When tool authorization times out, the runner logs the tool name and reports that the tool never started. Queued web search follows the same rule.
+
+Direct user-initiated agent turns identify the requester by the same Telegram account UID used in history rows, independently of display names and message IDs. Posts on behalf of a chat and scheduled events omit the requester UID.
