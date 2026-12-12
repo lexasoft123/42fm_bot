@@ -794,6 +794,13 @@ module Agent
         .gsub('{CONTEXT}')    { @context.to_s }
         .gsub('{KNOWLEDGE}')  { @knowledge.to_s }
         .gsub('{SCRATCHPAD}') { scratchpad }
+      if (target = proof_reply)
+        reply = target.slice('id', 'role', 'who')
+        content += "\nТекущий запрос отправлен в ответ на это сообщение из истории: #{JSON.generate(reply)}."
+        if target['role'] == 'user'
+          content += " Когда пользователь просит характеристику «этого человека» без имени или другого уточнения, имеется в виду отправитель этой реплики (reply_author_profile). Если просит о том, кого упомянули в реплике, предметом запроса является упомянутый человек."
+        end
+      end
       content += "\n\n#{audio_hint}" if @audio
       if exact_quote_request?
         if quote_explanation_requested?
@@ -1006,7 +1013,7 @@ module Agent
       end
 
       effective_ctx = @tool_ctx
-      if name.to_s == 'hindsight_recall' && input.is_a?(Hash) && input['use_reply_context'] == true && (target = proof_reply)
+      if name.to_s == 'hindsight_recall' && input.is_a?(Hash) && input['target'] == 'reply_content' && (target = proof_reply)
         subject = target['quote'].presence || target['msg']
         effective_ctx = @tool_ctx.merge(recall_subject: subject.to_s.strip[0, 500])
       end

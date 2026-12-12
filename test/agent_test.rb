@@ -389,7 +389,7 @@ class RunnerTest < BotTest
       Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 7,
         task_type: 'hindsight_memory', delivery: 'pending', user_text: 'Ищу.')
     })
-    FakeGptMaster.enqueue(anthropic_text('Это Антон.'), 'GAP', anthropic_tool_call('hindsight_recall', { 'use_reply_context' => true }))
+    FakeGptMaster.enqueue(anthropic_text('Это Антон.'), 'GAP', anthropic_tool_call('hindsight_recall', { 'target' => 'reply_content' }))
     r = build_runner(text: 'А кто тогда вёл эфир?', user: @user, reply_to_message_id: 7,
       context: [{ 'id' => 7, 'role' => 'bot', 'msg' => 'Вспоминали прошлый эфир.' }].to_json,
       knowledge: '[{"fact":"Ведущая — Лада"}]')
@@ -397,6 +397,13 @@ class RunnerTest < BotTest
     review = FakeGptMaster.calls.find { |call| call[:method] == :call }
     assert_equal 'Вспоминали прошлый эфир.', JSON.parse(review.fetch(:messages).first[:content]).fetch('reply_target').fetch('msg')
     assert_equal 1, r.last_turn_metrics[:tool_calls]
+  end
+
+  def test_routing_prompt_identifies_the_actual_replied_to_author
+    rows = [7, 8].map { |id| { 'id' => id, 'role' => 'user', 'who' => { 'uid' => 100 + id }, 'msg' => 'Обсуждаем эфир' } }
+    runner = build_runner(text: 'Расскажи о нём', user: @user, reply_to_message_id: 7, context: rows.to_json)
+    prompt = runner.send(:build_initial_content).join
+    assert_includes prompt, "Текущий запрос отправлен в ответ на это сообщение из истории: #{rows.first.except('msg').to_json}"
   end
 
   def test_self_contained_memory_question_ignores_reply_target
