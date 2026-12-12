@@ -155,29 +155,12 @@ class GptChatExecuteTest < BotTest
     c
   end
 
-  def test_quoted_word_is_checked_locally_in_every_chat
-    request = 'бот «Топот» — это палиндром?'
-    [true, false].each do |enrolled|
-      HindsightMemory.stub(:configured_chat?, enrolled) do
-        c = command(request, type: 'supergroup')
-        c.define_singleton_method(:get_relevant_knowledge) { |_| raise 'unexpected embedding' }
-        assert_match(/\AДа/, c.execute.payload)
-        assert_nil Agent::Runner.last_kwargs
-      end
-    end
-  end
-
-  def test_setting_filters_generated_palindrome_list_before_delivery
-    draft = Object.new
-    draft.define_singleton_method(:run) { "1. Топот\n2. Скала" }
-    q = 'бот Придумай 2 палиндрома'
-    Agent::Runner.stub(:new, draft) do
-      PalindromeList.stub(:enabled?, true) do
-        assert_equal "Подходящих примеров — 1 из 2.\n1. Топот", command(q).execute.payload
-      end
-      PalindromeList.stub(:enabled?, false) do
-        assert_equal draft.run, command(q).execute.payload
-      end
+  def test_wordplay_questions_deliver_the_agent_answer
+    answer = 'Да. Слово «топот» одинаково читается в обе стороны.'
+    runner = Object.new
+    runner.define_singleton_method(:run) { answer }
+    Agent::Runner.stub(:new, runner) do
+      assert_equal answer, command('бот «Топот» — это палиндром?', type: 'supergroup').execute.payload
     end
   end
 

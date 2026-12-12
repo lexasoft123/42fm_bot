@@ -71,7 +71,6 @@ TEST_FILES := \
 	test/access_request_test.rb \
 	test/telegram_rich_client_test.rb \
 	test/message_sender_rich_test.rb \
-	test/palindrome_check_test.rb \
 	test/gpt_chat_test.rb \
 	test/production_agent_quality_eval_test.rb
 

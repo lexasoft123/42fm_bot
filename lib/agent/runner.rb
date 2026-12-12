@@ -1,5 +1,4 @@
 require_relative '../hindsight_memory'
-require_relative '../palindrome_list'
 require 'erb'
 require 'timeout'
 require 'uri'
@@ -783,9 +782,6 @@ module Agent
         .gsub('{KNOWLEDGE}')  { @knowledge.to_s }
         .gsub('{SCRATCHPAD}') { scratchpad }
       content += "\n\n#{audio_hint}" if @audio
-      if @user_initiated && !@photo_source_present && !@audio && PalindromeList.enabled? && PalindromeList.request?(@text)
-        content += "\n\n[#{PalindromeList::HINT}]"
-      end
       if exact_quote_request?
         if quote_explanation_requested?
           content += "\n[Дай цитату первой. Объяснение её смысла вынеси в отдельный абзац с пометкой «Пояснение:».]"

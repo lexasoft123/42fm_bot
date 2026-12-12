@@ -4,8 +4,6 @@ require_relative '../telegram_file'
 require_relative '../audio_attachment'
 require_relative '../pending_audio_request'
 require_relative '../chat_history_window'
-require_relative '../palindrome_check'
-require_relative '../palindrome_list'
 require_relative '../hindsight_memory'
 require_relative '../chat_context/local_lookup'
 
@@ -76,10 +74,6 @@ module Commands
       replied_image = download_photo(file_id) if file_id
       audio = attached_audio
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
-      if !photo_message && !audio
-        checked = PalindromeCheck.answer(text, reply: reply_source)
-        return CommandResult.text(checked, reply_to_message_id: message.message_id) if checked
-      end
       history = context_with_live_reply(get_chat_context, reply_source)
       local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
       if local_lookup&.clarify
@@ -101,7 +95,6 @@ module Commands
         forum_thread_id: thread_id, forum_chat: forum_chat,
         private_chat: message.chat&.type == 'private'
       ).run
-      reply = PalindromeList.validate(text, reply) if PalindromeList.enabled? && !photo_message && !audio
       CommandResult.text(reply, reply_to_message_id: message.message_id)
     end
 
