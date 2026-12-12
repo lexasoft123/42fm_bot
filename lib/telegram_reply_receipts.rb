@@ -1,6 +1,8 @@
 require 'fileutils'
 require 'json'
 require 'tempfile'
+require 'concurrent-ruby'
+require_relative 'telegram_rich_client'
 
 # A replacement and its preview are two confirmed Telegram deliveries. Keep
 # their receipts on the database volume until both history rows commit.
@@ -15,7 +17,9 @@ module TelegramReplyReceipts
   end
 
   def pending?(chat, origin)
-    origin.is_a?(Integer) && (File.file?(path(chat, origin)) || File.file?(preview_path(chat, origin)))
+    return false unless origin.is_a?(Integer)
+
+    [path(chat, origin), preview_path(chat, origin), final_edit_path(chat, origin)].any? { |file| File.file?(file) }
   end
 
   def record(chat, origin, rows, replace_body: false)
@@ -29,6 +33,22 @@ module TelegramReplyReceipts
 
   def preview_path(chat, origin)
     File.join(directory, "#{Integer(chat)}-#{Integer(origin)}-preview.json")
+  end
+
+  def final_edit_path(chat, origin)
+    File.join(directory, "#{Integer(chat)}-#{Integer(origin)}-final-edit.json")
+  end
+
+  def defer_final_edit(chat, origin, attrs, retry_after:)
+    schedule_final_edit(final_edit_path(chat, origin), attrs.merge(replace_body: true), retry_after)
+  end
+
+  # The scheduled task leaves delivery workers free during the cooldown.
+  # After a restart, the recurring receipt sweep picks up the saved edit.
+  def schedule_final_edit(file, attrs, retry_after)
+    delay = [retry_after.to_i, 1].max + 0.05
+    write(file, [attrs.merge('final_edit_after' => Time.now.to_f + delay)], flush: false)
+    Concurrent::ScheduledTask.execute(delay) { flush(file) }
   end
 
   def discard_preview(chat, origin, message_id)
@@ -76,9 +96,16 @@ module TelegramReplyReceipts
   def flush(file)
     File.open(file) do |io|
       return unless io.flock(File::LOCK_EX | File::LOCK_NB)
-      return unless File.exist?(file)
+      return unless File.stat(file).ino == io.stat.ino
 
       rows = JSON.parse(io.read)
+      if rows.first&.key?('final_edit_after')
+        return unless deliver_deferred_edit(file, rows.first)
+
+        # Acknowledge the Telegram edit durably before attempting the DB write.
+        rows.first.delete('final_edit_after')
+        write(file, rows, flush: false)
+      end
       ActiveRecord::Base.connection_pool.with_connection do
         Message.transaction do
           rows.each do |attrs|
@@ -101,5 +128,30 @@ module TelegramReplyReceipts
     # Another worker finished this file first.
   rescue ActiveRecord::ActiveRecordError => e
     LOGGER.warn "Telegram reply accepted, history persistence pending: #{e.class}" if defined?(LOGGER)
+  end
+
+  def deliver_deferred_edit(file, attrs)
+    return false if Time.now.to_f < attrs.fetch('final_edit_after')
+
+    client = TelegramRichClient.new(token: Settings.telegram['token'])
+    target = { chat_id: attrs.fetch('chat_id'), message_id: attrs.fetch('message_id') }
+    begin
+      client.edit_rich(**target, markdown: attrs.fetch('body'))
+    rescue TelegramRichClient::FormattingRejected
+      client.edit_literal(**target, text: attrs.fetch('body'))
+    end
+    true
+  rescue TelegramRichClient::RateLimited => e
+    schedule_final_edit(file, attrs, e.retry_after)
+    false
+  rescue TelegramRichClient::Uneditable, TelegramRichClient::FormattingRejected => e
+    LOGGER.warn "[chat=#{attrs['chat_id']}] Telegram deferred final edit rejected: #{e.class}" if defined?(LOGGER)
+    File.unlink(file)
+    false
+  rescue TelegramRichClient::Error => e
+    LOGGER.warn "[chat=#{attrs['chat_id']}] Telegram deferred final edit pending: #{e.class}" if defined?(LOGGER)
+    false
+  ensure
+    client&.close
   end
 end

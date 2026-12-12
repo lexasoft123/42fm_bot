@@ -222,12 +222,18 @@ class GptMaster
     answer_preview&.call(nil)
     progress.call(:thinking)
     stream = nil
+    started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     response = post_request(body) do |fragment|
       next unless fragment.code == 200 && fragment.http_response.content_type == 'text/event-stream'
 
-      stream ||= GptResponseStream.new(anthropic: anthropic?, progress: progress, &answer_preview)
+      unless stream
+        took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at) * 1000).round
+        LOGGER.debug "#{tag}#call_raw: first stream fragment after #{took_ms}ms"
+        stream = GptResponseStream.new(anthropic: anthropic?, progress: progress, &answer_preview)
+      end
       stream.feed(fragment)
     end
+    LOGGER.debug "#{tag}#call_raw: received a buffered response to a stream request" if response.code == 200 && !stream
     [response, stream&.result]
   end
 

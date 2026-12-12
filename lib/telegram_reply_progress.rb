@@ -19,6 +19,7 @@ class TelegramReplyProgress
   MIN_FRAME_STEP = 8
   MAX_PREVIEW_FRAMES = 9
   MIN_LIVE_TAIL_GRAPHEMES = 16
+  MAX_GROUP_FINISH_FRAMES = 4
   TOOL_STATUSES = {
     'google_search' => '🔎 Ищу в интернете…',
     'queue_web_search' => '🔎 Готовлю поиск…',
@@ -94,7 +95,12 @@ class TelegramReplyProgress
   end
 
   def preview_answer(text)
-    @live_reply.offer(text && visible_answer(text))
+    visible = text && visible_answer(text)
+    if !@answer_preview_offered && visible && visible.strip.length >= TelegramLiveReply::MIN_VISIBLE_CHARS
+      @answer_preview_offered = true
+      LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram first answer prefix available"
+    end
+    @live_reply.offer(visible)
   end
 
   def call(phase = nil)
@@ -154,6 +160,10 @@ class TelegramReplyProgress
 
     DELIVERY_POOL.post do
       LOGGER.debug "[chat=#{chat_id}] Telegram reply preview started: #{frames.size} prefixes"
+      if frames.empty? && DELIVERY_POOL.running? && wait_for_visible_preview?(reply)
+        delay = @live_reply.update_delay
+        pause(delay) if delay.positive? && delay <= TelegramLiveReply::EDIT_INTERVAL
+      end
       yield frames
     ensure
       IN_FLIGHT.delete(chat_id)
@@ -164,7 +174,7 @@ class TelegramReplyProgress
     false
   end
 
-  def pause(seconds = FRAME_INTERVAL)
+  def pause(seconds = @private_chat ? FRAME_INTERVAL : TelegramLiveReply::EDIT_INTERVAL)
     sleep seconds
   end
 
@@ -187,14 +197,14 @@ class TelegramReplyProgress
     return false unless draft_available?
     return false if reply.encode(Encoding::UTF_16LE).bytesize / 2 > MAX_DRAFT_UNITS
 
-    previews = protected_content_offset(reply) ? frames : frames + [reply]
+    previews = (frames + [visible_answer(reply).rstrip]).uniq
     deadline = @clock.call + MAX_DRAFT_SECONDS
     acknowledged = 0
     previews.each_with_index do |preview, index|
       break unless DELIVERY_POOL.running?
       break if @clock.call >= deadline
 
-      break unless send_draft(:send_message_draft, text: preview)
+      break unless show_live_draft(preview)
 
       acknowledged += 1
       pause(index == previews.length - 1 ? FINAL_DRAFT_DWELL : FRAME_INTERVAL)
@@ -208,6 +218,13 @@ class TelegramReplyProgress
 
   private
 
+  def wait_for_visible_preview?(reply)
+    return true if @live_reply.message_id
+
+    text = @live_reply.last_text
+    text && !text.empty? && reply.start_with?(text)
+  end
+
   # A fast provider can finish before the next live update. Reveal the
   # verified suffix on the same preview if it extends what the user saw.
   def live_finish_frames(reply)
@@ -219,12 +236,32 @@ class TelegramReplyProgress
     return [] if (draft && previous.empty?) || visible.take(previous.length) != previous
 
     remaining = visible.length - previous.length
-    return [] if remaining < MIN_LIVE_TAIL_GRAPHEMES
+    return [] if remaining <= 0 || (!draft && remaining < MIN_LIVE_TAIL_GRAPHEMES)
 
-    cuts = draft ? [remaining.fdiv(2).ceil, remaining] :
-                   [remaining.fdiv(3).ceil, (remaining * 2).fdiv(3).ceil]
-    cuts.map { |cut| visible.take(previous.length + cut).join.rstrip }
+    cuts = if !draft
+      group_finish_offsets(visible.length, previous.length)
+    elsif remaining < MIN_LIVE_TAIL_GRAPHEMES
+      [visible.length]
+    else
+      [previous.length + remaining.fdiv(2).ceil, visible.length]
+    end
+    cuts.map { |cut| visible.take(cut).join.rstrip }
         .uniq.reject { |frame| frame == @live_reply.last_text || (!draft && frame == reply) }
+  end
+
+  def group_finish_offsets(total, displayed)
+    offsets = []
+    if displayed.zero?
+      displayed = TelegramLiveReply::GROUP_FIRST_PREVIEW_GRAPHEMES
+      offsets << displayed
+    end
+
+    remaining = total - displayed
+    steps = (remaining - 1) / TelegramLiveReply::GROUP_PREVIEW_STEP_GRAPHEMES
+    frame_count = [steps, MAX_GROUP_FINISH_FRAMES - offsets.length].min
+    # Distribute the remaining verified text across preview edits and the final edit.
+    frame_count.times { |index| offsets << displayed + (remaining * (index + 1) / (frame_count + 1)) }
+    offsets
   end
 
   def visible_answer(text)
@@ -254,21 +291,33 @@ class TelegramReplyProgress
   end
 
   def draft_available?
-    @private_chat && @message_id.is_a?(Integer) && @message_id.positive? && @api.respond_to?(:send_message_draft)
+    @private_chat && @message_id.is_a?(Integer) && @message_id.positive? &&
+      (@api.respond_to?(:send_rich_message_draft) || @api.respond_to?(:send_message_draft))
   end
 
   def show_live_draft(text)
     return show_thinking_draft(@tool_status) if text.empty?
 
-    send_draft(:send_message_draft, text: text)
+    send_reply_draft(block: { type: 'paragraph', text: text }, plain: text)
   end
 
   def show_thinking_draft(status)
-    if @api.respond_to?(:send_rich_message_draft)
-      rich_message = { blocks: [{ type: 'thinking', text: status || TelegramLiveReply::THINKING_TEXT }] }
-      return true if send_draft(:send_rich_message_draft, rich_message: rich_message)
+    send_reply_draft(block: { type: 'thinking', text: status || TelegramLiveReply::THINKING_TEXT }, plain: '')
+  end
+
+  def send_reply_draft(block:, plain:)
+    if @draft_mode != :plain && @api.respond_to?(:send_rich_message_draft)
+      rich_message = { blocks: [block], skip_entity_detection: true }
+      acknowledged = send_draft(:send_rich_message_draft, rich_message: rich_message)
+      # Once shown, keep the same renderer as well as the chat, topic and draft ID.
+      @draft_mode = :rich if acknowledged
+      return acknowledged if @draft_mode == :rich
     end
-    send_draft(:send_message_draft, text: TelegramLiveReply::THINKING_TEXT)
+    return false unless @api.respond_to?(:send_message_draft)
+
+    acknowledged = send_draft(:send_message_draft, text: plain)
+    @draft_mode = :plain if acknowledged
+    acknowledged
   end
 
   def send_draft(method, **params)
@@ -287,10 +336,19 @@ class TelegramReplyProgress
   end
 
   def render_frames(reply)
-    return [] unless reply.is_a?(String) && reply.length.between?(8, TelegramRichClient::MAX_CHARS)
+    return [] unless reply.is_a?(String) && reply.length.between?(1, TelegramRichClient::MAX_CHARS)
 
-    boundary = protected_content_offset(reply) || reply.length
-    characters = reply[0...boundary].grapheme_clusters
+    characters = visible_answer(reply).grapheme_clusters
+    unless @private_chat
+      return [] if characters.size <= TelegramLiveReply::GROUP_FIRST_PREVIEW_GRAPHEMES
+
+      return group_finish_offsets(characters.length, 0).filter_map do |length|
+        prefix = characters.take(length).join.rstrip
+        prefix unless prefix.empty?
+      end.uniq
+    end
+
+    return [characters.join] if characters.any? && characters.size <= FIRST_FRAME_GRAPHEMES && draft_available?
     return [] if characters.size <= FIRST_FRAME_GRAPHEMES
 
     remaining = characters.size - FIRST_FRAME_GRAPHEMES

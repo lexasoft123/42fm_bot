@@ -217,14 +217,14 @@ class TelegramReplyProgressTest < Minitest::Test
       progress.track do
         progress.preview_answer('Это первые')
         progress.call
-        assert_equal ['Это первые'], @requests.filter_map { |_, payload| payload[:text] }
+        assert_equal ['Думаю…', 'Это первые'], draft_blocks.map { |block| block.fetch('text') }
         progress.preview_answer('Это первые слова ||секрет||')
         @now += 0.5
         progress.call
         assert_equal 2, @requests.size
         @now += 0.5
         progress.call
-        assert_equal ['Это первые', 'Это первые слова'], @requests.filter_map { |_, payload| payload[:text] }
+        assert_equal ['Думаю…', 'Это первые', 'Это первые слова'], draft_blocks.map { |block| block.fetch('text') }
       end
       progress.stub(:pause, ->(seconds) { @now += seconds }) do
         TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
@@ -235,14 +235,37 @@ class TelegramReplyProgressTest < Minitest::Test
       end
     end
 
-    assert_equal 'sendRichMessageDraft', @requests.first.first
-    assert_equal 'Думаю…', JSON.parse(@requests.first.last.fetch(:rich_message)).dig('blocks', 0, 'text')
+    assert_equal ['sendRichMessageDraft'] * 5, @requests.map(&:first)
+    assert_equal %w[thinking paragraph paragraph paragraph paragraph], draft_blocks.map { |block| block.fetch('type') }
     assert_equal [57] * 5, @requests.map { |_, payload| payload[:draft_id] }
-    assert_equal 'Это первые слова проверенного ответа с пояснением.', @requests.last.last[:text]
-    refute @requests.any? { |_, payload| payload[:text].to_s.include?('секрет') }
+    assert_equal 'Это первые слова проверенного ответа с пояснением.', draft_blocks.last.fetch('text')
+    refute draft_blocks.any? { |block| block.fetch('text').include?('секрет') }
     TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
       assert progress.enqueue('Это уже проверенный ответ.') { |frames| assert_empty frames }
     end
+  end
+
+  def test_group_final_keeps_its_edit_slot_when_the_remaining_text_needs_no_preview
+    progress = build_progress
+    live = progress.live_reply
+    events = []
+    live.stub(:published?, true) do
+      live.stub(:message_id, 88) do
+        live.stub(:last_text, 'abcdefgh') do
+          live.stub(:update_delay, 0.87) do
+            progress.stub(:pause, ->(seconds) { events << seconds }) do
+              TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
+                assert progress.enqueue('abcdefghijklmnopqrstuvwxyz12') { |frames|
+                  assert_empty frames
+                  events << :final
+                }
+              end
+            end
+          end
+        end
+      end
+    end
+    assert_equal [0.87, :final], events
   end
 
   def test_typing_timeout_allows_the_next_heartbeat
@@ -306,8 +329,8 @@ class TelegramReplyProgressTest < Minitest::Test
     refute TelegramReplyProgress.delivering?(1, 57)
   end
 
-  def test_long_reply_starts_small_and_grows_within_the_edit_budget
-    progress = build_progress
+  def test_long_private_reply_starts_small_and_grows_within_the_draft_budget
+    progress = build_progress(private_chat: true)
     reply = '👩‍🎤' + ('а' * 159)
     pool = TelegramReplyProgress::DELIVERY_POOL
     pool.stub(:post, ->(&work) { work.call; true }) do
@@ -341,11 +364,10 @@ class TelegramReplyProgressTest < Minitest::Test
       end
     end
 
-    assert_equal %w[sendRichMessageDraft sendRichMessageDraft sendMessageDraft sendMessageDraft sendMessageDraft],
-                 @requests.map(&:first)
+    assert_equal ['sendRichMessageDraft'] * 5, @requests.map(&:first)
     assert_equal [57] * 5, @requests.map { |_method, params| params.fetch(:draft_id) }
     assert_equal [8] * 5, @requests.map { |_method, params| params.fetch(:message_thread_id) }
-    assert_equal ['**Доб', '**Добрый вечер.**', reply], @requests.filter_map { |_method, params| params[:text] }
+    assert_equal ['Думаю…', 'Думаю…', '**Доб', '**Добрый вечер.**', reply], draft_blocks.map { |block| block.fetch('text') }
     assert_equal [0.4, 0.4, 0.8], pauses
     refute @requests.any? { |_method, params| params.key?(:parse_mode) }
   end
@@ -363,7 +385,7 @@ class TelegramReplyProgressTest < Minitest::Test
     assert_equal [
       ['sendChatAction', { chat_id: 1, message_thread_id: 8, action: 'typing' }],
       ['sendRichMessageDraft', { chat_id: 1, message_thread_id: 8, draft_id: 57,
-                                 rich_message: '{"blocks":[{"type":"thinking","text":"Думаю…"}]}' }]
+                                 rich_message: '{"blocks":[{"type":"thinking","text":"Думаю…"}],"skip_entity_detection":true}' }]
     ], @requests
   end
 
@@ -383,24 +405,23 @@ class TelegramReplyProgressTest < Minitest::Test
       end
     end
 
-    assert_equal %w[sendRichMessageDraft sendRichMessageDraft sendRichMessageDraft sendRichMessageDraft sendMessageDraft sendMessageDraft],
-                 @requests.map(&:first)
+    assert_equal ['sendRichMessageDraft'] * 6, @requests.map(&:first)
     assert @requests.all? { |_, payload| payload.values_at(:chat_id, :message_thread_id, :draft_id) == [1, 8, 57] }
-    assert_equal ['Готов', 'Готовый ответ'],
-                 @requests.filter_map { |_, payload| payload[:text] }
-    blocks = @requests.filter_map { |_, payload| payload[:rich_message] }.map { |json| JSON.parse(json).fetch('blocks') }
-    assert_equal ['Думаю…', '🔎 Ищу в интернете…', '🔎 Ищу в интернете…', '🖼 Готовлю запрос на изображение…'],
-                 blocks.map { |items| items.fetch(0).fetch('text') }
-    assert blocks.all? { |items| items.fetch(0).fetch('type') == 'thinking' }
+    assert_equal %w[thinking thinking thinking thinking paragraph paragraph], draft_blocks.map { |block| block.fetch('type') }
+    assert_equal ['Думаю…', '🔎 Ищу в интернете…', '🔎 Ищу в интернете…', '🖼 Готовлю запрос на изображение…',
+                  'Готов', 'Готовый ответ'], draft_blocks.map { |block| block.fetch('text') }
   end
 
-  def test_failed_rich_status_falls_back_to_the_plain_thinking_draft
+  def test_failed_rich_status_keeps_thinking_and_answer_on_the_same_plain_draft
     progress = build_progress(private_chat: true)
     @api.stub(:connection, @transport) do
       @api.stub(:send_rich_message_draft, ->(**) { false }) { progress.call('google_search') }
+      progress.stub(:pause, nil) { assert progress.reveal_draft('Готовый ответ', ['Готов']) }
     end
 
-    assert_equal [['sendMessageDraft', { chat_id: 1, message_thread_id: 8, draft_id: 57, text: 'Думаю…' }]], @requests
+    assert_equal ['sendMessageDraft'] * 3, @requests.map(&:first)
+    assert_equal [[57, 8, ''], [57, 8, 'Готов'], [57, 8, 'Готовый ответ']],
+                 @requests.map { |_, payload| payload.values_at(:draft_id, :message_thread_id, :text) }
   end
 
   def test_protected_text_is_reserved_for_the_formatted_final_reply
@@ -411,7 +432,7 @@ class TelegramReplyProgressTest < Minitest::Test
       end
     end
 
-    assert_equal ['Вот п', 'Вот подсказка.'], @requests.map { |_method, params| params.fetch(:text) }
+    assert_equal ['Вот п', 'Вот подсказка.'], draft_blocks.map { |block| block.fetch('text') }
   end
 
   def test_rejected_first_private_draft_allows_a_message_preview_fallback
@@ -427,6 +448,12 @@ class TelegramReplyProgressTest < Minitest::Test
   end
 
   private
+
+  def draft_blocks
+    @requests.filter_map do |method, payload|
+      JSON.parse(payload.fetch(:rich_message)).fetch('blocks').first if method == 'sendRichMessageDraft'
+    end
+  end
 
   def build_progress(private_chat: false)
     TelegramReplyProgress.new(api: @api, chat_id: 1, message_id: 57, thread_id: 8,

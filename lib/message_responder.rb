@@ -292,6 +292,12 @@ class MessageResponder
         body = frames ? (sender.delivered_text || result.payload) : result.payload
         attrs = { chat_id: @chat_id, reply_to_message_id: result.meta[:reply_to_message_id],
                   message_thread_id: @message.message_thread_id, role: 'bot' }
+        if sender.delivery_error.is_a?(TelegramRichClient::RateLimited)
+          TelegramReplyReceipts.defer_final_edit(@chat_id, message.message_id,
+                                                 attrs.merge(message_id: sent_id, body: result.payload),
+                                                 retry_after: sender.delivery_error.retry_after)
+          return
+        end
         if (frames && sender.preview_receipt) || live&.message_id
           receipts = [sender.preview_receipt, [sent_id, body]].compact.map do |id, content|
             attrs.merge(message_id: id, body: content)

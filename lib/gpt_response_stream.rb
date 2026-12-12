@@ -32,8 +32,8 @@ class GptResponseStream
         @data << line.delete_prefix('data:').delete_prefix(' ')
       end
     end
-    @progress.call(@phase) unless @done
     @answer_preview.call(preview_text) if @answer_preview && @preview_changed
+    @progress.call(@phase) unless @done
   end
 
   def result

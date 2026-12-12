@@ -8,7 +8,9 @@ class TelegramLiveReply
   DRAFT_REFRESH_INTERVAL = 20
   EDIT_INTERVAL = 1.0
   MIN_VISIBLE_CHARS = 4
-  FIRST_PREVIEW_GRAPHEMES = 24
+  DRAFT_FIRST_PREVIEW_GRAPHEMES = 24
+  GROUP_FIRST_PREVIEW_GRAPHEMES = 8
+  GROUP_PREVIEW_STEP_GRAPHEMES = 20
   THINKING_TEXT = 'Думаю…'.freeze
 
   attr_reader :message_id, :last_text, :rich_client, :delivery_error
@@ -58,23 +60,25 @@ class TelegramLiveReply
     active = @message_id || text
     return false unless active || thinking || @draft_visible
 
-    snapshot = text.to_s
-    snapshot = snapshot.each_grapheme_cluster.take(FIRST_PREVIEW_GRAPHEMES).join.rstrip if @last_text.to_s.empty?
-    renew_draft = drafts && !@draft_failed && !@message_id && @last_draft_at &&
-                  @clock.call - @last_draft_at >= DRAFT_REFRESH_INTERVAL
+    use_draft = drafts && !@draft_failed && !@message_id && (text || @draft_visible)
+    snapshot = preview_snapshot(text.to_s, draft: use_draft)
+    renew_draft = use_draft && @last_draft_at && @clock.call - @last_draft_at >= DRAFT_REFRESH_INTERVAL
     return !!active if snapshot == @last_text && !renew_draft
     return !!active if update_delay.positive?
 
-    if drafts && !@draft_failed && !@message_id && (text || @draft_visible)
+    if use_draft
       @next_update = @clock.call + DRAFT_INTERVAL
       if @send_draft.call(snapshot)
-        LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram live reply started: draft" if !@draft_visible && !snapshot.empty?
+        if @last_text.to_s.empty? && !snapshot.empty?
+          LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram live reply started: draft (#{snapshot.grapheme_clusters.length} visible characters)"
+        end
         @last_draft_at = @clock.call
         @draft_visible = true
         @last_text = snapshot
         return !text.nil?
       end
       @draft_failed = true
+      snapshot = preview_snapshot(text.to_s, draft: false)
     end
     return false unless rich && (active || thinking)
 
@@ -82,7 +86,7 @@ class TelegramLiveReply
     write_group_preview(snapshot)
     true
   rescue TelegramRichClient::RateLimited => e
-    @next_update = @clock.call + [e.retry_after || 1, EDIT_INTERVAL].max
+    @rate_limit_until = @next_update = @clock.call + [e.retry_after || 1, EDIT_INTERVAL].max
     !!active
   rescue TelegramRichClient::Ambiguous => e
     # A lost acknowledgement on a new message can mean it is already visible.
@@ -101,6 +105,10 @@ class TelegramLiveReply
     @next_update ? [@next_update - @clock.call, 0].max : 0
   end
 
+  def edit_cooldown
+    @rate_limit_until ? [@rate_limit_until - @clock.call, 0].max : 0
+  end
+
   def can_finish_preview?
     !@preview_failed && !(@draft_failed && !@message_id)
   end
@@ -116,6 +124,28 @@ class TelegramLiveReply
   end
 
   private
+
+  def preview_snapshot(text, draft:)
+    previous = @last_text.to_s
+    if draft
+      return text unless previous.empty?
+
+      limit = DRAFT_FIRST_PREVIEW_GRAPHEMES
+    elsif previous.empty? || !text.start_with?(previous)
+      limit = GROUP_FIRST_PREVIEW_GRAPHEMES
+    else
+      limit = previous.grapheme_clusters.length + GROUP_PREVIEW_STEP_GRAPHEMES
+    end
+    snapshot = text.each_grapheme_cluster.take(limit).join.rstrip
+    return snapshot if draft || snapshot != previous
+
+    # A slice ending inside a long run of whitespace would trim back to the
+    # same prefix forever. Include the first visible character after the gap.
+    content_start = text.index(/\S/, previous.length)
+    return snapshot unless content_start
+
+    text[0...content_start] + text[content_start..].each_grapheme_cluster.first
+  end
 
   def write_group_preview(snapshot)
     text = snapshot.empty? ? THINKING_TEXT : snapshot
@@ -135,6 +165,9 @@ class TelegramLiveReply
                                             @target.merge(message_id: id, reply_to_message_id: @origin, role: 'bot', body: text))
     end
     @last_text = snapshot
+    unless snapshot.empty?
+      LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram group preview acknowledged: #{snapshot.grapheme_clusters.length} visible characters"
+    end
   end
 
   def preview_failed(error)

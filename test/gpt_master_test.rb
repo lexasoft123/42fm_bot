@@ -39,6 +39,7 @@ end
 require 'httparty'
 require_relative '../models/api_usage'
 require_relative '../lib/gpt_master'
+require_relative '../lib/telegram_reply_progress'
 
 # Mock HTTParty responses
 class FakeResponse
@@ -79,6 +80,46 @@ module HTTPartyStub
 end
 
 class GptMasterStreamTest < BotTest
+  def test_private_thinking_and_answer_reach_one_rich_draft_before_provider_completion
+    drafts = Queue.new
+    api = Object.new
+    api.define_singleton_method(:send_rich_message_draft) do |**payload|
+      drafts << payload
+      true
+    end
+    now = 0.0
+    in_flight_drafts = []
+    progress = TelegramReplyProgress.new(api: api, chat_id: 33, message_id: 57, thread_id: 8,
+                                         private_chat: true, clock: -> { now })
+    post = lambda do |_url, **, &consume|
+      http = Net::HTTPOK.new('1.1', '200', 'OK')
+      http['Content-Type'] = 'text/event-stream'
+      send_event = lambda do |event|
+        data = event.is_a?(String) ? event : event.to_json
+        consume.call(HTTParty::ResponseFragment.new("data: #{data}\n\n", http, nil))
+      end
+      in_flight_drafts << Timeout.timeout(3) { drafts.pop }
+
+      send_event.call(choices: [{ index: 0, delta: { content: 'Первые слова' } }])
+      in_flight_drafts << Timeout.timeout(3) { drafts.pop }
+
+      now = 1.0
+      send_event.call(choices: [{ index: 0, delta: { content: ' ответа' } }])
+      in_flight_drafts << Timeout.timeout(3) { drafts.pop }
+
+      send_event.call(choices: [{ index: 0, delta: {}, finish_reason: 'stop' }])
+      send_event.call('[DONE]')
+      FakeResponse.new(200, {})
+    end
+    HTTPartyStub.with_post(post) do
+      result = progress.track { master('openai').call_raw(progress: progress, &progress.method(:preview_answer)) }
+      assert_equal 'Первые слова ответа', result.dig('choices', 0, 'message', 'content')
+    end
+    assert_equal [%w[thinking Думаю…], ['paragraph', 'Первые слова'], ['paragraph', 'Первые слова ответа']],
+                 in_flight_drafts.map { |draft| draft.dig(:rich_message, :blocks, 0).values_at(:type, :text) }
+    assert_equal [[33, 8, 57]] * 3, in_flight_drafts.map { |draft| draft.values_at(:chat_id, :message_thread_id, :draft_id) }
+  end
+
   def test_live_preview_contains_only_answer_text_and_stops_when_a_tool_appears
     events = [
       { choices: [{ index: 0, delta: { reasoning_content: 'private' } }] },

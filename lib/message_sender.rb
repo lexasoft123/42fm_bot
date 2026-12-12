@@ -93,7 +93,12 @@ class MessageSender
   def finalize_preview(sent_id, progress, frames, live: nil)
     begin
       if live
-        reveal_live_group_tail(progress, live, frames)
+        cooldown = live.edit_cooldown.ceil
+        if cooldown.positive?
+          wait_for_edit_limit(progress, TelegramRichClient::RateLimited.new(cooldown))
+        else
+          reveal_live_group_tail(progress, live, frames)
+        end
       else
         rate_limit = reveal_intermediate_frames(sent_id, progress, frames)
         rate_limit ? wait_for_edit_limit(progress, rate_limit) : progress.pause
@@ -118,11 +123,15 @@ class MessageSender
   def reveal_live_group_tail(progress, live, frames)
     return if frames.empty? || live.update_delay > TelegramLiveReply::EDIT_INTERVAL
 
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + MAX_PREVIEW_SECONDS
     logger.debug "[chat=#{chat.id}] Telegram live reply finishing preview: #{frames.size} updates"
     frames.each do |frame|
       break unless TelegramReplyProgress::DELIVERY_POOL.running?
 
-      progress.pause(live.update_delay)
+      delay = live.update_delay
+      break if Process.clock_gettime(Process::CLOCK_MONOTONIC) + delay >= deadline
+
+      progress.pause(delay)
       break unless TelegramReplyProgress::DELIVERY_POOL.running?
 
       live.finish_group_frame(frame)

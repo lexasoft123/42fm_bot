@@ -187,7 +187,8 @@ class GptChatExecuteTest < BotTest
       drafts << payload
       true
     end
-    expected = [{ chat_id: -100123, draft_id: 100, rich_message: { blocks: [{ type: 'thinking', text: 'Думаю…' }] } }]
+    expected = [{ chat_id: -100123, draft_id: 100,
+                  rich_message: { blocks: [{ type: 'thinking', text: 'Думаю…' }], skip_entity_detection: true } }]
     runner_factory = lambda do |progress:, **|
       assert_equal expected, drafts
       runner = Object.new

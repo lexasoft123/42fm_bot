@@ -1114,11 +1114,12 @@ class GptHelpersWrapperTest < BotTest
     progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99)
     settings = Settings.telegram.merge('rich_messages' => true)
     answer = 'Ответ проверен и готов к отправке.'
+    delays = []
     before = Message.where(role: 'bot').count
 
     Settings.stub(:telegram, settings) do
       TelegramRichClient.stub(:new, client) do
-        progress.stub(:pause, nil) do
+        progress.stub(:sleep, ->(seconds) { delays << seconds }) do
           TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
             responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
           end
@@ -1129,7 +1130,9 @@ class GptHelpersWrapperTest < BotTest
     assert_equal 'sendRichMessage', requests.first.first
     assert_equal 7, requests.first.last.dig('reply_parameters', 'message_id')
     assert_equal 99, requests.first.last['message_thread_id']
-    assert_equal [4242, 4242, 4242, 4242], requests.drop(1).map { |method, body|
+    assert_equal 'Ответ пр', requests.first.last.dig('rich_message', 'markdown')
+    assert_equal [1.0, 1.0], delays
+    assert_equal [4242, 4242], requests.drop(1).map { |method, body|
       assert_equal 'editMessageText', method
       body.fetch('message_id')
     }
@@ -1194,8 +1197,8 @@ class GptHelpersWrapperTest < BotTest
   def test_private_animated_text_persists_only_the_formatted_final_send
     requests = []
     api = Object.new
-    api.define_singleton_method(:send_message_draft) do |**payload|
-      requests << ['sendMessageDraft', payload]
+    api.define_singleton_method(:send_rich_message_draft) do |**payload|
+      requests << ['sendRichMessageDraft', payload]
       true
     end
     client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
@@ -1219,8 +1222,8 @@ class GptHelpersWrapperTest < BotTest
 
     drafts = requests[0...-1]
     assert_operator drafts.size, :>, 1
-    assert drafts.all? { |method, body| method == 'sendMessageDraft' && body[:draft_id] == 7 && body[:message_thread_id] == 99 }
-    assert_equal answer, drafts.last.last[:text]
+    assert drafts.all? { |method, body| method == 'sendRichMessageDraft' && body[:draft_id] == 7 && body[:message_thread_id] == 99 }
+    assert_equal answer, drafts.last.last.dig(:rich_message, :blocks, 0, :text)
     assert_equal 'sendRichMessage', requests.last.first
     assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
     assert_equal [4242], Message.where(role: 'bot').pluck(:message_id)
@@ -1244,16 +1247,23 @@ class GptHelpersWrapperTest < BotTest
         Settings.stub(:telegram, Settings.telegram.merge('rich_messages' => true)) do
           TelegramRichClient.stub(:new, client) do
             progress.track do
-              progress.preview_answer('Ответ ещё')
+              progress.preview_answer('Ответ')
               progress.call
               assert_equal %w[sendRichMessage], requests.map(&:first)
               assert TelegramReplyReceipts.pending?(100, 7)
               TelegramReplyReceipts.flush_pending
-              assert_equal 'Ответ ещё', Message.find_by!(message_id: 4242).body
+              assert_equal 'Ответ', Message.find_by!(message_id: 4242).body
               now += 1
-              progress.preview_answer('Ответ ещё набирается')
+              emoji = '👩🏽‍💻'
+              progress.preview_answer("Ответ #{emoji * 40}")
               progress.call
               assert_equal %w[sendRichMessage editMessageText], requests.map(&:first)
+              prefix = "Ответ #{emoji * 19}"
+              assert_equal prefix, requests.last.last.dig('rich_message', 'blocks', 0, 'text')
+              now += 1
+              progress.preview_answer("#{prefix}#{' ' * 25}продолжение")
+              progress.call
+              assert_equal "#{prefix}#{' ' * 25}п", requests.last.last.dig('rich_message', 'blocks', 0, 'text')
             end
             TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
               responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
@@ -1263,14 +1273,14 @@ class GptHelpersWrapperTest < BotTest
       end
     end
 
-    assert_equal %w[sendRichMessage editMessageText editMessageText], requests.map(&:first)
-    assert_equal [4242, 4242], requests.drop(1).map { |_, payload| payload['message_id'] }
+    assert_equal %w[sendRichMessage editMessageText editMessageText editMessageText], requests.map(&:first)
+    assert_equal [4242, 4242, 4242], requests.drop(1).map { |_, payload| payload['message_id'] }
     assert_equal [7, 99], [requests.first.last.dig('reply_parameters', 'message_id'), requests.first.last['message_thread_id']]
     assert_equal answer, Message.find_by!(message_id: 4242).body
     assert_equal 1, Message.where(role: 'bot').count
   end
 
-  def test_group_thinking_becomes_the_answer_in_place_when_the_provider_finishes_quickly
+  def test_group_thinking_becomes_the_answer_in_small_edits_when_the_provider_finishes_in_one_burst
     requests = []
     now = 0.0
     api = Object.new
@@ -1297,7 +1307,7 @@ class GptHelpersWrapperTest < BotTest
               now = 7.75
               progress.preview_answer(answer)
               progress.call
-              assert_equal answer.each_grapheme_cluster.take(24).join.rstrip,
+              assert_equal answer.each_grapheme_cluster.take(8).join.rstrip,
                            requests.last.last.dig('rich_message', 'blocks', 0, 'text')
               now += 0.13
             end
@@ -1311,14 +1321,73 @@ class GptHelpersWrapperTest < BotTest
       end
     end
 
-    assert_equal ['sendRichMessage', *(['editMessageText'] * 4)], requests.map { |_, method, _| method }
+    assert_equal ['sendRichMessage', *(['editMessageText'] * 6)], requests.map { |_, method, _| method }
     assert_equal [7, 99], [requests.first.last.dig('reply_parameters', 'message_id'), requests.first.last['message_thread_id']]
-    assert_equal [4242] * 4, requests.drop(1).map { |_, _, payload| payload['message_id'] }
+    assert_equal [4242] * 6, requests.drop(1).map { |_, _, payload| payload['message_id'] }
     previews = requests[1...-1].map { |_, _, payload| payload.dig('rich_message', 'blocks', 0, 'text') }
-    assert (previews + [answer]).each_cons(2).all? { |a, b| b.start_with?(a) && b.length > a.length }
+    assert (previews + [answer]).each_cons(2).all? { |a, b| b.start_with?(a) && (1..24).cover?(b.length - a.length) }
     assert requests.each_cons(2).all? { |a, b| b.first - a.first >= 1 }
     assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
     assert_equal [[4242, answer]], Message.where(role: 'bot').pluck(:message_id, :body)
+  end
+
+  def test_long_telegram_cooldown_defers_the_final_edit_and_recovers_it_on_the_same_message
+    api = Object.new
+    api.define_singleton_method(:send_chat_action) { |**| true }
+    requests = []
+    client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
+      requests << [url.split('/').last, JSON.parse(body)]
+      if requests.size == 2
+        '{"ok":false,"error_code":429,"parameters":{"retry_after":6}}'
+      else
+        '{"ok":true,"result":{"message_id":4242}}'
+      end
+    })
+    responder = deliver_responder(api: api, thread_id: 99)
+    now = 0.0
+    progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99, clock: -> { now })
+    answer = 'Вот полный проверенный ответ, который остался доступен после ограничения Telegram.'
+    scheduled = []
+    wall_clock = Time.utc(2026, 12, 12)
+
+    Dir.mktmpdir do |dir|
+      TelegramReplyReceipts.stub(:directory, dir) do
+        Settings.stub(:telegram, Settings.telegram.merge('rich_messages' => true)) do
+          TelegramRichClient.stub(:new, client) do
+            progress.track do
+              now = 0.75
+              progress.call
+            end
+            now += 1
+            Concurrent::ScheduledTask.stub(:execute, ->(delay, &) { scheduled << delay }) do
+              Time.stub(:now, -> { wall_clock }) do
+                TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
+                  responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
+                end
+                assert_equal [6.05], scheduled
+                assert TelegramReplyReceipts.pending?(100, 7)
+                TelegramReplyReceipts.flush_pending
+                assert_equal %w[sendRichMessage editMessageText], requests.map(&:first)
+
+                # The receipt sweep can recover the edit even if its timer was lost.
+                wall_clock += 7
+                Message.stub(:transaction, ->(*) { raise ActiveRecord::StatementInvalid, 'database is locked' }) do
+                  TelegramReplyReceipts.flush_pending
+                  assert TelegramReplyReceipts.pending?(100, 7)
+                end
+                TelegramReplyReceipts.flush_pending
+                refute TelegramReplyReceipts.pending?(100, 7)
+              end
+            end
+          end
+        end
+      end
+    end
+
+    assert_equal %w[sendRichMessage editMessageText editMessageText], requests.map(&:first)
+    assert_equal [4242, 4242], requests.drop(1).map { |_, payload| payload['message_id'] }
+    assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
+    assert_equal [[4242, 7, 99, answer]], Message.where(role: 'bot').pluck(:message_id, :reply_to_message_id, :message_thread_id, :body)
   end
 
   # Blank/whitespace text neither sends nor persists (prevents the Telegram
