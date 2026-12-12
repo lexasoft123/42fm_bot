@@ -61,11 +61,14 @@ class MessageSender
     if live&.published?
       @delivery_error = live.delivery_error
       return if @delivery_error
-      return send unless live.message_id
+      unless live.message_id
+        progress.finish_live_draft(frames)
+        return send
+      end
 
       @rich_client = live.rich_client
-      @delivered_text = live.last_text.to_s.empty? ? '…' : live.last_text
-      return finalize_preview(live.message_id, progress)
+      @delivered_text = live.last_text.to_s.empty? ? TelegramLiveReply::THINKING_TEXT : live.last_text
+      return finalize_preview(live.message_id, progress, frames, live: live)
     end
     return send if progress.reveal_draft(text, frames)
     return send unless rich_enabled?
@@ -87,9 +90,11 @@ class MessageSender
     @rich_client.close if @rich_client.respond_to?(:close)
   end
 
-  def finalize_preview(sent_id, progress, frames = nil)
+  def finalize_preview(sent_id, progress, frames, live: nil)
     begin
-      if frames
+      if live
+        reveal_live_group_tail(progress, live, frames)
+      else
         rate_limit = reveal_intermediate_frames(sent_id, progress, frames)
         rate_limit ? wait_for_edit_limit(progress, rate_limit) : progress.pause
       end
@@ -109,6 +114,27 @@ class MessageSender
     sent_id
   end
   private :finalize_preview
+
+  def reveal_live_group_tail(progress, live, frames)
+    return if frames.empty? || live.update_delay > TelegramLiveReply::EDIT_INTERVAL
+
+    logger.debug "[chat=#{chat.id}] Telegram live reply finishing preview: #{frames.size} updates"
+    frames.each do |frame|
+      break unless TelegramReplyProgress::DELIVERY_POOL.running?
+
+      progress.pause(live.update_delay)
+      break unless TelegramReplyProgress::DELIVERY_POOL.running?
+
+      live.finish_group_frame(frame)
+      @delivered_text = frame
+    end
+    progress.pause(live.update_delay) if TelegramReplyProgress::DELIVERY_POOL.running?
+  rescue TelegramRichClient::RateLimited => e
+    wait_for_edit_limit(progress, e)
+  rescue TelegramRichClient::Error => e
+    logger.debug "[chat=#{chat.id}] Telegram live reply finishing preview skipped: #{e.class}"
+  end
+  private :reveal_live_group_tail
 
   def send_sticker
     bot.api.sendChatAction(chat_id: chat.id, action: 'typing')

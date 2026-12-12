@@ -211,24 +211,35 @@ class TelegramReplyProgressTest < Minitest::Test
     assert_equal [['sendChatAction', { chat_id: 1, message_thread_id: 8, action: 'typing' }]] * 2, @requests
   end
 
-  def test_live_private_preview_is_updated_during_the_turn_without_replaying_final_text
+  def test_live_private_preview_extends_the_thinking_draft_and_keeps_protected_content_hidden
     progress = build_progress(private_chat: true)
     @api.stub(:connection, @transport) do
       progress.track do
         progress.preview_answer('Это первые')
         progress.call
-        assert_equal ['', 'Это первые'], @requests.map { |_, payload| payload[:text] }
+        assert_equal ['Это первые'], @requests.filter_map { |_, payload| payload[:text] }
         progress.preview_answer('Это первые слова ||секрет||')
         @now += 0.5
         progress.call
         assert_equal 2, @requests.size
         @now += 0.5
         progress.call
-        assert_equal ['', 'Это первые', 'Это первые слова'], @requests.map { |_, payload| payload[:text] }
+        assert_equal ['Это первые', 'Это первые слова'], @requests.filter_map { |_, payload| payload[:text] }
+      end
+      progress.stub(:pause, ->(seconds) { @now += seconds }) do
+        TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
+          assert progress.enqueue('Это первые слова проверенного ответа с пояснением. ||секрет||') { |frames|
+            progress.finish_live_draft(frames)
+          }
+        end
       end
     end
 
-    assert_equal [57, 57, 57], @requests.map { |_, payload| payload[:draft_id] }
+    assert_equal 'sendRichMessageDraft', @requests.first.first
+    assert_equal 'Думаю…', JSON.parse(@requests.first.last.fetch(:rich_message)).dig('blocks', 0, 'text')
+    assert_equal [57] * 5, @requests.map { |_, payload| payload[:draft_id] }
+    assert_equal 'Это первые слова проверенного ответа с пояснением.', @requests.last.last[:text]
+    refute @requests.any? { |_, payload| payload[:text].to_s.include?('секрет') }
     TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
       assert progress.enqueue('Это уже проверенный ответ.') { |frames| assert_empty frames }
     end
@@ -315,7 +326,7 @@ class TelegramReplyProgressTest < Minitest::Test
     pauses = []
     @api.stub(:connection, @transport) do
       progress.track do
-        assert_equal [''], @requests.map { |_method, params| params.fetch(:text) }
+        assert_equal ['sendRichMessageDraft'], @requests.map(&:first)
         @now += 19
         progress.call(:thinking)
         assert_equal 1, @requests.size
@@ -330,10 +341,11 @@ class TelegramReplyProgressTest < Minitest::Test
       end
     end
 
-    assert_equal ['sendMessageDraft'] * 5, @requests.map(&:first)
+    assert_equal %w[sendRichMessageDraft sendRichMessageDraft sendMessageDraft sendMessageDraft sendMessageDraft],
+                 @requests.map(&:first)
     assert_equal [57] * 5, @requests.map { |_method, params| params.fetch(:draft_id) }
     assert_equal [8] * 5, @requests.map { |_method, params| params.fetch(:message_thread_id) }
-    assert_equal ['', '', '**Доб', '**Добрый вечер.**', reply], @requests.map { |_method, params| params.fetch(:text) }
+    assert_equal ['**Доб', '**Добрый вечер.**', reply], @requests.filter_map { |_method, params| params[:text] }
     assert_equal [0.4, 0.4, 0.8], pauses
     refute @requests.any? { |_method, params| params.key?(:parse_mode) }
   end
@@ -341,14 +353,17 @@ class TelegramReplyProgressTest < Minitest::Test
   def test_failed_thinking_draft_falls_back_to_typing_and_retries_on_the_next_heartbeat
     progress = build_progress(private_chat: true)
     @api.stub(:connection, @transport) do
-      @api.stub(:send_message_draft, ->(**) { raise Timeout::Error }) { progress.call(:thinking) }
+      @api.stub(:send_rich_message_draft, false) do
+        @api.stub(:send_message_draft, ->(**) { raise Timeout::Error }) { progress.call(:thinking) }
+      end
       @now += 4
       progress.call(:thinking)
     end
 
     assert_equal [
       ['sendChatAction', { chat_id: 1, message_thread_id: 8, action: 'typing' }],
-      ['sendMessageDraft', { chat_id: 1, message_thread_id: 8, draft_id: 57, text: '' }]
+      ['sendRichMessageDraft', { chat_id: 1, message_thread_id: 8, draft_id: 57,
+                                 rich_message: '{"blocks":[{"type":"thinking","text":"Думаю…"}]}' }]
     ], @requests
   end
 
@@ -368,13 +383,13 @@ class TelegramReplyProgressTest < Minitest::Test
       end
     end
 
-    assert_equal %w[sendMessageDraft sendRichMessageDraft sendRichMessageDraft sendRichMessageDraft sendMessageDraft sendMessageDraft],
+    assert_equal %w[sendRichMessageDraft sendRichMessageDraft sendRichMessageDraft sendRichMessageDraft sendMessageDraft sendMessageDraft],
                  @requests.map(&:first)
     assert @requests.all? { |_, payload| payload.values_at(:chat_id, :message_thread_id, :draft_id) == [1, 8, 57] }
-    assert_equal ['', 'Готов', 'Готовый ответ'],
+    assert_equal ['Готов', 'Готовый ответ'],
                  @requests.filter_map { |_, payload| payload[:text] }
     blocks = @requests.filter_map { |_, payload| payload[:rich_message] }.map { |json| JSON.parse(json).fetch('blocks') }
-    assert_equal ['🔎 Ищу в интернете…', '🔎 Ищу в интернете…', '🖼 Готовлю запрос на изображение…'],
+    assert_equal ['Думаю…', '🔎 Ищу в интернете…', '🔎 Ищу в интернете…', '🖼 Готовлю запрос на изображение…'],
                  blocks.map { |items| items.fetch(0).fetch('text') }
     assert blocks.all? { |items| items.fetch(0).fetch('type') == 'thinking' }
   end
@@ -385,7 +400,7 @@ class TelegramReplyProgressTest < Minitest::Test
       @api.stub(:send_rich_message_draft, ->(**) { false }) { progress.call('google_search') }
     end
 
-    assert_equal [['sendMessageDraft', { chat_id: 1, message_thread_id: 8, draft_id: 57, text: '' }]], @requests
+    assert_equal [['sendMessageDraft', { chat_id: 1, message_thread_id: 8, draft_id: 57, text: 'Думаю…' }]], @requests
   end
 
   def test_protected_text_is_reserved_for_the_formatted_final_reply

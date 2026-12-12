@@ -1270,6 +1270,57 @@ class GptHelpersWrapperTest < BotTest
     assert_equal 1, Message.where(role: 'bot').count
   end
 
+  def test_group_thinking_becomes_the_answer_in_place_when_the_provider_finishes_quickly
+    requests = []
+    now = 0.0
+    api = Object.new
+    api.define_singleton_method(:send_chat_action) { |**| true }
+    client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
+      requests << [now, url.split('/').last, JSON.parse(body)]
+      '{"ok":true,"result":{"message_id":4242}}'
+    })
+    responder = deliver_responder(api: api, thread_id: 99)
+    progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99, clock: -> { now })
+    answer = 'Вот подробный ответ со всеми деталями и примерами, которые помогут разобраться в вопросе.'
+
+    Dir.mktmpdir do |dir|
+      TelegramReplyReceipts.stub(:directory, dir) do
+        Settings.stub(:telegram, Settings.telegram.merge('rich_messages' => true)) do
+          TelegramRichClient.stub(:new, client) do
+            progress.track do
+              now = 0.5
+              progress.call
+              assert_empty requests
+              now = 0.75
+              progress.call
+              assert_equal 'Думаю…', requests.first.last.dig('rich_message', 'blocks', 0, 'text')
+              now = 7.75
+              progress.preview_answer(answer)
+              progress.call
+              assert_equal answer.each_grapheme_cluster.take(24).join.rstrip,
+                           requests.last.last.dig('rich_message', 'blocks', 0, 'text')
+              now += 0.13
+            end
+            progress.stub(:pause, ->(seconds) { now += seconds }) do
+              TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
+                responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
+              end
+            end
+          end
+        end
+      end
+    end
+
+    assert_equal ['sendRichMessage', *(['editMessageText'] * 4)], requests.map { |_, method, _| method }
+    assert_equal [7, 99], [requests.first.last.dig('reply_parameters', 'message_id'), requests.first.last['message_thread_id']]
+    assert_equal [4242] * 4, requests.drop(1).map { |_, _, payload| payload['message_id'] }
+    previews = requests[1...-1].map { |_, _, payload| payload.dig('rich_message', 'blocks', 0, 'text') }
+    assert (previews + [answer]).each_cons(2).all? { |a, b| b.start_with?(a) && b.length > a.length }
+    assert requests.each_cons(2).all? { |a, b| b.first - a.first >= 1 }
+    assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
+    assert_equal [[4242, answer]], Message.where(role: 'bot').pluck(:message_id, :body)
+  end
+
   # Blank/whitespace text neither sends nor persists (prevents the Telegram
   # "message text is empty" 400 from blank agent responses).
   def test_deliver_blank_text_sends_and_persists_nothing

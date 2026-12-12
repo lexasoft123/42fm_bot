@@ -8,6 +8,8 @@ class TelegramLiveReply
   DRAFT_REFRESH_INTERVAL = 20
   EDIT_INTERVAL = 1.0
   MIN_VISIBLE_CHARS = 4
+  FIRST_PREVIEW_GRAPHEMES = 24
+  THINKING_TEXT = 'Думаю…'.freeze
 
   attr_reader :message_id, :last_text, :rich_client, :delivery_error
 
@@ -46,20 +48,24 @@ class TelegramLiveReply
     close
   end
 
-  # Returns true while a text preview owns the display. The ordinary typing
-  # heartbeat can resume after the preview is cleared by a new model round.
-  def flush(drafts:, rich:)
+  # Returns true while the live preview owns the display.
+  def flush(drafts:, rich:, thinking: false)
     text = @buffer_lock.synchronize { @pending }
-    return false if @preview_failed || (!published? && (!text || text.length < MIN_VISIBLE_CHARS))
+    return false if @preview_failed
     return false unless drafts || rich
 
-    snapshot = text || ''
+    text = nil if text && !published? && text.length < MIN_VISIBLE_CHARS
+    active = @message_id || text
+    return false unless active || thinking || @draft_visible
+
+    snapshot = text.to_s
+    snapshot = snapshot.each_grapheme_cluster.take(FIRST_PREVIEW_GRAPHEMES).join.rstrip if @last_text.to_s.empty?
     renew_draft = drafts && !@draft_failed && !@message_id && @last_draft_at &&
                   @clock.call - @last_draft_at >= DRAFT_REFRESH_INTERVAL
-    return !text.nil? if snapshot == @last_text && !renew_draft
-    return !text.nil? if @next_update && @clock.call < @next_update
+    return !!active if snapshot == @last_text && !renew_draft
+    return !!active if update_delay.positive?
 
-    if drafts && !@draft_failed && !@message_id
+    if drafts && !@draft_failed && !@message_id && (text || @draft_visible)
       @next_update = @clock.call + DRAFT_INTERVAL
       if @send_draft.call(snapshot)
         LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram live reply started: draft" if !@draft_visible && !snapshot.empty?
@@ -70,18 +76,18 @@ class TelegramLiveReply
       end
       @draft_failed = true
     end
-    return false unless rich && (text || @message_id)
+    return false unless rich && (active || thinking)
 
     @next_update = @clock.call + EDIT_INTERVAL
     write_group_preview(snapshot)
-    !text.nil?
+    true
   rescue TelegramRichClient::RateLimited => e
     @next_update = @clock.call + [e.retry_after || 1, EDIT_INTERVAL].max
-    !text.nil?
+    !!active
   rescue TelegramRichClient::Ambiguous => e
     # A lost acknowledgement on a new message can mean it is already visible.
     # Known-ID edits can still be reconciled by the authoritative final edit.
-    @delivery_error = e unless @message_id
+    @delivery_error = e unless @message_id || snapshot.empty?
     preview_failed(e)
   rescue StandardError => e
     preview_failed(e)
@@ -91,10 +97,28 @@ class TelegramLiveReply
     @rich_client&.close
   end
 
+  def update_delay
+    @next_update ? [@next_update - @clock.call, 0].max : 0
+  end
+
+  def can_finish_preview?
+    !@preview_failed && !(@draft_failed && !@message_id)
+  end
+
+  def finish_group_frame(text)
+    @next_update = @clock.call + EDIT_INTERVAL
+    write_group_preview(text)
+  end
+
+  def finish_draft_frame(text)
+    @next_update = @clock.call + DRAFT_INTERVAL
+    @send_draft.call(text)
+  end
+
   private
 
   def write_group_preview(snapshot)
-    text = snapshot.empty? ? '…' : snapshot
+    text = snapshot.empty? ? THINKING_TEXT : snapshot
     @rich_client ||= TelegramRichClient.new(token: Settings.telegram['token'], persistent: true)
     if @message_id
       @rich_client.edit_preview(chat_id: @target.fetch(:chat_id), message_id: @message_id, text: text)
@@ -105,7 +129,8 @@ class TelegramLiveReply
 
       @message_id = id
       @last_text = snapshot
-      LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram live reply started: message edit"
+      stage = snapshot.empty? ? 'thinking message' : 'message edit'
+      LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram live reply started: #{stage}"
       TelegramReplyReceipts.record_preview(@target.fetch(:chat_id), @origin,
                                             @target.merge(message_id: id, reply_to_message_id: @origin, role: 'bot', body: text))
     end

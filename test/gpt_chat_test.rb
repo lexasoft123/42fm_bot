@@ -182,12 +182,14 @@ class GptChatExecuteTest < BotTest
   def test_private_chat_starts_a_thinking_draft_and_passes_the_verified_answer_to_delivery
     drafts = []
     api = Object.new
-    api.define_singleton_method(:send_message_draft) do |**payload|
+    api.define_singleton_method(:send_message_draft) { |**payload| drafts << payload; true }
+    api.define_singleton_method(:send_rich_message_draft) do |**payload|
       drafts << payload
       true
     end
+    expected = [{ chat_id: -100123, draft_id: 100, rich_message: { blocks: [{ type: 'thinking', text: 'Думаю…' }] } }]
     runner_factory = lambda do |progress:, **|
-      assert_equal [{ chat_id: -100123, draft_id: 100, text: '' }], drafts
+      assert_equal expected, drafts
       runner = Object.new
       runner.define_singleton_method(:run) do
         progress.call(:thinking)
@@ -206,7 +208,7 @@ class GptChatExecuteTest < BotTest
       end
     end
 
-    assert_equal [{ chat_id: -100123, draft_id: 100, text: '' }], drafts
+    assert_equal expected, drafts
   end
 
   def test_count_uses_local_history_regardless_of_hindsight_enrollment
