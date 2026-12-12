@@ -5,6 +5,7 @@ require 'unicode_utils'
 
 require './lib/message_sender'
 require_relative 'telegram_reply_receipts'
+require_relative 'telegram_reply_controls'
 require_relative 'image_job_status'
 require './lib/telegram_file'
 require './lib/reply_master'
@@ -78,9 +79,10 @@ class MessageResponder
     @message = options[:message]
     @chat_id = @message.chat.id
     @user = find_or_build_user
-    update_user_data
+    update_user_data unless options[:retrying]
     @reply_master = ReplyMaster.new
     @radio = options[:radio]
+    @async_ai = options[:async_ai]
   end
 
   def respond
@@ -111,7 +113,26 @@ class MessageResponder
       cmd: cmd
     )
 
-    result = dispatch(ctx)
+    deliver_response(dispatch(ctx))
+  rescue => e
+    report_response_error(e)
+  end
+
+  def retry_answer(turn)
+    text = message.text || message.caption
+    return if text.to_s.empty?
+
+    ctx = CommandContext.new(bot: bot, message: message, user: user, chat_id: @chat_id,
+                             radio: radio, reply_master: reply_master, cmd: UnicodeUtils.downcase(text))
+    @matched_command = Commands::GptChat
+    run_answer(Commands::GptChat.new(ctx), turn, retrying: true)
+  end
+
+  private
+
+  def deliver_response(result)
+    return unless result
+
     if @matched_command == Commands::GptChat && result&.type == :text
       jobs = BackgroundTask.agent_media_for_message(@chat_id, message.message_id)
                             .where(task_type: 'image_generate').where.not(telegram_status_message_id: nil)
@@ -123,7 +144,9 @@ class MessageResponder
     end
     LOGGER.debug "[chat=#{@chat_id}] #{self.class.name}#respond: delivering #{result&.type}"
     deliver(result)
-  rescue => e
+  end
+
+  def report_response_error(e)
     notify = error_notice_wanted?
     LOGGER.error "[chat=#{@chat_id}] #{self.class.name}#respond: #{e.class}: #{e.message} notice=#{notify ? 'sent' : 'suppressed'}\n\t#{e.backtrace&.first(5)&.join("\n\t")}"
     Agent::ErrorReporter.report(
@@ -136,8 +159,6 @@ class MessageResponder
       LOGGER.warn "[chat=#{@chat_id}] #{self.class.name}#respond: failed to send error notification: #{notify_err.class}: #{notify_err.message}"
     end
   end
-
-  private
 
   # The error notice is for someone who asked the bot for something. A crash
   # while handling ordinary chatter (FallbackReply, or a save failing before
@@ -254,10 +275,40 @@ class MessageResponder
       if command.match?
         LOGGER.info "[chat=#{@chat_id}] #{self.class.name}#dispatch: matched #{klass.name}"
         @matched_command = klass
+        return enqueue_answer(command) if @async_ai && klass == Commands::GptChat
+
         return command.execute
       end
     end
     nil
+  end
+
+  def enqueue_answer(command)
+    status = TelegramReplyControls.start(message) { |turn| run_answer(command, turn) }
+    return unless status == :busy
+
+    CommandResult.text('Бот уже отвечает. Попробуй чуть позже.', reply_to_message_id: message.message_id)
+  end
+
+  def run_answer(command, turn, retrying: false)
+    @reply_turn = turn
+    catch(:telegram_answer_stopped) do
+      turn.checkpoint!
+      result = command.execute(turn: turn, retrying: retrying)
+      if turn.complete!
+        @retry_available = !!(message.text || message.caption)
+        return deliver_response(result)
+      end
+
+      return if turn.interrupted?
+
+      result&.meta&.dig(:reply_progress)&.live_reply&.abandon
+    end
+    return if turn.interrupted?
+
+    deliver(CommandResult.text('⏹ Ответ остановлен.', reply_to_message_id: message.message_id))
+  rescue => e
+    report_response_error(e)
   end
 
   # Every successfully-sent bot output is persisted as a `role: 'bot'`
@@ -305,6 +356,9 @@ class MessageResponder
           TelegramReplyReceipts.record(@chat_id, message.message_id, receipts, replace_body: !!live&.message_id)
         else
           ActiveRecord::Base.connection_pool.with_connection { Message.create(**attrs, message_id: sent_id, body: body) }
+        end
+        if @retry_available && @reply_turn && !sender.delivery_error
+          TelegramReplyControls.attach_retry(bot.api, @reply_turn, sent_id)
         end
       end
       raise sender.delivery_error if sender.delivery_error

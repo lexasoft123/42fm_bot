@@ -80,6 +80,34 @@ module HTTPartyStub
 end
 
 class GptMasterStreamTest < BotTest
+  def test_stop_exits_the_provider_stream_before_the_next_preview_or_completion
+    turn = TelegramReplyControls::Turn.new(nil)
+    progress = TelegramReplyProgress.new(api: nil, chat_id: 33, message_id: 57, thread_id: nil, turn: turn)
+    previews = []
+    finished_stream = false
+    post = lambda do |_url, **, &consume|
+      http = Net::HTTPOK.new('1.1', '200', 'OK')
+      http['Content-Type'] = 'text/event-stream'
+      chunk = ->(text) {
+        event = { choices: [{ index: 0, delta: { content: text } }] }
+        HTTParty::ResponseFragment.new("data: #{JSON.generate(event)}\n\n", http, nil)
+      }
+      consume.call(chunk.call('Первая часть'))
+      turn.stop!
+      consume.call(chunk.call(' скрытая после остановки'))
+      finished_stream = true
+    end
+    HTTPartyStub.with_post(post) do
+      catch(:telegram_answer_stopped) do
+        master('openai').call_raw(progress: progress, &previews.method(:<<))
+        flunk 'generation continued after Stop'
+      end
+    end
+
+    assert_equal [nil, 'Первая часть'], previews
+    refute finished_stream
+  end
+
   def test_private_thinking_and_answer_reach_one_rich_draft_before_provider_completion
     drafts = Queue.new
     api = Object.new

@@ -63,16 +63,16 @@ class TelegramRichClient
     send_payload(chat_id, literal_payload(text), message_thread_id, reply_to_message_id)
   end
 
-  def edit_rich(chat_id:, message_id:, markdown:)
-    result('editMessageText', chat_id: chat_id, message_id: message_id, rich_message: markdown_payload(markdown))
+  def edit_rich(chat_id:, message_id:, markdown:, reply_markup: nil)
+    edit_payload(chat_id, message_id, markdown_payload(markdown), reply_markup)
   end
 
-  def send_preview(chat_id:, text:, message_thread_id: nil, reply_to_message_id: nil)
-    send_payload(chat_id, preview_payload(text), message_thread_id, reply_to_message_id)
+  def send_preview(chat_id:, text:, message_thread_id: nil, reply_to_message_id: nil, reply_markup: nil)
+    send_payload(chat_id, preview_payload(text), message_thread_id, reply_to_message_id, reply_markup: reply_markup)
   end
 
-  def edit_preview(chat_id:, message_id:, text:)
-    result('editMessageText', chat_id: chat_id, message_id: message_id, rich_message: preview_payload(text))
+  def edit_preview(chat_id:, message_id:, text:, reply_markup: nil)
+    edit_payload(chat_id, message_id, preview_payload(text), reply_markup)
   end
 
   def close
@@ -84,11 +84,17 @@ class TelegramRichClient
 
   # Bypass Markdown parsing on a definite formatting error. Keep the whole
   # literal reply behind a spoiler since malformed markup may hide its bounds.
-  def edit_literal(chat_id:, message_id:, text:)
-    result('editMessageText', chat_id: chat_id, message_id: message_id, rich_message: literal_payload(text))
+  def edit_literal(chat_id:, message_id:, text:, reply_markup: nil)
+    edit_payload(chat_id, message_id, literal_payload(text), reply_markup)
   end
 
   private
+
+  def edit_payload(chat_id, message_id, rich_message, reply_markup)
+    body = { chat_id: chat_id, message_id: message_id, rich_message: rich_message }
+    body[:reply_markup] = reply_markup if reply_markup
+    result('editMessageText', body)
+  end
 
   def literal_payload(text)
     { blocks: [{ type: 'paragraph', text: { type: 'spoiler', text: text } }], skip_entity_detection: true }
@@ -98,10 +104,11 @@ class TelegramRichClient
     { blocks: [{ type: 'paragraph', text: text }], skip_entity_detection: true }
   end
 
-  def send_payload(chat_id, rich, message_thread_id, reply_to_message_id)
+  def send_payload(chat_id, rich, message_thread_id, reply_to_message_id, reply_markup: nil)
     body = { chat_id: chat_id, rich_message: rich }
     body[:message_thread_id] = message_thread_id if message_thread_id
     body[:reply_parameters]  = { message_id: reply_to_message_id } if reply_to_message_id
+    body[:reply_markup] = reply_markup if reply_markup
 
     result('sendRichMessage', body)
   end

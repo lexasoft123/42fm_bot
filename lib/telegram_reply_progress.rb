@@ -3,6 +3,7 @@ require 'concurrent-ruby'
 require_relative 'telegram_rich_client'
 require_relative 'telegram_live_reply'
 require_relative 'telegram_tool_activity'
+require_relative 'telegram_reply_controls'
 
 # Shows Telegram progress during generation and schedules
 # the reveal of the finalized reply off the update listener.
@@ -20,7 +21,6 @@ class TelegramReplyProgress
   MIN_FRAME_STEP = 8
   MAX_PREVIEW_FRAMES = 9
   MIN_LIVE_TAIL_GRAPHEMES = 16
-  MAX_GROUP_FINISH_FRAMES = 4
   DELIVERY_POOL = Concurrent::ThreadPoolExecutor.new(
     min_threads: 0, max_threads: 3, max_queue: 0, fallback_policy: :abort, synchronous: true
   )
@@ -30,8 +30,10 @@ class TelegramReplyProgress
   # preview time to finish its final edit and persist the Telegram receipt.
   def self.install_shutdown_hook
     at_exit do
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 8
+      TelegramReplyControls.drain(4)
       DELIVERY_POOL.shutdown
-      LOGGER.warn('Telegram reply delivery drain timed out') unless DELIVERY_POOL.wait_for_termination(8)
+      LOGGER.warn('Telegram reply delivery drain timed out') unless DELIVERY_POOL.wait_for_termination([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max)
     end
     Signal.trap('TERM') { exit }
   end
@@ -40,7 +42,7 @@ class TelegramReplyProgress
     message_id && IN_FLIGHT[chat_id] == message_id
   end
 
-  def self.for(api:, message:, forum_chat:)
+  def self.for(api:, message:, forum_chat:, turn: nil)
     return unless api && Settings.respond_to?(:telegram)
 
     settings = Settings.telegram
@@ -50,25 +52,27 @@ class TelegramReplyProgress
     private_chat = message.chat.type == 'private'
     thread_id = message.message_thread_id if private_chat || forum_chat
     new(api: api, chat_id: message.chat.id, message_id: message.message_id, thread_id: thread_id,
-        private_chat: private_chat)
+        private_chat: private_chat, turn: turn)
   end
 
-  def initialize(api:, chat_id:, message_id:, thread_id:, private_chat: false, clock: nil)
+  def initialize(api:, chat_id:, message_id:, thread_id:, private_chat: false, clock: nil, turn: nil)
     @api = api
     @target = { chat_id: chat_id }
     @target[:message_thread_id] = thread_id if thread_id
     @message_id = message_id
     @private_chat = private_chat
+    @turn = turn
     @clock = clock || -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
     @progress_lock = Mutex.new
     @activity = TelegramToolActivity.new(thinking_text: TelegramLiveReply::THINKING_TEXT)
     @live_reply = TelegramLiveReply.new(api: api, target: @target, origin: message_id, clock: @clock,
-                                        send_draft: method(:show_live_draft))
+                                        send_draft: method(:show_live_draft), turn: turn)
   end
 
   attr_reader :live_reply
 
   def track
+    checkpoint!
     @started_at = @clock.call
     call(:thinking)
     heartbeat = Concurrent::TimerTask.new(execution_interval: HEARTBEAT_TICK) { call }
@@ -80,7 +84,9 @@ class TelegramReplyProgress
     heartbeat&.shutdown
     # Finish any generation status update before the answer draft starts.
     @progress_lock.synchronize { @finished = true }
-    if !completed
+    if @turn&.interrupted?
+      @live_reply.close
+    elsif !completed
       @live_reply.abandon
     elsif !@live_reply.published?
       @live_reply.close
@@ -96,6 +102,10 @@ class TelegramReplyProgress
     @live_reply.offer(visible)
   end
 
+  def checkpoint!
+    @turn&.checkpoint!
+  end
+
   def tool_started(name)
     @activity.start(name)
   end
@@ -108,7 +118,7 @@ class TelegramReplyProgress
     return unless @progress_lock.try_lock
 
     begin
-      return if @finished
+      return if @finished || (@turn && !@turn.running?)
 
       # Let an earlier reply finish animating before showing a new preview.
       busy = IN_FLIGHT.key?(@target.fetch(:chat_id))
@@ -157,7 +167,11 @@ class TelegramReplyProgress
     end
 
     DELIVERY_POOL.post do
-      LOGGER.debug "[chat=#{chat_id}] Telegram reply preview started: #{frames.size} prefixes"
+      if @live_reply.message_id
+        LOGGER.debug "[chat=#{chat_id}] Telegram final reply edit started"
+      else
+        LOGGER.debug "[chat=#{chat_id}] Telegram reply preview started: #{frames.size} prefixes"
+      end
       if frames.empty? && DELIVERY_POOL.running? && wait_for_visible_preview?(reply)
         delay = @live_reply.update_delay
         pause(delay) if delay.positive? && delay <= TelegramLiveReply::EDIT_INTERVAL
@@ -229,43 +243,24 @@ class TelegramReplyProgress
     text && !text.empty? && reply.start_with?(text)
   end
 
-  # A fast provider can finish before the next live update. Reveal the
-  # verified suffix on the same preview if it extends what the user saw.
+  # Let the native draft renderer finish revealing a verified continuation.
   def live_finish_frames(reply)
-    return [] unless @live_reply.can_finish_preview?
+    return [] unless @live_reply.can_finish_draft?
 
-    draft = !@live_reply.message_id
     previous = @live_reply.last_text.to_s.grapheme_clusters
     visible = visible_answer(reply).grapheme_clusters
-    return [] if (draft && previous.empty?) || visible.take(previous.length) != previous
+    return [] if previous.empty? || visible.take(previous.length) != previous
 
     remaining = visible.length - previous.length
-    return [] if remaining <= 0 || (!draft && remaining < MIN_LIVE_TAIL_GRAPHEMES)
+    return [] unless remaining.positive?
 
-    cuts = if !draft
-      group_finish_offsets(visible.length, previous.length)
-    elsif remaining < MIN_LIVE_TAIL_GRAPHEMES
+    cuts = if remaining < MIN_LIVE_TAIL_GRAPHEMES
       [visible.length]
     else
       [previous.length + remaining.fdiv(2).ceil, visible.length]
     end
     cuts.map { |cut| visible.take(cut).join.rstrip }
-        .uniq.reject { |frame| frame == @live_reply.last_text || (!draft && frame == reply) }
-  end
-
-  def group_finish_offsets(total, displayed)
-    offsets = []
-    if displayed.zero?
-      displayed = TelegramLiveReply::GROUP_FIRST_PREVIEW_GRAPHEMES
-      offsets << displayed
-    end
-
-    remaining = total - displayed
-    steps = (remaining - 1) / TelegramLiveReply::GROUP_PREVIEW_STEP_GRAPHEMES
-    frame_count = [steps, MAX_GROUP_FINISH_FRAMES - offsets.length].min
-    # Distribute the remaining verified text across preview edits and the final edit.
-    frame_count.times { |index| offsets << displayed + (remaining * (index + 1) / (frame_count + 1)) }
-    offsets
+        .uniq.reject { |frame| frame == @live_reply.last_text }
   end
 
   def visible_answer(text)
@@ -332,8 +327,10 @@ class TelegramReplyProgress
   end
 
   def send_draft(method, **params)
+    draft_id = @turn ? @turn.draft_id : @message_id
+    params[:can_stop] = @turn.running? if @turn
     ack = Timeout.timeout(TELEGRAM_TIMEOUT) do
-      @api.public_send(method, **@target, draft_id: @message_id, **params)
+      @api.public_send(method, **@target, draft_id: draft_id, **params)
     end
     ack == true
   rescue StandardError => e
@@ -347,18 +344,9 @@ class TelegramReplyProgress
   end
 
   def render_frames(reply)
-    return [] unless reply.is_a?(String) && reply.length.between?(1, TelegramRichClient::MAX_CHARS)
+    return [] unless @private_chat && reply.is_a?(String) && reply.length.between?(1, TelegramRichClient::MAX_CHARS)
 
     characters = visible_answer(reply).grapheme_clusters
-    unless @private_chat
-      return [] if characters.size <= TelegramLiveReply::GROUP_FIRST_PREVIEW_GRAPHEMES
-
-      return group_finish_offsets(characters.length, 0).filter_map do |length|
-        prefix = characters.take(length).join.rstrip
-        prefix unless prefix.empty?
-      end.uniq
-    end
-
     return [characters.join] if characters.any? && characters.size <= FIRST_FRAME_GRAPHEMES && draft_available?
     return [] if characters.size <= FIRST_FRAME_GRAPHEMES
 

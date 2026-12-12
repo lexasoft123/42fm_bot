@@ -67,6 +67,7 @@ class MessageSender
       end
 
       @rich_client = live.rich_client
+      @final_edit_markup = { reply_markup: TelegramReplyControls::CLEAR_MARKUP } if live.stop_button?
       @delivered_text = live.displayed_text
       return finalize_preview(live.message_id, progress, frames, live: live)
     end
@@ -94,11 +95,7 @@ class MessageSender
     begin
       if live
         cooldown = live.edit_cooldown.ceil
-        if cooldown.positive?
-          wait_for_edit_limit(progress, TelegramRichClient::RateLimited.new(cooldown))
-        else
-          reveal_live_group_tail(progress, live, frames)
-        end
+        wait_for_edit_limit(progress, TelegramRichClient::RateLimited.new(cooldown)) if cooldown.positive?
       else
         rate_limit = reveal_intermediate_frames(sent_id, progress, frames)
         rate_limit ? wait_for_edit_limit(progress, rate_limit) : progress.pause
@@ -119,31 +116,6 @@ class MessageSender
     sent_id
   end
   private :finalize_preview
-
-  def reveal_live_group_tail(progress, live, frames)
-    return if frames.empty? || live.update_delay > TelegramLiveReply::EDIT_INTERVAL
-
-    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + MAX_PREVIEW_SECONDS
-    logger.debug "[chat=#{chat.id}] Telegram live reply finishing preview: #{frames.size} updates"
-    frames.each do |frame|
-      break unless TelegramReplyProgress::DELIVERY_POOL.running?
-
-      delay = live.update_delay
-      break if Process.clock_gettime(Process::CLOCK_MONOTONIC) + delay >= deadline
-
-      progress.pause(delay)
-      break unless TelegramReplyProgress::DELIVERY_POOL.running?
-
-      live.finish_group_frame(frame)
-      @delivered_text = frame
-    end
-    progress.pause(live.update_delay) if TelegramReplyProgress::DELIVERY_POOL.running?
-  rescue TelegramRichClient::RateLimited => e
-    wait_for_edit_limit(progress, e)
-  rescue TelegramRichClient::Error => e
-    logger.debug "[chat=#{chat.id}] Telegram live reply finishing preview skipped: #{e.class}"
-  end
-  private :reveal_live_group_tail
 
   def send_sticker
     bot.api.sendChatAction(chat_id: chat.id, action: 'typing')
@@ -212,7 +184,7 @@ class MessageSender
   end
 
   def edit_reply(message_id, markdown)
-    rich_client.edit_rich(chat_id: chat.id, message_id: message_id, markdown: markdown)
+    rich_client.edit_rich(chat_id: chat.id, message_id: message_id, markdown: markdown, **(@final_edit_markup || {}))
   end
 
   def reveal_intermediate_frames(message_id, progress, frames)
@@ -252,7 +224,7 @@ class MessageSender
       edit_reply(message_id, text)
     end
   rescue TelegramRichClient::FormattingRejected
-    rich_client.edit_literal(chat_id: chat.id, message_id: message_id, text: text)
+    rich_client.edit_literal(chat_id: chat.id, message_id: message_id, text: text, **(@final_edit_markup || {}))
   rescue TelegramRichClient::Ambiguous => uncertain
     # Only a confirmed identical edit resolves the first uncertain result.
     begin

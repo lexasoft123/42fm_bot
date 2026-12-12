@@ -67,13 +67,16 @@ class GptMaster
 
     retries = 0
     t0 = nil
+    reply_progress = progress
     loop do
+      reply_progress.checkpoint! if reply_progress.respond_to?(:checkpoint!)
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       response, streamed = if progress
         post_streamed_request(body, progress, &answer_preview)
       else
         [post_request(body), nil]
       end
+      reply_progress.checkpoint! if reply_progress.respond_to?(:checkpoint!)
       took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
       if response.code == 200
         parsed = streamed || usable_body(response, 'call_raw', body: body, took_ms: took_ms)
@@ -219,11 +222,13 @@ class GptMaster
   end
 
   def post_streamed_request(body, progress, &answer_preview)
+    progress.checkpoint! if progress.respond_to?(:checkpoint!)
     answer_preview&.call(nil)
     progress.call(:thinking)
     stream = nil
     started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     response = post_request(body) do |fragment|
+      progress.checkpoint! if progress.respond_to?(:checkpoint!)
       next unless fragment.code == 200 && fragment.http_response.content_type == 'text/event-stream'
 
       unless stream
@@ -233,6 +238,7 @@ class GptMaster
       end
       stream.feed(fragment)
     end
+    progress.checkpoint! if progress.respond_to?(:checkpoint!)
     LOGGER.debug "#{tag}#call_raw: received a buffered response to a stream request" if response.code == 200 && !stream
     [response, stream&.result]
   end

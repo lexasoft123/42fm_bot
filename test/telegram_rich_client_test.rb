@@ -285,12 +285,15 @@ class TelegramReplyProgressTest < Minitest::Test
       require 'logger'
       LOGGER = Logger.new(IO::NULL)
       TelegramReplyProgress.install_shutdown_hook
-      progress = TelegramReplyProgress.new(api: nil, chat_id: 1, message_id: 57, thread_id: nil)
+      progress = TelegramReplyProgress.new(api: nil, chat_id: 1, message_id: 57, thread_id: nil, private_chat: true)
       STDOUT.sync = true
-      progress.enqueue('Достаточно длинный ответ.') do
+      TelegramReplyControls::POOL.post do
         puts 'accepted'
-        sleep 0.01 while TelegramReplyProgress::DELIVERY_POOL.running?
-        puts 'completed'
+        sleep 0.01 while TelegramReplyControls::POOL.running?
+        abort 'delivery closed before generation' unless progress.enqueue('Достаточно длинный ответ.') {
+          sleep 0.01 while TelegramReplyProgress::DELIVERY_POOL.running?
+          puts 'completed'
+        }
       end
       sleep
     RUBY
@@ -314,7 +317,7 @@ class TelegramReplyProgressTest < Minitest::Test
   end
 
   def test_reveal_frames_grow_and_keep_spoilers_hidden
-    progress = build_progress
+    progress = build_progress(private_chat: true)
     pool = TelegramReplyProgress::DELIVERY_POOL
     run_inline = ->(&work) { work.call; true }
     reply = 'Видимый текст перед спойлером ||секрет||'

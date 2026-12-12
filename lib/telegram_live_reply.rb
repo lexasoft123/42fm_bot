@@ -9,18 +9,18 @@ class TelegramLiveReply
   EDIT_INTERVAL = 1.0
   MIN_VISIBLE_CHARS = 4
   DRAFT_FIRST_PREVIEW_GRAPHEMES = 24
-  GROUP_FIRST_PREVIEW_GRAPHEMES = 8
-  GROUP_PREVIEW_STEP_GRAPHEMES = 20
+  GROUP_CURSOR = ' ▍'.freeze
   THINKING_TEXT = 'Думаю…'.freeze
 
   attr_reader :message_id, :last_text, :rich_client, :delivery_error
 
-  def initialize(api:, target:, origin:, clock:, send_draft:)
+  def initialize(api:, target:, origin:, clock:, send_draft:, turn: nil)
     @api = api
     @target = target
     @origin = origin
     @clock = clock
     @send_draft = send_draft
+    @turn = turn
     @buffer_lock = Mutex.new
   end
 
@@ -61,7 +61,10 @@ class TelegramLiveReply
     return false unless active || thinking || @draft_visible
 
     use_draft = drafts && !@draft_failed && !@message_id && (text || @draft_visible)
-    snapshot = preview_snapshot(text.to_s, draft: use_draft)
+    snapshot = text.to_s
+    if use_draft && @last_text.to_s.empty?
+      snapshot = snapshot.each_grapheme_cluster.take(DRAFT_FIRST_PREVIEW_GRAPHEMES).join.rstrip
+    end
     renew_draft = use_draft && @last_draft_at && @clock.call - @last_draft_at >= DRAFT_REFRESH_INTERVAL
     unchanged = snapshot == @last_text && (use_draft || !snapshot.empty? || @last_status == status)
     return !!active if unchanged && !renew_draft
@@ -79,7 +82,7 @@ class TelegramLiveReply
         return !text.nil?
       end
       @draft_failed = true
-      snapshot = preview_snapshot(text.to_s, draft: false)
+      snapshot = text.to_s
     end
     return false unless rich && (active || thinking)
 
@@ -107,20 +110,19 @@ class TelegramLiveReply
   end
 
   def displayed_text
-    @last_text.to_s.empty? ? @last_status : @last_text
+    @last_text.to_s.empty? ? @last_status : "#{@last_text}#{GROUP_CURSOR}"
+  end
+
+  def stop_button?
+    !!@turn
   end
 
   def edit_cooldown
     @rate_limit_until ? [@rate_limit_until - @clock.call, 0].max : 0
   end
 
-  def can_finish_preview?
-    !@preview_failed && !(@draft_failed && !@message_id)
-  end
-
-  def finish_group_frame(text)
-    @next_update = @clock.call + EDIT_INTERVAL
-    write_group_preview(text)
+  def can_finish_draft?
+    @draft_visible && !@message_id && !@preview_failed && !@draft_failed
   end
 
   def finish_draft_frame(text)
@@ -130,39 +132,19 @@ class TelegramLiveReply
 
   private
 
-  def preview_snapshot(text, draft:)
-    previous = @last_text.to_s
-    if draft
-      return text unless previous.empty?
-
-      limit = DRAFT_FIRST_PREVIEW_GRAPHEMES
-    elsif previous.empty? || !text.start_with?(previous)
-      limit = GROUP_FIRST_PREVIEW_GRAPHEMES
-    else
-      limit = previous.grapheme_clusters.length + GROUP_PREVIEW_STEP_GRAPHEMES
-    end
-    snapshot = text.each_grapheme_cluster.take(limit).join.rstrip
-    return snapshot if draft || snapshot != previous
-
-    # A slice ending inside a long run of whitespace would trim back to the
-    # same prefix forever. Include the first visible character after the gap.
-    content_start = text.index(/\S/, previous.length)
-    return snapshot unless content_start
-
-    text[0...content_start] + text[content_start..].each_grapheme_cluster.first
-  end
-
-  def write_group_preview(snapshot, status: THINKING_TEXT)
-    text = snapshot.empty? ? status : snapshot
+  def write_group_preview(snapshot, status:)
+    text = snapshot.empty? ? status : "#{snapshot}#{GROUP_CURSOR}"
     @rich_client ||= TelegramRichClient.new(token: Settings.telegram['token'], persistent: true)
+    options = @turn ? { reply_markup: TelegramReplyControls.markup(:stop, @turn) } : {}
     if @message_id
-      @rich_client.edit_preview(chat_id: @target.fetch(:chat_id), message_id: @message_id, text: text)
+      @rich_client.edit_preview(chat_id: @target.fetch(:chat_id), message_id: @message_id, text: text, **options)
     else
-      response = @rich_client.send_preview(**@target, reply_to_message_id: @origin, text: text)
+      response = @rich_client.send_preview(**@target, reply_to_message_id: @origin, text: text, **options)
       id = response['message_id'] if response.is_a?(Hash)
       raise TelegramRichClient::Ambiguous, 'Live Telegram preview has no message ID' unless id.is_a?(Integer) && id.positive?
 
       @message_id = id
+      @turn.preview_id = id if @turn
       @last_text = snapshot
       @last_status = status
       stage = snapshot.empty? ? 'thinking message' : 'message edit'

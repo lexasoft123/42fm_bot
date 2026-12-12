@@ -1103,7 +1103,7 @@ class GptHelpersWrapperTest < BotTest
     assert_equal 99, Message.where(role: 'bot').last.message_thread_id
   end
 
-  def test_deliver_animated_text_persists_one_final_reply_in_the_original_topic
+  def test_group_answer_finished_before_the_first_preview_sends_once_in_the_original_topic
     requests = []
     client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
       requests << [url.split('/').last, JSON.parse(body)]
@@ -1114,28 +1114,19 @@ class GptHelpersWrapperTest < BotTest
     progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99)
     settings = Settings.telegram.merge('rich_messages' => true)
     answer = 'Ответ проверен и готов к отправке.'
-    delays = []
     before = Message.where(role: 'bot').count
 
     Settings.stub(:telegram, settings) do
       TelegramRichClient.stub(:new, client) do
-        progress.stub(:sleep, ->(seconds) { delays << seconds }) do
-          TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
-            responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
-          end
+        TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(*) { flunk 'a completed group answer must not start a preview' }) do
+          responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
         end
       end
     end
 
-    assert_equal 'sendRichMessage', requests.first.first
+    assert_equal ['sendRichMessage'], requests.map(&:first)
     assert_equal 7, requests.first.last.dig('reply_parameters', 'message_id')
     assert_equal 99, requests.first.last['message_thread_id']
-    assert_equal 'Ответ пр', requests.first.last.dig('rich_message', 'markdown')
-    assert_equal [1.0, 1.0], delays
-    assert_equal [4242, 4242], requests.drop(1).map { |method, body|
-      assert_equal 'editMessageText', method
-      body.fetch('message_id')
-    }
     assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
     assert_equal before + 1, Message.where(role: 'bot').count
     saved = Message.where(role: 'bot').last
@@ -1252,18 +1243,18 @@ class GptHelpersWrapperTest < BotTest
               assert_equal %w[sendRichMessage], requests.map(&:first)
               assert TelegramReplyReceipts.pending?(100, 7)
               TelegramReplyReceipts.flush_pending
-              assert_equal 'Ответ', Message.find_by!(message_id: 4242).body
+              assert_equal 'Ответ ▍', Message.find_by!(message_id: 4242).body
               now += 1
               emoji = '👩🏽‍💻'
-              progress.preview_answer("Ответ #{emoji * 40}")
+              prefix = "Ответ #{emoji * 40}"
+              progress.preview_answer(prefix)
               progress.call
               assert_equal %w[sendRichMessage editMessageText], requests.map(&:first)
-              prefix = "Ответ #{emoji * 19}"
-              assert_equal prefix, requests.last.last.dig('rich_message', 'blocks', 0, 'text')
+              assert_equal "#{prefix} ▍", requests.last.last.dig('rich_message', 'blocks', 0, 'text')
               now += 1
               progress.preview_answer("#{prefix}#{' ' * 25}продолжение")
               progress.call
-              assert_equal "#{prefix}#{' ' * 25}п", requests.last.last.dig('rich_message', 'blocks', 0, 'text')
+              assert_equal "#{prefix}#{' ' * 25}продолжение ▍", requests.last.last.dig('rich_message', 'blocks', 0, 'text')
             end
             TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
               responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
@@ -1280,7 +1271,7 @@ class GptHelpersWrapperTest < BotTest
     assert_equal 1, Message.where(role: 'bot').count
   end
 
-  def test_group_thinking_becomes_the_answer_in_small_edits_when_the_provider_finishes_in_one_burst
+  def test_group_shows_actual_provider_prefixes_with_a_cursor_before_finalizing_in_place
     requests = []
     now = 0.0
     api = Object.new
@@ -1322,11 +1313,13 @@ class GptHelpersWrapperTest < BotTest
               assert_equal "✍ Готовлю ответ…\n• История чата\n⚠ Поиск в интернете · ошибка",
                            requests.last.last.dig('rich_message', 'blocks', 0, 'text')
               now = 7.75
-              progress.preview_answer(answer)
+              progress.preview_answer('Вот подробный ответ')
               progress.call
-              assert_equal answer.each_grapheme_cluster.take(8).join.rstrip,
-                           requests.last.last.dig('rich_message', 'blocks', 0, 'text')
+              now += 1
+              progress.preview_answer('Вот подробный ответ со всеми деталями')
+              progress.call
               now += 0.13
+              progress.preview_answer(answer)
             end
             progress.stub(:pause, ->(seconds) { now += seconds }) do
               TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
@@ -1338,11 +1331,11 @@ class GptHelpersWrapperTest < BotTest
       end
     end
 
-    assert_equal ['sendRichMessage', *(['editMessageText'] * 9)], requests.map { |_, method, _| method }
+    assert_equal ['sendRichMessage', *(['editMessageText'] * 6)], requests.map { |_, method, _| method }
     assert_equal [7, 99], [requests.first.last.dig('reply_parameters', 'message_id'), requests.first.last['message_thread_id']]
-    assert_equal [4242] * 9, requests.drop(1).map { |_, _, payload| payload['message_id'] }
+    assert_equal [4242] * 6, requests.drop(1).map { |_, _, payload| payload['message_id'] }
     previews = requests[4...-1].map { |_, _, payload| payload.dig('rich_message', 'blocks', 0, 'text') }
-    assert (previews + [answer]).each_cons(2).all? { |a, b| b.start_with?(a) && (1..24).cover?(b.length - a.length) }
+    assert_equal ['Вот подробный ответ ▍', 'Вот подробный ответ со всеми деталями ▍'], previews
     assert requests.each_cons(2).all? { |a, b| b.first - a.first >= 1 }
     assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
     assert_equal [[4242, answer]], Message.where(role: 'bot').pluck(:message_id, :body)

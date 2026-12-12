@@ -788,6 +788,7 @@ module Agent
     end
 
     def request_model(messages, system_prompt, tools, live_answer: false)
+      @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       gpt = new_gpt(messages, system_prompt)
       return gpt.call_raw(tools: tools) unless @progress
       return gpt.call_raw(tools: tools, progress: @progress) unless @progress.respond_to?(:preview_answer)
@@ -970,6 +971,7 @@ module Agent
     end
 
     def execute_tool(name, input)
+      @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       @turn_tool_calls += 1 if @turn_metrics_active
       unless @tools_enabled
         alog :warn, "blocked tool #{name} while tools are disabled"
@@ -1195,6 +1197,7 @@ module Agent
     end
 
     def with_tool_progress(name, queueing: false)
+      @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       unless @progress&.respond_to?(:tool_started) && @progress.respond_to?(:tool_finished)
         @progress&.call(name)
         return yield

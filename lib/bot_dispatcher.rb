@@ -1,4 +1,5 @@
 require_relative 'agent/error_reporter'
+require_relative 'telegram_reply_controls'
 
 module BotDispatcher
   module_function
@@ -8,7 +9,9 @@ module BotDispatcher
     when Telegram::Bot::Types::Message
       handle_message(bot, update, radio: radio)
     when Telegram::Bot::Types::CallbackQuery
-      handle_callback(bot, update)
+      handle_callback(bot, update, radio: radio)
+    when Telegram::Bot::Types::MessageGenerationStopped
+      TelegramReplyControls.stop_draft(update) if TelegramReplyControls.enabled?
     when Telegram::Bot::Types::MessageReactionCountUpdated
       handle_reaction_count(update)
     when Telegram::Bot::Types::MessageReactionUpdated
@@ -20,13 +23,40 @@ module BotDispatcher
 
   # CallbackHandler has no top-level rescue; a failed edit/send there used to
   # escape bot.listen and bounce the whole loop through the crash-retry.
-  def handle_callback(bot, query)
+  def handle_callback(bot, query, radio: nil)
+    if (control = TelegramReplyControls::CALLBACK.match(query.data.to_s))
+      handle_answer_control(bot, query, control[1], control[2], radio: radio)
+      return
+    end
     AdminMenu::CallbackHandler.handle(bot, query)
   rescue => e
     chat_id = (query.message&.chat&.id rescue nil) || '?'
     LOGGER.error "[chat=#{chat_id}] BotDispatcher#handle_callback: #{e.class}: #{e.message}\n\t#{e.backtrace&.first(5)&.join("\n\t")}"
     Agent::ErrorReporter.report(chat_id: chat_id == '?' ? nil : chat_id,
                                 source: 'bot_dispatcher.callback', error: e)
+  end
+
+  def handle_answer_control(bot, query, action, token, radio:)
+    message = query.message
+    uid = query.from&.id
+    if !TelegramReplyControls.enabled? || !uid || !message.is_a?(Telegram::Bot::Types::Message)
+      status = :expired
+    elsif action == 'stop'
+      status = TelegramReplyControls.stop(message, uid, token: token) ? :stopped : :expired
+    elsif (entry = TelegramReplyControls.retry_entry(token)) &&
+          entry.answer_id == message.message_id && entry.source.from.id == uid &&
+          TelegramReplyControls.scope(entry.source) == TelegramReplyControls.scope(message) && authorized?(entry.source)
+      status = TelegramReplyControls.start(entry.source, retry_token: token) do |turn|
+        MessageResponder.new(bot: bot, message: entry.source, radio: radio, retrying: true).retry_answer(turn)
+      end
+    else
+      status = :expired
+    end
+
+    bot.api.answer_callback_query(callback_query_id: query.id, text: {
+      expired: 'Этот ответ недоступен для этого действия.', stopped: 'Останавливаю…',
+      busy: 'Бот уже отвечает. Попробуй чуть позже.', started: 'Готовлю новый ответ…'
+    }.fetch(status))
   end
 
   # Authoritative aggregate: Telegram periodically sends the total reaction
@@ -103,7 +133,25 @@ module BotDispatcher
     # title, only first/last name + username — without this their rows
     # never get a usable label in the admin menu.
     Chat.touch_seen(chat_id, title: Chat.label_from_telegram(message.chat), type: message.chat.type) rescue nil
-    MessageResponder.new({ bot: bot, message: message, radio: radio }).respond
+    if !message.edit_date && TelegramReplyControls.enabled? && msg_text.to_s.match?(/\A\/stop\s*\z/i)
+      topic = TelegramReplyControls.topic(message)
+      # The listener serializes incoming updates. Claim the command durably
+      # before touching a turn, so a replay cannot stop a later generation.
+      return if Message.exists?(chat_id: chat_id, message_id: message.message_id, role: 'user')
+
+      Message.create!(chat_id: chat_id, message_id: message.message_id, role: 'user',
+                      user_uid: message.from.id, message_thread_id: topic, body: msg_text,
+                      reply_to_message_id: message.reply_to_message&.message_id)
+      stopped = TelegramReplyControls.stop(message, message.from.id)
+      body = stopped ? 'Останавливаю…' : 'У тебя нет активного ответа в этой теме.'
+      params = { chat_id: chat_id, text: body, reply_parameters: { message_id: message.message_id } }
+      params[:message_thread_id] = topic if topic
+      response = bot.api.send_message(**params)
+      Message.persist_bot_reply(chat_id: chat_id, body: body, response: response,
+                                reply_to: message.message_id, message_thread_id: topic)
+      return
+    end
+    MessageResponder.new({ bot: bot, message: message, radio: radio, async_ai: TelegramReplyControls.enabled? }).respond
   rescue => e
     # Localise per-message faults so one bad update doesn't bounce the entire
     # bot.listen loop into the outer 5s retry-from-scratch cycle. MessageResponder

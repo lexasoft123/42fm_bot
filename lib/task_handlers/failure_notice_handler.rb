@@ -87,8 +87,10 @@ class FailureNoticeHandler
     {}
   end
 
-  def reply_options(_params)
-    {}
+  def reply_options(params)
+    return {} unless params['reply_origin'].is_a?(Integer)
+
+    { reply_parameters: { message_id: params['reply_origin'], allow_sending_without_reply: true } }
   end
 
   def delivery_text(task, p)

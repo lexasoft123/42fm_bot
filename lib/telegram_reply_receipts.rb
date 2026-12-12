@@ -134,7 +134,8 @@ module TelegramReplyReceipts
     return false if Time.now.to_f < attrs.fetch('final_edit_after')
 
     client = TelegramRichClient.new(token: Settings.telegram['token'])
-    target = { chat_id: attrs.fetch('chat_id'), message_id: attrs.fetch('message_id') }
+    target = { chat_id: attrs.fetch('chat_id'), message_id: attrs.fetch('message_id'),
+               reply_markup: { inline_keyboard: [] } }
     begin
       client.edit_rich(**target, markdown: attrs.fetch('body'))
     rescue TelegramRichClient::FormattingRejected
