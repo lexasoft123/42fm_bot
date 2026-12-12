@@ -1129,8 +1129,7 @@ module Agent
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
-      @progress&.call(tool.name)
-      result = tool.handler.call(input, effective_ctx)
+      result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'photo' && @photo_search_attempted && compound_photo_search_edit?
         @photo_search_outcome = result.to_s
       end
@@ -1178,6 +1177,32 @@ module Agent
         @photo_search_outcome = failure
       end
       failure
+    end
+
+    def with_tool_progress(name, queueing: false)
+      unless @progress&.respond_to?(:tool_started) && @progress.respond_to?(:tool_finished)
+        @progress&.call(name)
+        return yield
+      end
+
+      @progress.tool_started(name)
+      outcome = :failed
+      begin
+        result = yield
+        outcome = tool_progress_outcome(name, result, queueing: queueing)
+        result
+      ensure
+        @progress.tool_finished(name, outcome: outcome)
+      end
+    end
+
+    def tool_progress_outcome(name, result, queueing:)
+      return result ? :queued : :failed if queueing
+      return :finished if name == 'task_status' || !result.is_a?(Agent::ToolResult)
+      return :deferred if result.deferred?
+      return :done if result.image? || result.action_status == 'sent'
+
+      result.action_status&.to_sym || :finished
     end
 
     def queued_search_enabled?
@@ -1477,15 +1502,16 @@ module Agent
         @route_rejected = true
         return local_reply.presence || 'Что именно нужно найти?'
       end
-      @progress&.call('queue_web_search')
-      @search_task = ::WebSearch.enqueue(
-        chat_id: @chat_id, user_uid: @user.uid, message_id: @message_id,
-        forum_thread_id: @tool_ctx[:forum_thread_id], query: query, kind: kind,
-        question: media && !@public_nickname_search ? @text : search_question,
-        web_query: media ? web_query : nil, web_question: web_question,
-        reply_to_message_id: @tool_ctx[:reply_to_message_id],
-        forum_chat: @tool_ctx[:forum_chat]
-      )
+      @search_task = with_tool_progress('queue_web_search', queueing: true) do
+        ::WebSearch.enqueue(
+          chat_id: @chat_id, user_uid: @user.uid, message_id: @message_id,
+          forum_thread_id: @tool_ctx[:forum_thread_id], query: query, kind: kind,
+          question: media && !@public_nickname_search ? @text : search_question,
+          web_query: media ? web_query : nil, web_question: web_question,
+          reply_to_message_id: @tool_ctx[:reply_to_message_id],
+          forum_chat: @tool_ctx[:forum_chat]
+        )
+      end
       notice = if @search_task
         label = @public_nickname_search ? 'Поиск по открытым источникам' : 'Поиск'
         "#{label} поставлен в очередь (задача ##{@search_task.id})."

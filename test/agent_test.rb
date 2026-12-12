@@ -584,6 +584,27 @@ class RunnerTest < BotTest
     assert_equal 1, runner.last_turn_metrics[:tool_calls]
   end
 
+  def test_tool_activity_tracks_executed_calls_and_their_outcomes
+    activity = []
+    progress = Object.new
+    progress.define_singleton_method(:call) { |_| }
+    progress.define_singleton_method(:tool_started) { |name| activity << [:started, name] }
+    progress.define_singleton_method(:tool_finished) { |name, outcome:| activity << [:finished, name, outcome] }
+    Agent::ToolRegistry.register(name: 'read_fixture', description: 'Read', effect: :read, handler: ->(*_) {
+      activity << :read
+      'tool output'
+    })
+    Agent::ToolRegistry.register(name: 'failed_fixture', description: 'Read', effect: :read, handler: ->(*_) {
+      activity << :raised
+      raise 'tool error'
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('read_fixture', {}), anthropic_tool_call('failed_fixture', {}), anthropic_text('Done'))
+
+    assert_equal 'Done', build_runner(text: 'do it', user: @user, progress: progress).run
+    assert_equal [[:started, 'read_fixture'], :read, [:finished, 'read_fixture', :finished],
+                  [:started, 'failed_fixture'], :raised, [:finished, 'failed_fixture', :failed]], activity
+  end
+
   def test_tools_disabled_blocks_fabricated_provider_tool_call
     called = false
     Agent::ToolRegistry.register(

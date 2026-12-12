@@ -2,6 +2,7 @@ require 'timeout'
 require 'concurrent-ruby'
 require_relative 'telegram_rich_client'
 require_relative 'telegram_live_reply'
+require_relative 'telegram_tool_activity'
 
 # Shows Telegram progress during generation and schedules
 # the reveal of the finalized reply off the update listener.
@@ -20,15 +21,6 @@ class TelegramReplyProgress
   MAX_PREVIEW_FRAMES = 9
   MIN_LIVE_TAIL_GRAPHEMES = 16
   MAX_GROUP_FINISH_FRAMES = 4
-  TOOL_STATUSES = {
-    'google_search' => '🔎 Ищу в интернете…',
-    'queue_web_search' => '🔎 Готовлю поиск…',
-    'load_messages' => '📖 Читаю историю чата…',
-    'weather' => '🌤 Проверяю погоду…',
-    'generate_image' => '🖼 Готовлю запрос на изображение…',
-    'compose_song' => '🎵 Готовлю запрос на песню…',
-    'task_status' => '⏳ Проверяю статус задачи…'
-  }.freeze
   DELIVERY_POOL = Concurrent::ThreadPoolExecutor.new(
     min_threads: 0, max_threads: 3, max_queue: 0, fallback_policy: :abort, synchronous: true
   )
@@ -69,6 +61,7 @@ class TelegramReplyProgress
     @private_chat = private_chat
     @clock = clock || -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
     @progress_lock = Mutex.new
+    @activity = TelegramToolActivity.new(thinking_text: TelegramLiveReply::THINKING_TEXT)
     @live_reply = TelegramLiveReply.new(api: api, target: @target, origin: message_id, clock: @clock,
                                         send_draft: method(:show_live_draft))
   end
@@ -103,8 +96,15 @@ class TelegramReplyProgress
     @live_reply.offer(visible)
   end
 
+  def tool_started(name)
+    @activity.start(name)
+  end
+
+  def tool_finished(name, outcome:)
+    @activity.finish(name, outcome: outcome)
+  end
+
   def call(phase = nil)
-    @tool_status = TOOL_STATUSES[phase] if phase && @private_chat
     return unless @progress_lock.try_lock
 
     begin
@@ -119,17 +119,15 @@ class TelegramReplyProgress
         if phase
           return if @live_reply.message_id || @live_reply.preview_pending?
         else
+          status = @activity.status
           thinking = rich && !@thinking_draft_visible && @started_at && now - @started_at >= THINKING_MESSAGE_DELAY
-          return if @live_reply.flush(drafts: can_draft, rich: rich, thinking: thinking)
+          return if @live_reply.flush(drafts: can_draft, rich: rich, thinking: thinking, status: status.text)
         end
       end
-      status = @tool_status if can_draft
-      status_changed = status != @last_tool_status
-      interval = @thinking_draft_visible && !status_changed ? THINKING_DRAFT_INTERVAL : TYPING_INTERVAL
-      return if !(status && status_changed) && @last_update && now - @last_update < interval
+      status ||= @activity.status
+      return if @last_update && now - @last_update < heartbeat_interval(status)
 
       @last_update = now
-      @last_tool_status = status
       @thinking_draft_visible = can_draft && show_thinking_draft(status)
       return if @thinking_draft_visible
 
@@ -218,6 +216,12 @@ class TelegramReplyProgress
 
   private
 
+  def heartbeat_interval(status)
+    return TYPING_INTERVAL unless @thinking_draft_visible
+
+    status == @last_thinking_status ? THINKING_DRAFT_INTERVAL : TelegramLiveReply::DRAFT_INTERVAL
+  end
+
   def wait_for_visible_preview?(reply)
     return true if @live_reply.message_id
 
@@ -296,18 +300,25 @@ class TelegramReplyProgress
   end
 
   def show_live_draft(text)
-    return show_thinking_draft(@tool_status) if text.empty?
+    return show_thinking_draft(@activity.status) if text.empty?
 
-    send_reply_draft(block: { type: 'paragraph', text: text }, plain: text)
+    send_reply_draft(blocks: [{ type: 'paragraph', text: text }], plain: text)
   end
 
   def show_thinking_draft(status)
-    send_reply_draft(block: { type: 'thinking', text: status || TelegramLiveReply::THINKING_TEXT }, plain: '')
+    blocks = [{ type: 'thinking', text: status.headline }]
+    blocks << { type: 'footer', text: status.steps.join("\n") } if status.steps.any?
+    plain = status.headline == TelegramLiveReply::THINKING_TEXT ? '' : status.text
+    return false unless send_reply_draft(blocks: blocks, plain: plain)
+
+    @last_update = @clock.call
+    @last_thinking_status = status
+    @thinking_draft_visible = true
   end
 
-  def send_reply_draft(block:, plain:)
+  def send_reply_draft(blocks:, plain:)
     if @draft_mode != :plain && @api.respond_to?(:send_rich_message_draft)
-      rich_message = { blocks: [block], skip_entity_detection: true }
+      rich_message = { blocks: blocks, skip_entity_detection: true }
       acknowledged = send_draft(:send_rich_message_draft, rich_message: rich_message)
       # Once shown, keep the same renderer as well as the chat, topic and draft ID.
       @draft_mode = :rich if acknowledged

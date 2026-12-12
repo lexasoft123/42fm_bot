@@ -389,16 +389,26 @@ class TelegramReplyProgressTest < Minitest::Test
     ], @requests
   end
 
-  def test_private_tool_status_updates_immediately_and_reuses_the_answer_draft_id
+  def test_private_tool_activity_shows_running_and_recent_steps_on_the_answer_draft
     progress = build_progress(private_chat: true)
     @api.stub(:connection, @transport) do
       progress.track do
-        progress.call('google_search')
-        progress.call('google_search')
-        assert_equal 2, @requests.size
-        @now += 20
+        progress.tool_started('google_search')
+        @now = 0.5
         progress.call
-        progress.call('generate_image')
+        assert_equal 1, @requests.size
+        @now = 1
+        progress.call
+        assert_equal 2, @requests.size
+        progress.tool_finished('google_search', outcome: :finished)
+        progress.tool_started('google_search')
+        progress.tool_finished('google_search', outcome: :finished)
+        progress.tool_started('generate_image')
+        @now = 2
+        progress.call
+        progress.tool_finished('generate_image', outcome: :queued)
+        @now = 3
+        progress.call
       end
       progress.stub(:pause, nil) do
         assert progress.reveal_draft('Готовый ответ', ['Готов'])
@@ -408,19 +418,27 @@ class TelegramReplyProgressTest < Minitest::Test
     assert_equal ['sendRichMessageDraft'] * 6, @requests.map(&:first)
     assert @requests.all? { |_, payload| payload.values_at(:chat_id, :message_thread_id, :draft_id) == [1, 8, 57] }
     assert_equal %w[thinking thinking thinking thinking paragraph paragraph], draft_blocks.map { |block| block.fetch('type') }
-    assert_equal ['Думаю…', '🔎 Ищу в интернете…', '🔎 Ищу в интернете…', '🖼 Готовлю запрос на изображение…',
+    assert_equal ['Думаю…', '🔎 Ищу в интернете…', '🖼 Готовлю запрос на изображение…', '✍ Готовлю ответ…',
                   'Готов', 'Готовый ответ'], draft_blocks.map { |block| block.fetch('text') }
+    image_activity = JSON.parse(@requests[2].last.fetch(:rich_message)).fetch('blocks')
+    assert_equal({ 'type' => 'footer', 'text' => '• Поиск в интернете ×2' }, image_activity[1])
+    summary = JSON.parse(@requests[3].last.fetch(:rich_message)).dig('blocks', 1, 'text')
+    assert_equal "• Поиск в интернете ×2\n⏳ Создание изображения · в очереди", summary
+    assert_equal 1, JSON.parse(@requests.last.last.fetch(:rich_message)).fetch('blocks').length
   end
 
   def test_failed_rich_status_keeps_thinking_and_answer_on_the_same_plain_draft
     progress = build_progress(private_chat: true)
     @api.stub(:connection, @transport) do
-      @api.stub(:send_rich_message_draft, ->(**) { false }) { progress.call('google_search') }
+      @api.stub(:send_rich_message_draft, ->(**) { false }) { progress.call(:thinking) }
+      @now = 1
+      progress.tool_started('fetch_page')
+      progress.call
       progress.stub(:pause, nil) { assert progress.reveal_draft('Готовый ответ', ['Готов']) }
     end
 
-    assert_equal ['sendMessageDraft'] * 3, @requests.map(&:first)
-    assert_equal [[57, 8, ''], [57, 8, 'Готов'], [57, 8, 'Готовый ответ']],
+    assert_equal ['sendMessageDraft'] * 4, @requests.map(&:first)
+    assert_equal [[57, 8, ''], [57, 8, '🌐 Читаю страницу…'], [57, 8, 'Готов'], [57, 8, 'Готовый ответ']],
                  @requests.map { |_, payload| payload.values_at(:draft_id, :message_thread_id, :text) }
   end
 

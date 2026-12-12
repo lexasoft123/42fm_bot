@@ -51,7 +51,7 @@ class TelegramLiveReply
   end
 
   # Returns true while the live preview owns the display.
-  def flush(drafts:, rich:, thinking: false)
+  def flush(drafts:, rich:, thinking: false, status: THINKING_TEXT)
     text = @buffer_lock.synchronize { @pending }
     return false if @preview_failed
     return false unless drafts || rich
@@ -63,7 +63,8 @@ class TelegramLiveReply
     use_draft = drafts && !@draft_failed && !@message_id && (text || @draft_visible)
     snapshot = preview_snapshot(text.to_s, draft: use_draft)
     renew_draft = use_draft && @last_draft_at && @clock.call - @last_draft_at >= DRAFT_REFRESH_INTERVAL
-    return !!active if snapshot == @last_text && !renew_draft
+    unchanged = snapshot == @last_text && (use_draft || !snapshot.empty? || @last_status == status)
+    return !!active if unchanged && !renew_draft
     return !!active if update_delay.positive?
 
     if use_draft
@@ -83,7 +84,7 @@ class TelegramLiveReply
     return false unless rich && (active || thinking)
 
     @next_update = @clock.call + EDIT_INTERVAL
-    write_group_preview(snapshot)
+    write_group_preview(snapshot, status: status)
     true
   rescue TelegramRichClient::RateLimited => e
     @rate_limit_until = @next_update = @clock.call + [e.retry_after || 1, EDIT_INTERVAL].max
@@ -103,6 +104,10 @@ class TelegramLiveReply
 
   def update_delay
     @next_update ? [@next_update - @clock.call, 0].max : 0
+  end
+
+  def displayed_text
+    @last_text.to_s.empty? ? @last_status : @last_text
   end
 
   def edit_cooldown
@@ -147,8 +152,8 @@ class TelegramLiveReply
     text[0...content_start] + text[content_start..].each_grapheme_cluster.first
   end
 
-  def write_group_preview(snapshot)
-    text = snapshot.empty? ? THINKING_TEXT : snapshot
+  def write_group_preview(snapshot, status: THINKING_TEXT)
+    text = snapshot.empty? ? status : snapshot
     @rich_client ||= TelegramRichClient.new(token: Settings.telegram['token'], persistent: true)
     if @message_id
       @rich_client.edit_preview(chat_id: @target.fetch(:chat_id), message_id: @message_id, text: text)
@@ -159,12 +164,14 @@ class TelegramLiveReply
 
       @message_id = id
       @last_text = snapshot
+      @last_status = status
       stage = snapshot.empty? ? 'thinking message' : 'message edit'
       LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram live reply started: #{stage}"
       TelegramReplyReceipts.record_preview(@target.fetch(:chat_id), @origin,
                                             @target.merge(message_id: id, reply_to_message_id: @origin, role: 'bot', body: text))
     end
     @last_text = snapshot
+    @last_status = status
     unless snapshot.empty?
       LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram group preview acknowledged: #{snapshot.grapheme_clusters.length} visible characters"
     end

@@ -67,7 +67,7 @@ class MessageSender
       end
 
       @rich_client = live.rich_client
-      @delivered_text = live.last_text.to_s.empty? ? TelegramLiveReply::THINKING_TEXT : live.last_text
+      @delivered_text = live.displayed_text
       return finalize_preview(live.message_id, progress, frames, live: live)
     end
     return send if progress.reveal_draft(text, frames)

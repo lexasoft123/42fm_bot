@@ -1304,6 +1304,23 @@ class GptHelpersWrapperTest < BotTest
               now = 0.75
               progress.call
               assert_equal 'Думаю…', requests.first.last.dig('rich_message', 'blocks', 0, 'text')
+              progress.tool_started('load_messages')
+              now = 1.0
+              progress.call
+              assert_equal 1, requests.length
+              now = 1.75
+              progress.call
+              assert_equal '📖 Читаю историю чата…', requests.last.last.dig('rich_message', 'blocks', 0, 'text')
+              progress.tool_finished('load_messages', outcome: :finished)
+              progress.tool_started('google_search')
+              now = 2.75
+              progress.call
+              assert_equal "🔎 Ищу в интернете…\n• История чата", requests.last.last.dig('rich_message', 'blocks', 0, 'text')
+              progress.tool_finished('google_search', outcome: :failed)
+              now = 3.75
+              progress.call
+              assert_equal "✍ Готовлю ответ…\n• История чата\n⚠ Поиск в интернете · ошибка",
+                           requests.last.last.dig('rich_message', 'blocks', 0, 'text')
               now = 7.75
               progress.preview_answer(answer)
               progress.call
@@ -1321,10 +1338,10 @@ class GptHelpersWrapperTest < BotTest
       end
     end
 
-    assert_equal ['sendRichMessage', *(['editMessageText'] * 6)], requests.map { |_, method, _| method }
+    assert_equal ['sendRichMessage', *(['editMessageText'] * 9)], requests.map { |_, method, _| method }
     assert_equal [7, 99], [requests.first.last.dig('reply_parameters', 'message_id'), requests.first.last['message_thread_id']]
-    assert_equal [4242] * 6, requests.drop(1).map { |_, _, payload| payload['message_id'] }
-    previews = requests[1...-1].map { |_, _, payload| payload.dig('rich_message', 'blocks', 0, 'text') }
+    assert_equal [4242] * 9, requests.drop(1).map { |_, _, payload| payload['message_id'] }
+    previews = requests[4...-1].map { |_, _, payload| payload.dig('rich_message', 'blocks', 0, 'text') }
     assert (previews + [answer]).each_cons(2).all? { |a, b| b.start_with?(a) && (1..24).cover?(b.length - a.length) }
     assert requests.each_cons(2).all? { |a, b| b.first - a.first >= 1 }
     assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
