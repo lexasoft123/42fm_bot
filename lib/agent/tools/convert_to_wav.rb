@@ -1,7 +1,7 @@
 CONVERT_TO_WAV_SOURCE_TASK_TYPES = %w[suno_generate suno_add_vocals suno_cover_audio].freeze
 
 Agent::ToolRegistry.register(
-  name: 'convert_to_wav',
+  name: 'convert_to_wav', effect: :paid, uses_audio: true,
   description: 'Сконвертировать готовый mp3-трек, который бот сгенерил в этом чате, в высококачественный WAV (44.1kHz, 16-bit stereo). Используй когда пользователь просит wav / wave / "качество получше" / "несжатый" / "для микса". Если пользователь ОТВЕЧАЕТ (replies) на конкретное аудио бота — берётся именно тот трек (через bg_task_external_id из messages). Иначе — последняя успешная песня в чате (любого типа). Suno даёт 2 клипа на песню; clip_index выбирает который (1 или 2, по умолчанию 1).',
   parameters: {
     'suno_task_id' => { type: 'string', description: 'Опциональный Suno taskId конкретной песни. Если пусто — резолв через reply_to → последняя готовая песня.' },

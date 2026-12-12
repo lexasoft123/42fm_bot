@@ -30,6 +30,10 @@ class FakeGptMaster
   @@responses = []
   @@calls     = []
 
+  class << self
+    attr_accessor :tool_decision
+  end
+
   def self.enqueue(*responses)
     @@responses = responses.dup
   end
@@ -39,6 +43,7 @@ class FakeGptMaster
   end
 
   def self.reset!
+    self.tool_decision = nil
     @@responses = []
     @@calls     = []
   end
@@ -76,6 +81,11 @@ class FakeGptMaster
   end
 
   def call
+    if @system_prompt == Agent::ToolAuthorization::PROMPT
+      proposed = JSON.parse(@messages.first[:content]).fetch('proposed_call')
+      decision = self.class.tool_decision || { allow: true, source: nil, single_result: false, omit_flags: [] }
+      return (decision.respond_to?(:call) ? decision.call(proposed) : decision).to_json
+    end
     @@calls << { messages: @messages.dup, setting: @setting,
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
                  system_prompt: @system_prompt, method: :call }
@@ -412,7 +422,7 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Кто предложил песню в чате?', user: @user)
     HindsightMemory.stub(:enabled?, true) { assert_equal receipt, runner.run }
     assert_equal receipt, runner.deferred_recall_receipt
-    assert_equal 1, runner.last_turn_metrics[:llm_calls]
+    assert_equal 2, runner.last_turn_metrics[:llm_calls]
   end
 
   def test_memory_receipt_does_not_skip_separate_requested_work
@@ -423,7 +433,7 @@ class RunnerTest < BotTest
     FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', {}), anthropic_text('Песня по-английски — song.'))
     runner = build_runner(text: 'Кто предложил песню в чате? Переведи слово «песня».', user: @user)
     HindsightMemory.stub(:enabled?, true) { assert_includes runner.run, 'song' }
-    assert_equal 2, runner.last_turn_metrics[:llm_calls]
+    assert_equal 3, runner.last_turn_metrics[:llm_calls]
   end
 
   def test_confirmed_past_chat_event_does_not_require_public_medical_evidence
@@ -501,7 +511,7 @@ class RunnerTest < BotTest
   def test_single_tool_call_then_text
     called = false
     Agent::ToolRegistry.register(
-      name: 'echo', description: 'Echo',
+      name: 'echo', description: 'Echo', effect: :read,
       handler: ->(args, _ctx) { called = true; "echoed: #{args['msg']}" }
     )
     FakeGptMaster.enqueue(
@@ -763,6 +773,36 @@ class RunnerTest < BotTest
     links.each { |link| assert_includes result.lines.map(&:strip), link }
   end
 
+  def test_authorization_is_bound_to_tool_arguments_and_declared_optional_effects
+    proposals = []
+    executed = []
+    Agent::ToolRegistry.register(name: 'publish_note', effect: :write, description: 'publish a note',
+      parameters: { 'notify' => { type: 'boolean', separate_consent: true } },
+      handler: ->(args, _) { executed << args; 'ok' })
+    FakeGptMaster.tool_decision = lambda do |proposal|
+      proposals << proposal
+      { allow: proposal.dig('arguments', 'target') == 'club', source: nil, omit_flags: ['notify'] }
+    end
+    runner = build_runner(text: 'Опубликуй в клубе без оповещения.', user: @user)
+    %w[club public].each do |target|
+      runner.send(:execute_tool, 'publish_note', { 'target' => target, 'notify' => true })
+    end
+    assert_equal [%w[notify], %w[notify]], proposals.map { |proposal| proposal['optional_flags'] }
+    assert_equal [{ 'target' => 'club', 'notify' => false }], executed
+  end
+
+  def test_denied_or_timed_out_search_returns_a_chat_reply
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk })
+    [{ allow: false }, ->(_) { raise Timeout::Error }].each do |decision|
+      FakeGptMaster.tool_decision = decision
+      FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Пушкин', 'media_type' => 'photo' }))
+      reply = build_runner(text: 'Найди фото Пушкина', user: @user, message_id: 71).run
+      assert_equal 'Что именно нужно найти?', reply
+      assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+    end
+  end
+
   def test_brave_routes_a_mixed_photo_and_fact_tool_batch_to_one_background_job
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
@@ -794,7 +834,7 @@ class RunnerTest < BotTest
       Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 278, task_type: 'image_generate',
                                phase: :queued, delivery: :pending, user_text: 'Задача #278 поставлена в очередь.')
     })
-    Agent::ToolRegistry.register(name: 'task_status', description: 'status', handler: ->(*_args) {
+    Agent::ToolRegistry.register(name: 'task_status', effect: :read, description: 'status', handler: ->(*_args) {
       Agent::ToolResult.action(status: :queued, action: 'compose_song', task_id: 123, task_type: 'suno_generate',
                                phase: :processing, delivery: :pending, user_text: '{}', display_text: 'Задача #123: выполняется.')
     })
@@ -1293,6 +1333,7 @@ class RunnerTest < BotTest
   end
 
   def test_song_receipt_finishes_a_standalone_brief_before_status_or_extra_model_turns
+    FakeGptMaster.tool_decision = { allow: true, source: nil, single_result: true, omit_flags: [] }
     Agent::ToolRegistry.register(name: 'compose_song', description: 'compose', handler: ->(*) {
       Agent::ToolResult.action(status: :queued, action: 'compose_song', task_id: 43, task_type: 'suno_generate',
                                phase: :queued, user_text: 'В очереди')
@@ -1301,10 +1342,11 @@ class RunnerTest < BotTest
     text = "Сделай трек\nStyle: synth-pop, 130 bpm\n—\n[Verse 1]\nЧто там с задачей, ветер скажи?"
     assert_equal 'Задача #43 поставлена в очередь.', build_runner(text: text, user: @user).run
     assert_equal 1, FakeGptMaster.calls.count { |call| call[:method] == :call_raw }
-    refute build_runner(text: 'Сделай трек. Расскажи, как записывают вокал.', user: @user).send(:standalone_composition_brief?)
+
   end
 
   def test_song_quota_failure_survives_search_terms_inside_the_lyrics
+    FakeGptMaster.tool_decision = { allow: true, source: nil, single_result: true, omit_flags: [] }
     message = 'Лимит песен исчерпан. Попробуй через час.'
     Agent::ToolRegistry.register(name: 'compose_song', description: 'compose', handler: ->(*) {
       Agent::ToolResult.action(status: :failed, action: 'compose_song', user_text: message)
@@ -1333,12 +1375,8 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 
-  def test_request_to_sing_about_a_subject_authorizes_composition
-    assert_equal ['compose_song'], Agent::SunoConsent.operations_in('Спой про осенний город')
-    assert_empty Agent::SunoConsent.operations_in('Кто спел про осенний город?')
-  end
-
   def test_commands_inside_a_pasted_lyric_do_not_authorize_suno
+    FakeGptMaster.tool_decision = { allow: false }
     Agent::ToolRegistry.register(name: 'compose_song', description: 'compose',
                                  handler: ->(*) { flunk 'lyrics quoted for feedback are not consent' })
     FakeGptMaster.enqueue(
@@ -1410,6 +1448,7 @@ class RunnerTest < BotTest
   end
 
   def test_a_music_reference_does_not_authorize_an_add_vocals_task
+    FakeGptMaster.tool_decision = { allow: false }
     Agent::ToolRegistry.register(name: 'add_vocals', description: 'vocals', handler: ->(*_args) { flunk 'unsolicited task' })
     FakeGptMaster.enqueue(anthropic_tool_call('add_vocals', {}), anthropic_text('Понял структуру канона.'))
     reference = "[Theme Statement] (lead synth enters)\n[Instrumental Bridge] (the canon starts)"
@@ -1417,17 +1456,18 @@ class RunnerTest < BotTest
     result = build_runner(text: reference, user: @user, audio: { file_id: 'track', source: :reply }).run
 
     assert_equal 'Понял структуру канона.', result
-    assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Платная обработка требует просьбы'
+    assert_includes FakeGptMaster.calls.last[:messages].inspect, Agent::ToolAuthorization::DENIAL
   end
 
   def test_explicitly_declining_audio_work_blocks_other_paid_suno_tools
+    FakeGptMaster.tool_decision = { allow: false }
     Agent::ToolRegistry.register(name: 'separate_vocals', description: 'split', handler: ->(*_args) { flunk 'unsolicited task' })
     FakeGptMaster.enqueue(anthropic_tool_call('separate_vocals', {}), anthropic_text('Оставляю трек как есть.'))
 
     result = build_runner(text: 'ничего не делай', user: @user, audio: { file_id: 'track', source: :reply }).run
 
     assert_equal 'Оставляю трек как есть.', result
-    assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Платная обработка требует просьбы'
+    assert_includes FakeGptMaster.calls.last[:messages].inspect, Agent::ToolAuthorization::DENIAL
   end
 
   def test_brave_does_not_dispatch_a_quoted_photo_search_example
@@ -1544,7 +1584,7 @@ class RunnerTest < BotTest
 
   def test_wrong_status_tool_id_cannot_satisfy_explicit_question
     called = []
-    Agent::ToolRegistry.register(name: 'task_status', description: 'status', handler: ->(args, _c) {
+    Agent::ToolRegistry.register(name: 'task_status', effect: :read, description: 'status', handler: ->(args, _c) {
       called << args['task_id']
       Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: args['task_id'],
                                task_type: 'image_generate', phase: :queued, user_text: 'snapshot',
@@ -1989,7 +2029,7 @@ class RunnerTest < BotTest
 
   def test_unicode_task_ids_always_check_the_requested_task
     looked_up = []
-    Agent::ToolRegistry.register(name: 'task_status', description: 'status', handler: ->(args, _ctx) {
+    Agent::ToolRegistry.register(name: 'task_status', effect: :read, description: 'status', handler: ->(args, _ctx) {
       looked_up << args['task_id']
       Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: args['task_id'], task_type: 'image_generate', phase: :queued,
                                user_text: 'snapshot', display_text: 'Задача #42 в очереди.')
@@ -2003,7 +2043,7 @@ class RunnerTest < BotTest
 
   def test_compound_status_and_drawing_does_not_stop_after_status_watchdog
     calls = []
-    Agent::ToolRegistry.register(name: 'task_status', description: 'status', handler: ->(args, _ctx) {
+    Agent::ToolRegistry.register(name: 'task_status', effect: :read, description: 'status', handler: ->(args, _ctx) {
       calls << [:status, args['task_id']]
       Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 42, task_type: 'image_generate', phase: :queued,
                                user_text: 'snapshot', display_text: 'Задача #42 в очереди.')
@@ -2242,7 +2282,7 @@ class RunnerTest < BotTest
   end
 
   def test_status_only_nil_and_blank_followups_use_trusted_display
-    Agent::ToolRegistry.register(name: 'task_status', description: 'status', handler: ->(_args, _ctx) {
+    Agent::ToolRegistry.register(name: 'task_status', effect: :read, description: 'status', handler: ->(_args, _ctx) {
       Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 42, task_type: 'image_generate', phase: :queued,
                                user_text: 'snapshot', display_text: 'Задача #42 в очереди.')
     })
@@ -2647,7 +2687,7 @@ class RunnerTest < BotTest
 
   def test_trusted_task_status_allows_matching_running_claim
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 7,
                                  task_type: 'image_generate', phase: :processing,
@@ -2664,7 +2704,7 @@ class RunnerTest < BotTest
 
   def register_watchdog_task_status(calls, task_id: 42)
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(args, _ctx) {
         calls << args
         Agent::ToolResult.action(status: :queued, action: 'generate_image',
@@ -2807,7 +2847,7 @@ class RunnerTest < BotTest
       }
     )
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(status: :sent, action: 'generate_image', task_id: 7,
                                  task_type: 'image_generate', phase: :completed,
@@ -2835,7 +2875,7 @@ class RunnerTest < BotTest
       }
     )
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(status: :sent, action: 'generate_image', task_id: 77,
                                  task_type: 'image_generate', phase: :completed,
@@ -2864,7 +2904,7 @@ class RunnerTest < BotTest
       }
     )
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 7,
                                  task_type: 'image_generate', phase: :processing,
@@ -2885,7 +2925,7 @@ class RunnerTest < BotTest
 
   def test_no_id_multi_task_status_makes_unnumbered_claim_ambiguous
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(
           status: :sent, action: 'task_status', phase: :completed, delivery: :unknown,
@@ -2910,7 +2950,7 @@ class RunnerTest < BotTest
 
   def test_explicit_task_id_selects_one_item_from_multi_task_status
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(
           status: :sent, action: 'task_status', phase: :completed, delivery: :unknown,
@@ -2934,7 +2974,7 @@ class RunnerTest < BotTest
 
   def test_cross_type_evidence_cannot_authorize_image_delivery_claim
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(
           status: :sent, action: 'task_status', phase: :completed, delivery: :unknown,
@@ -2959,7 +2999,7 @@ class RunnerTest < BotTest
 
   def test_cover_art_evidence_is_image_only_not_audio
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(status: :sent, action: 'cover_art', task_id: 23,
                                  task_type: 'suno_cover_art', phase: :completed,
@@ -2985,7 +3025,7 @@ class RunnerTest < BotTest
 
   def test_mixed_task_claims_bind_each_sentence_to_its_own_id_and_type
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(
           status: :sent, action: 'task_status', phase: :completed, delivery: :unknown,
@@ -3006,7 +3046,7 @@ class RunnerTest < BotTest
 
   def test_phase_overrides_coarse_queued_status
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 31,
                                  task_type: 'image_generate', phase: :processing,
@@ -3029,7 +3069,7 @@ class RunnerTest < BotTest
 
     FakeGptMaster.reset!
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(_a, _c) {
         Agent::ToolResult.action(status: :sent, action: 'generate_image', task_id: 41,
                                  task_type: 'image_generate', phase: :completed,
@@ -3525,7 +3565,7 @@ class RunnerTest < BotTest
         delivery_status: 'pending', params: '{}')
     end
     Agent::ToolRegistry.register(
-      name: 'task_status', description: 'status',
+      name: 'task_status', effect: :read, description: 'status',
       handler: ->(args, ctx) {
         Agent::TaskStatus.action_result(
           Agent::TaskStatus.snapshot(chat_id: ctx[:chat_id],
@@ -3809,6 +3849,42 @@ class RunnerTest < BotTest
   end
 
   # An attachment supplies metadata for the model and a file ID for tools.
+  def test_one_song_with_an_explanation_has_a_stable_job_key_on_retry
+    require_relative '../lib/suno_client'
+    require_relative '../lib/rate_limiter'
+    stub_settings!(auth: { 'rate_limits' => {} }, suno: { 'model' => 'V6_WILD', 'models' => ['V6_WILD'] })
+    load File.expand_path('../lib/agent/tools/suno.rb', __dir__)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, single_result: false, multiple_instances: false, omit_flags: [] }
+    question = 'Сочини одну песню и объясни выбор жанра.'
+    %w[Волна Прибой].each do |title|
+      runner = build_runner(text: question, user: @user, message_id: 91)
+      result = runner.send(:execute_tool, 'compose_song', { 'title' => title })
+      assert BackgroundTask.where(task_type: 'suno_generate').exists?, result
+      refute runner.instance_variable_get(:@single_song)
+    end
+    assert_equal ['song-brief:91'], BackgroundTask.where(task_type: 'suno_generate').pluck(:song_request_key)
+  end
+
+  def test_go_ahead_selects_only_the_replied_to_song_brief
+    brief = "Бот сделай трек:\nStyle: synth-rock\n[Chorus]\nЛуна над морем."
+    target = { 'id' => 80, 'thread' => 7, 'role' => 'user', 'who' => { 'uid' => 12 }, 'msg' => brief }
+    run = lambda do |question, row|
+      build_runner(text: question, user: @user, context: [row].to_json,
+        reply_to_message_id: 80, forum_chat: true, forum_thread_id: 7)
+    end
+    ctx = nil
+    Agent::ToolRegistry.register(name: 'compose_song', description: 'test', handler: ->(_, c) { ctx = c; 'ok' })
+    FakeGptMaster.tool_decision = { allow: true, source: 80, single_result: true, omit_flags: [] }
+    r = run.call('Берём этот вариант, в студию!', target)
+    r.send(:execute_tool, 'compose_song', {})
+    assert_equal [80, brief], ctx.values_at(:song_brief_id, :request_text)
+    [target.merge('thread' => 8), target.merge('fwd' => true)].each do |row|
+      ctx = nil
+      assert_equal Agent::ToolAuthorization::DENIAL, run.call('Запускай', row).send(:execute_tool, 'compose_song', {})
+      assert_nil ctx
+    end
+  end
+
   def test_audio_hint_for_attached_audio
     audio = { file_id: 'F', title: 'Демо', duration: 178, mime_type: 'audio/mpeg', source: :message }
     runner = build_runner(text: 'сделай кавер', user: @user, audio: audio)

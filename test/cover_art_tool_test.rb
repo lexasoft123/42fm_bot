@@ -30,10 +30,10 @@ class CoverArtToolTest < BotTest
     @user = OpenStruct.new(uid: 999, role: 'member')
   end
 
-  def make_song(task_type: 'suno_generate', external_id:, title:)
+  def make_song(task_type: 'suno_generate', external_id:, title:, topic: nil)
     BackgroundTask.create!(task_type: task_type, chat_id: CHAT, max_attempts: 60,
                            status: 'done', external_id: external_id,
-                           params: { title: title, user_uid: 1 }.to_json)
+                           params: { title: title, user_uid: 1, forum_thread_id: topic }.to_json)
   end
 
   def make_bot_audio_msg(message_id:, body:, bg_task_external_id: nil)
@@ -48,11 +48,26 @@ class CoverArtToolTest < BotTest
   end
 
   def test_forum_thread_is_persisted
+    make_song(external_id: 'thread-source', title: 'Topic song', topic: 42)
     call_tool({ 'suno_task_id' => 'thread-source' }, forum_thread_id: 42)
     assert_equal 42, BackgroundTask.where(task_type: 'suno_cover_art').last.params_hash['forum_thread_id']
   end
 
+  def test_resolved_target_survives_new_songs_and_rejects_another_topic
+    make_song(external_id: 'chosen', title: 'Chosen', topic: 42)
+    make_song(external_id: 'other', title: 'Other', topic: 17)
+    ctx = { chat_id: CHAT, user: @user, forum_thread_id: 42 }
+    args = @tool.resolve_target.call({}, ctx)
+    assert_equal 'chosen', args['suno_task_id']
+    make_song(external_id: 'later', title: 'Later', topic: 42)
+    @tool.handler.call(args, ctx)
+    assert_equal 'chosen', BackgroundTask.where(task_type: 'suno_cover_art').sole.params_hash['source_task_id']
+    call_tool({ 'suno_task_id' => 'other' }, forum_thread_id: 42)
+    assert_equal 1, BackgroundTask.where(task_type: 'suno_cover_art').count
+  end
+
   def test_explicit_suno_task_id_wins
+    make_song(external_id: 'explicit-id-123', title: 'Chosen')
     make_song(external_id: 'recent-id', title: 'Recent')
     result = call_tool({ 'suno_task_id' => 'explicit-id-123' })
     assert_match(/Рисую обложку/, result.user_text)
@@ -114,10 +129,10 @@ class CoverArtToolTest < BotTest
                  'most recent across all song types should win'
   end
 
-  def test_no_songs_in_chat_returns_deferred
+  def test_no_songs_in_chat_requests_a_target
     result = call_tool({ 'suno_task_id' => '' })
     assert_kind_of Agent::ToolResult, result
-    assert result.deferred?
-    assert_match(/ещё не пела/, result.user_text)
+    assert result.action?
+    assert_match(/Не нашла готовую песню/, result.user_text)
   end
 end

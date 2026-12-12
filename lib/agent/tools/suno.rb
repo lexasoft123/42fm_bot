@@ -17,6 +17,9 @@ module SunoSongBrief
     id = ctx[:message_id]
     return unless ctx[:user_initiated] && id.is_a?(Integer) && id.positive?
 
+    source = ctx[:song_brief_id]
+    return "song-brief:#{source}" if source
+
     "#{id}:#{Digest::SHA256.hexdigest(JSON.generate(brief.sort))}"
   end
 
@@ -82,7 +85,7 @@ module SunoSongBrief
 end
 
 Agent::ToolRegistry.register(
-  name: 'compose_song',
+  name: 'compose_song', effect: :paid,
   description: 'Генерирует песню через Suno AI. Заполни тему и передай точные музыкальные требования отдельным полем. Композитор напишет текст. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
@@ -97,7 +100,7 @@ Agent::ToolRegistry.register(
     'artist' => { type: 'string', description: 'Исполнитель/группа, если песня в их стиле (e.g. "Rammstein", "Цой"). Пустая строка если не указан.' },
     'genre'  => { type: 'string', description: 'Жанр на русском (e.g. "рок", "метал", "рэп")' },
     'model'  => SUNO_MODEL_PARAM,
-    'with_cover_art' => { type: 'boolean', description: 'true если пользователь хочет ещё и обложку. После доставки песни автоматически создастся задача на cover_art (отдельный rate-limit не тратится сверх «suno», но если бакет уже исчерпан в момент чейна — обложка тихо пропустится).' },
+    'with_cover_art' => { type: 'boolean', separate_consent: true, description: 'true если пользователь хочет ещё и обложку. После доставки песни автоматически создастся задача на cover_art (отдельный rate-limit не тратится сверх «suno», но если бакет уже исчерпан в момент чейна — обложка тихо пропустится).' },
   },
   handler: ->(args, ctx) {
     model, model_error = SunoToolModel.resolve(args['model'])
@@ -146,6 +149,11 @@ Agent::ToolRegistry.register(
       # resubmits use the same model.
       model: model,
     }
+    if !revision_key && (source_id = ctx[:song_brief_id])
+      original = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_generate')
+                               .where('song_request_key LIKE ?', "#{Integer(source_id)}:%").order(:id).last
+      next SunoSongBrief.existing_receipt(original) if original
+    end
     key = SunoSongBrief.request_key(ctx, brief, revision_key)
     if key && (previous = BackgroundTask.find_by(chat_id: ctx[:chat_id], song_request_key: key))
       next SunoSongBrief.existing_receipt(previous)

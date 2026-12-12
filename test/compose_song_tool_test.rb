@@ -79,6 +79,19 @@ class ComposeSongToolTest < BotTest
     refute_equal first.task_id, call_tool({ 'theme' => 'дождь', 'genre' => 'джаз' }, context: ctx).task_id
   end
 
+  def test_confirmed_brief_and_original_share_one_job_in_either_order
+    [false, true].each_with_index do |confirmation_first, index|
+      id = 80 + index
+      original = { message_id: id, song_brief_id: id, user_initiated: true, request_text: 'Весенний эфир' }
+      confirmation = original.merge(message_id: id + 100)
+      order = confirmation_first ? [confirmation, original] : [original, confirmation]
+      first = call_tool({ 'title' => 'Эфир' }, context: order.first)
+      retry_result = call_tool({ 'title' => 'Весна' }, context: order.last)
+      assert_equal first.task_id, retry_result.task_id
+      assert_equal 1, BackgroundTask.where(chat_id: CHAT, song_request_key: "song-brief:#{id}").count
+    end
+  end
+
   def test_database_rejects_a_duplicate_key_and_allows_it_in_another_chat
     ctx = { message_id: 46, user_initiated: true }
     result = call_tool({ 'theme' => 'summer rain' }, context: ctx)

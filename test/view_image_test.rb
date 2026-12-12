@@ -98,6 +98,7 @@ class ViFakeGptMaster
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
                  report_errors: true)
+    @system_prompt = system_prompt
     @messages = messages
     @setting  = setting
     @report_errors = report_errors
@@ -109,6 +110,8 @@ class ViFakeGptMaster
   end
 
   def call
+    return { allow: true, source: nil, omit_flags: [] }.to_json if @system_prompt == Agent::ToolAuthorization::PROMPT
+
     @@calls << { messages: @messages.map(&:dup), setting: @setting, method: :call }
     @@responses.shift
   end

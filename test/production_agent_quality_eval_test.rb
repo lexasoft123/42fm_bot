@@ -99,6 +99,7 @@ when 'agent'
     private
 
     def assert_no_paid_audio_for(request, mistaken_action, source = :reply)
+      FakeGptMaster.tool_decision = { allow: false }
       unless Agent::ToolRegistry.find(mistaken_action)
         Agent::ToolRegistry.register(name: mistaken_action, description: 'paid audio',
                                      handler: ->(*) { flunk "unexpected paid #{mistaken_action}" })
@@ -108,7 +109,7 @@ when 'agent'
       reply = build_runner(text: request, user: @user, audio: audio).run
 
       assert_equal 'Понял замечание.', reply
-      assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Платная обработка требует просьбы'
+      assert_includes FakeGptMaster.calls.last[:messages].inspect, Agent::ToolAuthorization::DENIAL
       assert_empty BackgroundTask.where("task_type LIKE 'suno_%'")
     end
 
@@ -121,6 +122,7 @@ when 'agent'
         ['В WAV, пожалуйста.', 'convert_to_wav', :reply],
         ['Отдели вокал и барабаны.', 'separate_vocals', :lookback]
       ]
+      FakeGptMaster.tool_decision = nil
       requests.each do |request, operation, source|
         calls = capture_suno_calls(operation)
         audio = { file_id: 'sample', source: source } if source
@@ -142,6 +144,7 @@ when 'agent'
         [41, 501, 0],
         [40, 500, 0]
       ]
+      FakeGptMaster.tool_decision = { allow: true, source: 502, single_result: false, omit_flags: ['with_cover_art'] }
       scenarios.each do |forum_thread_id, source_id, authorized|
         calls.clear
         input = { 'with_cover_art' => true }
@@ -158,7 +161,8 @@ when 'agent'
     def capture_suno_calls(operation)
       calls = []
       Agent::ToolRegistry.tools.reject! { |tool| tool.name == operation }
-      Agent::ToolRegistry.register(name: operation, description: 'paid audio', handler: lambda do |args, _ctx|
+      Agent::ToolRegistry.register(name: operation, description: 'paid audio', uses_audio: true,
+        parameters: { 'with_cover_art' => { type: 'boolean', separate_consent: true } }, handler: lambda do |args, _ctx|
         calls << args
         'Принято.'
       end)

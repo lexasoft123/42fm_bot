@@ -2,7 +2,7 @@ require 'nokogiri'
 require 'rest-client'
 
 Agent::ToolRegistry.register(
-  name: 'fetch_page',
+  name: 'fetch_page', effect: :external_read,
   description: 'Загружает страницу по URL и возвращает её текстовое содержимое. Используй для чтения конкретной страницы из результатов google_search.',
   parameters: {
     'url' => { type: 'string', description: 'URL страницы для загрузки' }

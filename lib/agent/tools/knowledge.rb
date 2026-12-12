@@ -1,5 +1,5 @@
 Agent::ToolRegistry.register(
-  name: 'knowledge_search',
+  name: 'knowledge_search', effect: :external_read,
   description: 'Ищет факты в базе знаний чата по семантической близости. Результаты отсортированы по релевантности. Используй count для управления количеством результатов (по умолчанию 5, максимум 20) и offset для постраничной загрузки — если первой порции недостаточно, запроси следующую с offset равным количеству уже полученных.',
   parameters: {
     'query'  => { type: 'string',  description: 'Поисковый запрос' },
@@ -16,7 +16,7 @@ Agent::ToolRegistry.register(
 )
 
 Agent::ToolRegistry.register(
-  name: 'knowledge_add',
+  name: 'knowledge_add', effect: :write,
   description: 'Сохраняет устойчивый факт, предпочтение, решение или результат в памяти чата. Укажи, кого касается факт. Не сохраняй секреты, переписку целиком или сведения, которые просили не запоминать. Только для администраторов',
   parameters: {
     'topic'   => { type: 'string', description: 'Краткая тема факта' },
@@ -30,7 +30,7 @@ Agent::ToolRegistry.register(
 )
 
 Agent::ToolRegistry.register(
-  name: 'knowledge_delete',
+  name: 'knowledge_delete', effect: :write,
   description: 'Удаляет факт из базы знаний по ID. Только для администраторов',
   parameters: { 'id' => { type: 'integer', description: 'ID факта для удаления' } },
   handler: ->(args, ctx) {

@@ -1,17 +1,17 @@
 module Agent
   class ToolRegistry
-    ToolDef = Struct.new(:name, :description, :parameters, :handler, :admin_only, keyword_init: true)
+    ToolDef = Struct.new(:name, :description, :parameters, :handler, :admin_only, :effect, :uses_audio, :resolve_target, keyword_init: true)
 
     class << self
       def tools
         @tools ||= []
       end
 
-      def register(name:, description:, parameters: {}, handler:, admin_only: false)
+      def register(name:, description:, parameters: {}, handler:, admin_only: false, effect: :action, uses_audio: false, resolve_target: nil)
         tools << ToolDef.new(
           name: name, description: description,
           parameters: parameters, handler: handler,
-          admin_only: admin_only
+          admin_only: admin_only, effect: effect, uses_audio: uses_audio, resolve_target: resolve_target
         )
       end
 
@@ -46,7 +46,7 @@ module Agent
       # per-turn at runtime, after Settings is loaded, so lambdas that read
       # config (e.g. the generate_image `model` enum from ImageGen::Catalog)
       # are safe here even though they aren't at tool-require time.
-      INTERNAL_PARAM_KEYS = %i[optional enum_source desc_suffix_source].freeze
+      INTERNAL_PARAM_KEYS = %i[separate_consent optional enum_source desc_suffix_source].freeze
 
       def build_properties(parameters)
         parameters.each_with_object({}) do |(name, spec), out|

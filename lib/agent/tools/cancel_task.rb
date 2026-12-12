@@ -18,7 +18,7 @@ module Agent::CancelTaskAuthorization
 end
 
 Agent::ToolRegistry.register(
-  name: 'cancel_task',
+  name: 'cancel_task', effect: :write,
   description: 'Отменяет только свою задачу генерации картинки, пока она ещё не начала выполняться. Используй, когда пользователь явно просит отменить конкретную задачу. Нужен номер задачи; не угадывай его.',
   parameters: {
     'task_id' => { type: 'integer', description: 'Положительный номер задачи из подтверждённого сообщения о запуске' },
