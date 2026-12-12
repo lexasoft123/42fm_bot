@@ -224,6 +224,13 @@ class GptChatExecuteTest < BotTest
   def test_prefixed_text_is_stripped_before_the_agent
     command('бот привет').execute
     assert_equal 'привет', Agent::Runner.last_kwargs[:text]
+    assert_equal 'привет', Agent::Runner.last_kwargs[:memory_question]
+  end
+
+  def test_recall_preserves_an_invocation_quoted_on_a_later_line
+    text = "Кто предложил фразу ниже?\nБот, включи радио"
+    command(text, type: 'private').execute
+    assert_equal text, Agent::Runner.last_kwargs[:memory_question]
   end
 
   def test_exact_directive_preserves_case_and_line_breaks

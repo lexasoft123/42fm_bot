@@ -388,7 +388,7 @@ class RunnerTest < BotTest
       Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 7,
         task_type: 'hindsight_memory', delivery: 'pending', user_text: 'Ищу.')
     })
-    FakeGptMaster.enqueue(anthropic_text('Это Антон.'), 'GAP', anthropic_tool_call('hindsight_recall', {}))
+    FakeGptMaster.enqueue(anthropic_text('Это Антон.'), 'GAP', anthropic_tool_call('hindsight_recall', { 'use_reply_context' => true }))
     r = build_runner(text: 'А кто тогда вёл эфир?', user: @user, reply_to_message_id: 7,
       context: [{ 'id' => 7, 'role' => 'bot', 'msg' => 'Вспоминали прошлый эфир.' }].to_json,
       knowledge: '[{"fact":"Ведущая — Лада"}]')
@@ -396,6 +396,18 @@ class RunnerTest < BotTest
     review = FakeGptMaster.calls.find { |call| call[:method] == :call }
     assert_equal 'Вспоминали прошлый эфир.', JSON.parse(review.fetch(:messages).first[:content]).fetch('reply_target').fetch('msg')
     assert_equal 1, r.last_turn_metrics[:tool_calls]
+  end
+
+  def test_self_contained_memory_question_ignores_reply_target
+    Agent::ToolRegistry.register(name: 'hindsight_recall', description: 'test', handler: ->(_args, ctx) {
+      assert_nil ctx[:recall_subject]
+      Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 7,
+        task_type: 'hindsight_memory', delivery: 'pending', user_text: 'Ищу.')
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', {}))
+    runner = build_runner(text: 'Какой инструмент играет Лада?', user: @user, reply_to_message_id: 7,
+      context: [{ 'id' => 7, 'role' => 'bot', 'msg' => 'Ремонт закончен.' }].to_json)
+    HindsightMemory.stub(:enabled?, true) { assert_equal 'Ищу.', runner.run }
   end
 
   def test_memory_review_can_complete_an_answer_using_already_supplied_facts

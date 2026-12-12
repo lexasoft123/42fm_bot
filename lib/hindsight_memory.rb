@@ -62,7 +62,7 @@ module HindsightMemory
     return OFFLINE unless enabled?(ctx[:chat_id]) && ctx[:user_initiated]
     return 'Память Hindsight временно недоступна. Проверь факты чата через knowledge_search.' unless available_for_lookup?(ctx[:chat_id])
     origin = ctx[:message_id]
-    question = ctx[:original_request_text].to_s.strip
+    question = (ctx[:memory_question] || ctx[:original_request_text]).to_s.strip
     return 'Нужен короткий вопрос о памяти чата.' unless origin.is_a?(Integer) && origin.positive? &&
       !question.empty? && question.length <= 1200
     scope = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'hindsight_memory')

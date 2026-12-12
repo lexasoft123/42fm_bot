@@ -11,7 +11,7 @@ module Commands
   class GptChat < Base
     include GptHelpers
 
-    PATTERN = /^(?:бот[,]?\s+|[.]\s+|(?:балаболь|жпт)\s+)(?<text>.+)/im
+    PATTERN = /\A(?:бот[,]?\s+|[.]\s+|(?:балаболь|жпт)\s+)(?<text>.+)/im
 
     # Is this message addressed to the bot (prefix, DM, or reply to a bot
     # message)? Same rules as #match?, usable without a CommandContext —
@@ -84,7 +84,7 @@ module Commands
 
       with_reply_progress(forum_chat: forum_chat) do |progress|
         runner = Agent::Runner.new(
-          text: text, original_request_text: original, context: history,
+          text: text, original_request_text: original, memory_question: text, context: history,
           knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup) : ''),
           local_chat_lookup: !local_lookup.nil?,
           public_nickname_search: local_lookup&.public_search,

@@ -84,13 +84,13 @@ class HindsightSkillsTest < BotTest
         FileUtils.mkdir_p(HindsightMemory::DIRECTORY)
         Settings.define_singleton_method(:knowledge) { { 'hindsight_chat_id' => 20 } }
         ctx = { chat_id: 20, user_initiated: true, message_id: 12, forum_thread_id: 7,
-                original_request_text: 'Что помнит чат?', request_text: 'augmented text' }
+                original_request_text: 'Бот, что помнит чат?', memory_question: 'что помнит чат?', request_text: 'augmented text' }
         assert_equal HindsightMemory::OFFLINE, HindsightMemory.enqueue('recall', ctx.merge(chat_id: 10))
         assert_equal HindsightMemory::OFFLINE, HindsightMemory.enqueue('recall', ctx.merge(user_initiated: false))
         2.times { HindsightMemory.enqueue('reflect', ctx) }
         assert_equal 1, BackgroundTask.count
         task = BackgroundTask.first
-        assert_equal ctx[:original_request_text], task.params_hash['question']
+        assert_equal ctx[:memory_question], task.params_hash['question']
         handler = HindsightMemoryHandler.new
         assert_equal :pending, handler.call(task, nil)
         row = Knowledge.create!(chat_id: 20, topic: 'alias', content: 'Лада', source: 'manual')

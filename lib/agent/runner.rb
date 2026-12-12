@@ -78,7 +78,7 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
       @progress = progress if user_initiated
       @text       = text
       @context    = context
@@ -164,6 +164,7 @@ module Agent
                      private_chat: private_chat,
                      request_text: text,
                      original_request_text: original_request_text || text,
+                     memory_question: memory_question,
                      image_prompt_context: context,
                      image_prompt_knowledge: knowledge,
                      record_text_search: method(:record_text_search),
@@ -1005,7 +1006,7 @@ module Agent
       end
 
       effective_ctx = @tool_ctx
-      if name.to_s == 'hindsight_recall' && (target = proof_reply)
+      if name.to_s == 'hindsight_recall' && input.is_a?(Hash) && input['use_reply_context'] == true && (target = proof_reply)
         subject = target['quote'].presence || target['msg']
         effective_ctx = @tool_ctx.merge(recall_subject: subject.to_s.strip[0, 500])
       end

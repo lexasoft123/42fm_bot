@@ -1279,6 +1279,8 @@ Pidor Quest: `generateHelpers` создаёт три временных союз
 
 ### Reply handling across chats
 
+Hindsight receives the user question with the bot invocation removed. Recall can request the replied-to message as a search hint when the question depends on it.
+
 General reply handling runs in every chat independently of Hindsight enrollment. A short request to verify an earlier web result, or to change its sources, can reuse that job’s search subject and original question. This requires a delivered search job with a matching Telegram receipt in the same chat and forum topic. The previous answer and fetched pages are not copied into the next job. The runner also keeps clear private staffing questions local when illness is a time qualifier. Ambiguous illness-related queries can use a three-second intent check before any web search. If that check fails, the bot asks which subject the user meant.
 
 A question about a detail in a replied-to picture uses that picture’s pixels. If needed, the runner requests the same message through `view_image`. If it cannot retrieve the pixels, it says so. A request to change a song’s musical arrangement while keeping its words can resolve the source through the original queue receipt. An ambiguous change can receive a confirmation prompt. The requester must reply to that prompt to authorize the revision, and repeating that confirmation reuses the existing job. An unsupported definition in Recall asks for the phrase where the user encountered the term.
