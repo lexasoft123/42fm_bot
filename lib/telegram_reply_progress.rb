@@ -2,11 +2,12 @@ require 'timeout'
 require 'concurrent-ruby'
 require_relative 'telegram_rich_client'
 
-# Keeps Telegram's typing indicator active during generation and schedules
+# Shows Telegram progress during generation and schedules
 # the reveal of the finalized reply off the update listener.
 class TelegramReplyProgress
   TELEGRAM_TIMEOUT = 1
   TYPING_INTERVAL = 3.5
+  THINKING_DRAFT_INTERVAL = 20 # Telegram drafts expire after 30 seconds.
   HEARTBEAT_TICK = 1
   FRAME_INTERVAL = 0.4
   FINAL_DRAFT_DWELL = 0.8
@@ -15,6 +16,15 @@ class TelegramReplyProgress
   FIRST_FRAME_GRAPHEMES = 5
   MIN_FRAME_STEP = 8
   MAX_PREVIEW_FRAMES = 9
+  TOOL_STATUSES = {
+    'google_search' => '🔎 Ищу в интернете…',
+    'queue_web_search' => '🔎 Готовлю поиск…',
+    'load_messages' => '📖 Читаю историю чата…',
+    'weather' => '🌤 Проверяю погоду…',
+    'generate_image' => '🖼 Готовлю запрос на изображение…',
+    'compose_song' => '🎵 Готовлю запрос на песню…',
+    'task_status' => '⏳ Проверяю статус задачи…'
+  }.freeze
   DELIVERY_POOL = Concurrent::ThreadPoolExecutor.new(
     min_threads: 0, max_threads: 3, max_queue: 0, fallback_policy: :abort, synchronous: true
   )
@@ -44,35 +54,45 @@ class TelegramReplyProgress
     @message_id = message_id
     @private_chat = private_chat
     @clock = clock || -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
-    @typing_lock = Mutex.new
+    @progress_lock = Mutex.new
   end
 
   def track
     call(:thinking)
-    heartbeat = Concurrent::TimerTask.new(execution_interval: HEARTBEAT_TICK) { call(:thinking) }
+    heartbeat = Concurrent::TimerTask.new(execution_interval: HEARTBEAT_TICK) { call }
     heartbeat.execute
     yield
   ensure
     heartbeat&.shutdown
-    # Finish an in-flight typing request before sending the reply that clears it.
-    @typing_lock.synchronize { @finished = true }
+    # Finish any generation status update before the answer draft starts.
+    @progress_lock.synchronize { @finished = true }
   end
 
-  def call(_phase)
-    return unless @typing_lock.try_lock
+  def call(phase = nil)
+    @tool_status = TOOL_STATUSES[phase] if phase && @private_chat
+    return unless @progress_lock.try_lock
 
     begin
       return if @finished
 
+      # Let an earlier reply finish animating before showing a new draft.
+      can_draft = draft_available? && !IN_FLIGHT.key?(@target.fetch(:chat_id))
+      status = @tool_status if can_draft && @api.respond_to?(:send_rich_message_draft)
+      status_changed = status != @last_tool_status
       now = @clock.call
-      return if @last_update && now - @last_update < TYPING_INTERVAL
+      interval = @thinking_draft_visible && !status_changed ? THINKING_DRAFT_INTERVAL : TYPING_INTERVAL
+      return if !(status && status_changed) && @last_update && now - @last_update < interval
 
       @last_update = now
+      @last_tool_status = status
+      @thinking_draft_visible = can_draft && show_thinking_draft(status)
+      return if @thinking_draft_visible
+
       Timeout.timeout(TELEGRAM_TIMEOUT) { @api.send_chat_action(**@target, action: 'typing') }
     rescue StandardError => e
       LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram typing failed: #{e.class}"
     ensure
-      @typing_lock.unlock
+      @progress_lock.unlock
     end
   end
 
@@ -104,7 +124,7 @@ class TelegramReplyProgress
   # Reusing the draft ID lets the Telegram client animate appended characters.
   # The draft is temporary, so the sender still publishes the formatted reply.
   def reveal_draft(reply, frames)
-    return false unless @private_chat && @api.respond_to?(:send_message_draft)
+    return false unless draft_available?
     return false if reply.encode(Encoding::UTF_16LE).bytesize / 2 > MAX_DRAFT_UNITS
 
     previews = protected_content_offset(reply) ? frames : frames + [reply]
@@ -113,10 +133,7 @@ class TelegramReplyProgress
     previews.each_with_index do |preview, index|
       break if @clock.call >= deadline
 
-      ack = Timeout.timeout(TELEGRAM_TIMEOUT) do
-        @api.send_message_draft(**@target, draft_id: @message_id, text: preview)
-      end
-      break unless ack == true
+      break unless send_draft(:send_message_draft, text: preview)
 
       visible = true
       pause(index == previews.length - 1 ? FINAL_DRAFT_DWELL : FRAME_INTERVAL)
@@ -128,6 +145,28 @@ class TelegramReplyProgress
   end
 
   private
+
+  def draft_available?
+    @private_chat && @message_id.is_a?(Integer) && @message_id.positive? && @api.respond_to?(:send_message_draft)
+  end
+
+  def show_thinking_draft(status)
+    if status
+      rich_message = { blocks: [{ type: 'thinking', text: status }] }
+      return true if send_draft(:send_rich_message_draft, rich_message: rich_message)
+    end
+    send_draft(:send_message_draft, text: '')
+  end
+
+  def send_draft(method, **params)
+    ack = Timeout.timeout(TELEGRAM_TIMEOUT) do
+      @api.public_send(method, **@target, draft_id: @message_id, **params)
+    end
+    ack == true
+  rescue StandardError => e
+    LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram draft failed: #{e.class}"
+    false
+  end
 
   # Avoid briefly revealing hidden content in plain or incomplete rich previews.
   def protected_content_offset(reply)

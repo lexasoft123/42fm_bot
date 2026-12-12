@@ -224,22 +224,83 @@ class TelegramReplyProgressTest < Minitest::Test
     end
   end
 
-  def test_private_draft_appends_plain_text_with_the_same_id_and_topic
+  def test_private_thinking_draft_refreshes_then_animates_text_with_the_same_id_and_topic
     progress = build_progress(private_chat: true)
     reply = '**Добрый вечер.** Как дела?'
     pauses = []
     @api.stub(:connection, @transport) do
+      progress.track do
+        assert_equal [''], @requests.map { |_method, params| params.fetch(:text) }
+        @now += 19
+        progress.call(:thinking)
+        assert_equal 1, @requests.size
+        @now += 1
+        progress.call(:thinking)
+        assert_equal 2, @requests.size
+      end
+      @now += 20
+      progress.call(:thinking)
       progress.stub(:pause, ->(seconds) { pauses << seconds }) do
         assert progress.reveal_draft(reply, ['**Доб', '**Добрый вечер.**'])
       end
     end
 
-    assert_equal ['sendMessageDraft'] * 3, @requests.map(&:first)
-    assert_equal [57, 57, 57], @requests.map { |_method, params| params.fetch(:draft_id) }
-    assert_equal [8, 8, 8], @requests.map { |_method, params| params.fetch(:message_thread_id) }
-    assert_equal ['**Доб', '**Добрый вечер.**', reply], @requests.map { |_method, params| params.fetch(:text) }
+    assert_equal ['sendMessageDraft'] * 5, @requests.map(&:first)
+    assert_equal [57] * 5, @requests.map { |_method, params| params.fetch(:draft_id) }
+    assert_equal [8] * 5, @requests.map { |_method, params| params.fetch(:message_thread_id) }
+    assert_equal ['', '', '**Доб', '**Добрый вечер.**', reply], @requests.map { |_method, params| params.fetch(:text) }
     assert_equal [0.4, 0.4, 0.8], pauses
     refute @requests.any? { |_method, params| params.key?(:parse_mode) }
+  end
+
+  def test_failed_thinking_draft_falls_back_to_typing_and_retries_on_the_next_heartbeat
+    progress = build_progress(private_chat: true)
+    @api.stub(:connection, @transport) do
+      @api.stub(:send_message_draft, ->(**) { raise Timeout::Error }) { progress.call(:thinking) }
+      @now += 4
+      progress.call(:thinking)
+    end
+
+    assert_equal [
+      ['sendChatAction', { chat_id: 1, message_thread_id: 8, action: 'typing' }],
+      ['sendMessageDraft', { chat_id: 1, message_thread_id: 8, draft_id: 57, text: '' }]
+    ], @requests
+  end
+
+  def test_private_tool_status_updates_immediately_and_reuses_the_answer_draft_id
+    progress = build_progress(private_chat: true)
+    @api.stub(:connection, @transport) do
+      progress.track do
+        progress.call('google_search')
+        progress.call('google_search')
+        assert_equal 2, @requests.size
+        @now += 20
+        progress.call
+        progress.call('generate_image')
+      end
+      progress.stub(:pause, nil) do
+        assert progress.reveal_draft('Готовый ответ', ['Готов'])
+      end
+    end
+
+    assert_equal %w[sendMessageDraft sendRichMessageDraft sendRichMessageDraft sendRichMessageDraft sendMessageDraft sendMessageDraft],
+                 @requests.map(&:first)
+    assert @requests.all? { |_, payload| payload.values_at(:chat_id, :message_thread_id, :draft_id) == [1, 8, 57] }
+    assert_equal ['', 'Готов', 'Готовый ответ'],
+                 @requests.filter_map { |_, payload| payload[:text] }
+    blocks = @requests.filter_map { |_, payload| payload[:rich_message] }.map { |json| JSON.parse(json).fetch('blocks') }
+    assert_equal ['🔎 Ищу в интернете…', '🔎 Ищу в интернете…', '🖼 Готовлю запрос на изображение…'],
+                 blocks.map { |items| items.fetch(0).fetch('text') }
+    assert blocks.all? { |items| items.fetch(0).fetch('type') == 'thinking' }
+  end
+
+  def test_failed_rich_status_falls_back_to_the_plain_thinking_draft
+    progress = build_progress(private_chat: true)
+    @api.stub(:connection, @transport) do
+      @api.stub(:send_rich_message_draft, ->(**) { false }) { progress.call('google_search') }
+    end
+
+    assert_equal [['sendMessageDraft', { chat_id: 1, message_thread_id: 8, draft_id: 57, text: '' }]], @requests
   end
 
   def test_protected_text_is_reserved_for_the_formatted_final_reply

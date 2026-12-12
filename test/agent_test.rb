@@ -71,7 +71,8 @@ class FakeGptMaster
     @report_errors = report_errors
   end
 
-  def call_raw(tools: [])
+  def call_raw(tools: [], progress: nil)
+    progress&.call(:thinking)
     @@calls << { messages: @messages.dup, setting: @setting, tools: tools,
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
                  system_prompt: @system_prompt, method: :call_raw }
@@ -522,15 +523,20 @@ class RunnerTest < BotTest
   # API returns one tool call, then text — tool is executed and final text returned
   def test_single_tool_call_then_text
     called = false
+    phases = []
     Agent::ToolRegistry.register(
       name: 'echo', description: 'Echo', effect: :read,
-      handler: ->(args, _ctx) { called = true; "echoed: #{args['msg']}" }
+      handler: lambda do |args, _ctx|
+        assert_equal 'echo', phases.last
+        called = true
+        "echoed: #{args['msg']}"
+      end
     )
     FakeGptMaster.enqueue(
       anthropic_tool_call('echo', { 'msg' => 'test' }),
       anthropic_text('Done')
     )
-    runner = build_runner(text: 'do it', user: @user)
+    runner = build_runner(text: 'do it', user: @user, progress: phases.method(:<<))
     result = runner.run
     assert called, 'tool handler should have been called'
     assert_equal 'Done', result

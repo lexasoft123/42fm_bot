@@ -1100,7 +1100,7 @@ module Agent
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
-      @progress&.call(:tool)
+      @progress&.call(tool.name)
       result = tool.handler.call(input, effective_ctx)
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'photo' && @photo_search_attempted && compound_photo_search_edit?
         @photo_search_outcome = result.to_s
@@ -1448,6 +1448,7 @@ module Agent
         @route_rejected = true
         return local_reply.presence || 'Что именно нужно найти?'
       end
+      @progress&.call('queue_web_search')
       @search_task = ::WebSearch.enqueue(
         chat_id: @chat_id, user_uid: @user.uid, message_id: @message_id,
         forum_thread_id: @tool_ctx[:forum_thread_id], query: query, kind: kind,
