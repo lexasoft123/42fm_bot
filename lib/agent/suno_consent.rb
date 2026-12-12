@@ -7,6 +7,7 @@ module Agent
     OPT_OUT = /\A(?:(?:я\s+)?просто\s+(?:делюсь|показываю|восхваляю)[^.!?]*[,–—]\s*)?(?:делать ничего не надо|ничего не делай|не запускай(?: ничего)?|do nothing)[.!]?\z/i
     FEEDBACK_SOURCE = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:оцени|разбери|проанализируй|объясни|как тебе|что думаешь|review|explain|what do you think)[^:\n]*[:\n]/i
     LITERAL_LYRICS = /(?:вот\s+(?:готовые\s+)?слова|готовые слова|эти слова|текст припева|lyrics)\s*[:\n]/i
+    SONG_SECTION = /^\s*\[(?:verse|chorus|bridge|intro|outro|куплет|припев|бридж|интро|аутро)\b[^\]\n]*\]/i
     CONFIRMATION = /\A(?:да(?:,?\s+давай)?|давай|согласен|согласна|подтверждаю|ок(?:ей)?|запускай|yes|go ahead)[.!\s]*\z/i
     REQUEST_PREFIX = /\A\s*(?:(?:пожалуйста|давай(?:те)?|можешь|можете|можно(?!\s+ли\b)|хочу|прошу|мне нужен|мне нужна|мне нужно|please|can you|could you|would you)\s*[,]?\s*)+/i
     OFFER_PREFIX = /\A\s*(?:хочешь\s*[,]?\s*(?:я\s+)?|могу\s+|предлагаю\s+|(?:shall|should|can)\s+i\s+|want me to\s+)/i
@@ -40,6 +41,7 @@ module Agent
       )/ix,
       'compose_song' => /\A(?:
         сочини[.!\s]*\z |
+        (?:спой(?:те)?|спеть|sing)\s+(?:(?:мне|нам)\s+)?(?:про|о|об|about)\s+\S+ |
         (?:сочини(?:те)?|сочинить|сочиним|compose|спой(?:те)?|спеть|запиши(?:те)?|записать|
           напиши(?:те)?|написать|напишем|создай(?:те)?|создать|сгенерируй(?:те)?|сгенерировать|
           сделай(?:те)?|сделать|сделаем|write|sing|generate|make)
@@ -68,11 +70,15 @@ module Agent
 
     module_function
 
+    def instruction_text(request)
+      request.split(LITERAL_LYRICS, 2).first.to_s.split(SONG_SECTION, 2).first.to_s
+    end
+
     def operations_for(text, audio:, context:, reply_id:, forum_thread_id:, user_uid:)
       request = text.to_s.strip
       return [] if request.match?(OPT_OUT) || request.match?(FEEDBACK_SOURCE)
 
-      authorization_text = request.split(LITERAL_LYRICS, 2).first.to_s
+      authorization_text = instruction_text(request)
       requested = operations_in(authorization_text)
       return requested unless requested.empty? && request.match?(CONFIRMATION)
 

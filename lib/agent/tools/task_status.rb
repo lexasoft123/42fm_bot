@@ -30,7 +30,7 @@ module Agent
 
     module_function
 
-    def snapshot(chat_id:, task_id: OMITTED, limit: OMITTED)
+    def snapshot(chat_id:, forum_thread_id: OMITTED, task_id: OMITTED, limit: OMITTED)
       id_result = validate_task_id(task_id)
       return error_snapshot('invalid_task_id', 'task_id должен быть положительным целым числом') unless id_result[:valid]
 
@@ -38,6 +38,16 @@ module Agent
       return error_snapshot('invalid_limit', 'limit должен быть целым числом') unless limit_result[:valid]
 
       scope = BackgroundTask.where(chat_id: chat_id).select(*SAFE_COLUMNS)
+      unless forum_thread_id.equal?(OMITTED)
+        # Missing/null topic identifies General on older and current producers.
+        scope = scope.where(<<~SQL, forum_thread_id)
+          CASE WHEN json_valid(params) THEN
+            json_type(params) = 'object' AND
+            COALESCE(json_type(params, '$.forum_thread_id'), 'null') IN ('integer', 'null') AND
+            json_extract(params, '$.forum_thread_id') IS ?
+          ELSE 0 END
+        SQL
+      end
       tasks = if id_result[:provided]
         task = scope.find_by(id: id_result[:value])
         task ? [task] : []
@@ -215,7 +225,7 @@ end
 
 Agent::ToolRegistry.register(
   name: 'task_status',
-  description: 'Проверяет фактический статус фоновой задачи только в текущем чате. Используй перед утверждениями, что картинка/трек/другая задача всё ещё в очереди, выполняется, завершилась или упала. Передай task_id из результата запуска задачи; без task_id вернутся до 5 последних пользовательских задач этого чата.',
+  description: 'Проверяет фактический статус фоновой задачи в текущем чате и, для форума, только в текущей теме. Используй перед утверждениями, что картинка/трек/другая задача всё ещё в очереди, выполняется, завершилась или упала. Передай task_id из результата запуска задачи; без task_id вернутся до 5 последних пользовательских задач этого чата.',
   parameters: {
     'task_id' => { type: 'integer', description: 'ID задачи из результата инструмента запуска', optional: true },
     'limit' => { type: 'integer', description: 'Количество последних задач, 1–5; по умолчанию 5', optional: true },
@@ -224,7 +234,8 @@ Agent::ToolRegistry.register(
     begin
       task_id = args.key?('task_id') ? args['task_id'] : Agent::TaskStatus::OMITTED
       limit = args.key?('limit') ? args['limit'] : Agent::TaskStatus::OMITTED
-      snapshot = Agent::TaskStatus.snapshot(chat_id: ctx[:chat_id], task_id: task_id, limit: limit)
+      topic = ctx[:forum_chat] || !ctx[:forum_thread_id].nil? ? ctx[:forum_thread_id] : Agent::TaskStatus::OMITTED
+      snapshot = Agent::TaskStatus.snapshot(chat_id: ctx[:chat_id], forum_thread_id: topic, task_id: task_id, limit: limit)
       Agent::TaskStatus.action_result(snapshot)
     rescue => e
       LOGGER.warn "[chat=#{ctx[:chat_id]}] task_status failed: #{e.class}: #{Agent::ErrorReporter.sanitize(e.message)}"

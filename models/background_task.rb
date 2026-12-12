@@ -12,12 +12,18 @@ class BackgroundTask < ActiveRecord::Base
 
   scope :pending, -> { where(status: 'pending') }
 
-  def self.enqueue_agent_media!(context, task_type:, max_attempts:, params:)
+  def self.enqueue_agent_media!(context, task_type:, max_attempts:, params:, song_request_key: nil)
     origin = context[:message_id]
     if context[:user_initiated] && origin.is_a?(Integer) && origin.positive?
       params = params.merge(origin_message_id: origin)
     end
-    create!(chat_id: context[:chat_id], task_type: task_type, max_attempts: max_attempts, params: params.to_json)
+    attributes = { task_type: task_type, max_attempts: max_attempts, params: params.to_json }
+    if song_request_key
+      return find_or_create_by!(chat_id: context[:chat_id], song_request_key: song_request_key) do |row|
+        row.assign_attributes(attributes)
+      end
+    end
+    create!(**attributes, chat_id: context[:chat_id])
   end
 
   def self.agent_media_for_message(chat_id, message_id)

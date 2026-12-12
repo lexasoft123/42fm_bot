@@ -1,0 +1,121 @@
+require_relative 'test_helper'
+require_relative '../lib/knowledge_base'
+require_relative '../lib/agent/tool_result'
+require_relative '../lib/task_runner'
+require_relative '../lib/task_handlers/hindsight_memory_handler'
+require 'tmpdir'
+
+class HindsightSkillsTest < BotTest
+  def test_compact_telegram_format_keeps_sources_and_utf16_offsets
+    rendered = HindsightReply.telegram("# 🧠 Вывод\n**Лада** любит `рок`. " + 'Подробность. ' * 70 + "\n\nФакты чата: #81")
+    assert rendered[:text].start_with?("🧠 Вывод\nЛада любит рок.")
+    assert rendered[:text].end_with?('Факты чата: #81')
+    assert_operator rendered[:text].length, :<, 630
+    assert_equal [{type: 'bold', offset: 0, length: 8}, {type: 'bold', offset: 9, length: 4},
+                  {type: 'code', offset: 20, length: 3}], rendered[:entities]
+  end
+
+  def test_clause_retrieval_preserves_full_question_results_and_adds_live_facts
+    q = 'Какой цвет выбрала Лада и какую песню она спела?'
+    assert_equal ['Какой цвет выбрала Лада', 'какую песню она спела?'], HindsightMemory.clauses(q)
+    assert_nil HindsightMemory.clauses('Какой чай и кофе выбрали?')
+    assert_nil HindsightMemory.clauses('Нашёл билет и какую-то книгу?')
+    rows = %w[синий романс].map { |text| Knowledge.create!(chat_id: 20, topic: 'сцена', content: text, source: 'manual') }
+    other = Knowledge.create!(chat_id: 10, topic: 'ночь', content: 'джаз', source: 'manual')
+    initial = [{topic: rows.first.topic, fact: rows.first.content}].to_json
+    queries = []
+    lookup = lambda do |query, chat_id:, top_k:|
+      assert_equal [20, 2], [chat_id, top_k]
+      queries << query
+      [rows.fetch(queries.size-1)]
+    end
+    raw = KnowledgeBase.stub(:search, lookup) { HindsightMemory.augment(q, 20, initial) }
+    assert_equal HindsightMemory.clauses(q), queries
+    entries = JSON.parse(raw)
+    assert_equal rows.map(&:content), entries.map { |r| r['fact'] }
+    entries << {'topic'=>other.topic, 'fact'=>other.content}
+    entries << {'topic'=>rows.last.topic, 'fact'=>'invented'}
+    rows.first.update!(deleted_at: Time.now)
+    assert_equal [[rows.last.id, Digest::SHA256.hexdigest(rows.last.topic + "\0" + rows.last.content)]],
+      HindsightMemory.context_refs(entries.to_json, 20)
+  end
+
+  def test_billing_outage_falls_back_without_queueing_and_expires
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        FileUtils.mkdir_p(HindsightMemory::DIRECTORY)
+        ctx = { chat_id: 20, user_initiated: true, message_id: 12, original_request_text: 'Что помнит чат?' }
+        HindsightMemory.stub(:configured_chat?, ->(id) { id == 20 }) do
+          marker = File.join(HindsightMemory::DIRECTORY, '.provider-402-20')
+          assert HindsightMemory.available_for_lookup?(20)
+          FileUtils.touch(marker)
+          assert HindsightMemory.enabled?(20), 'already completed results remain deliverable'
+          refute HindsightMemory.available_for_lookup?(20)
+          assert_includes HindsightMemory.enqueue('recall', ctx), 'knowledge_search'
+          assert_equal 0, BackgroundTask.count
+          File.utime(Time.now-301, Time.now-301, marker)
+          assert HindsightMemory.available_for_lookup?(20)
+          pause = File.join(HindsightMemory::DIRECTORY, '.pause-lookup-20')
+          FileUtils.touch(pause)
+          assert HindsightMemory.enabled?(20)
+          refute HindsightMemory.available_for_lookup?(20, now: Time.now+86_400)
+          assert_includes HindsightMemory.enqueue('recall', ctx), 'knowledge_search'
+          assert_equal 0, BackgroundTask.count
+          File.unlink(pause)
+          assert HindsightMemory.available_for_lookup?(20)
+          refute HindsightMemory.available_for_lookup?(10)
+        end
+      end
+    end
+  end
+
+  def test_definition_miss_asks_for_usage_without_repeating_an_unsupported_answer
+    task = BackgroundTask.create!(chat_id: 20, task_type: 'hindsight_memory',
+      params: { mode: 'recall', question: 'Что означает «лунозвон»?' }.to_json)
+    result = { 'chat_id' => 20, 'status' => 'ok', 'answer' => 'Выдумка', 'sources' => [] }
+    assert_equal 'В фактах чата определения нет. В какой фразе встретилось это слово?', HindsightMemory.render(task, result)
+    assert_equal HindsightMemory::MISS, HindsightMemory.render(task, result.merge('sources' => [nil]))
+    assert_equal HindsightMemory::OFFLINE, HindsightMemory.render(task, result.merge('chat_id' => 9))
+  end
+
+  def test_scoped_queue_and_delivery
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        FileUtils.mkdir_p(HindsightMemory::DIRECTORY)
+        Settings.define_singleton_method(:knowledge) { { 'hindsight_chat_id' => 20 } }
+        ctx = { chat_id: 20, user_initiated: true, message_id: 12, forum_thread_id: 7,
+                original_request_text: 'Что помнит чат?', request_text: 'augmented text' }
+        assert_equal HindsightMemory::OFFLINE, HindsightMemory.enqueue('recall', ctx.merge(chat_id: 10))
+        assert_equal HindsightMemory::OFFLINE, HindsightMemory.enqueue('recall', ctx.merge(user_initiated: false))
+        2.times { HindsightMemory.enqueue('reflect', ctx) }
+        assert_equal 1, BackgroundTask.count
+        task = BackgroundTask.first
+        assert_equal ctx[:original_request_text], task.params_hash['question']
+        handler = HindsightMemoryHandler.new
+        assert_equal :pending, handler.call(task, nil)
+        row = Knowledge.create!(chat_id: 20, topic: 'alias', content: 'Лада', source: 'manual')
+        result = { 'chat_id' => 20, 'status' => 'ok', 'answer' => 'Лада', 'sources' =>
+          [[row.id, Digest::SHA256.hexdigest("alias\0Лада")]] }
+        assert_includes HindsightMemory.render(task, result), "##{row.id}"
+        assert_equal HindsightMemory::MISS, HindsightMemory.render(task, result.merge('sources' => [nil]))
+        row.update!(deleted_at: Time.now)
+        File.write(HindsightMemory.result_path(task), result.to_json)
+        api = Object.new
+        calls = []
+        api.define_singleton_method(:sendMessage) { |**params| calls << params; { message_id: 77 } }
+        assert_equal :done, handler.call(task, api)
+        assert_equal [HindsightMemory::MISS, 7, 12], [calls.first[:text], calls.first[:message_thread_id], calls.first.dig(:reply_parameters, :message_id)]
+        saved = Message.find_by!(chat_id: 20, message_id: 77)
+        assert_equal [HindsightMemory::MISS, 12, 7], [saved.body, saved.reply_to_message_id, saved.message_thread_id]
+        # Simulate restart after Telegram acknowledged, before local persistence.
+        saved.destroy!
+        assert_equal :done, handler.call(task.reload, api)
+        assert_equal 1, calls.size
+        assert_equal 12, Message.find_by!(chat_id: 20, message_id: 77).reply_to_message_id
+        refute File.exist?(HindsightMemory.result_path(task))
+      ensure
+        Settings.singleton_class.remove_method(:knowledge)
+      end
+    end
+  end
+end

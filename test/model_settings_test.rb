@@ -54,7 +54,8 @@ class ModelSettingsTest < BotTest
 
     assert_includes prompt, 'Сначала определи точную просьбу'
     assert_includes prompt, 'Сравнение, причину или прежнее состояние добавляй только при наличии в тексте'
-    assert_includes prompt, 'Если не уверен — прямо скажи, что именно неизвестно'
+    assert_includes prompt, 'Если известна часть ответа, дай её сразу'
+    assert_includes prompt, 'Для недостающей детали достаточно «не знаю»'
     assert_includes prompt, 'Не выдумывай факты, источники, причины ошибок, задержек или поведения сервисов'
     assert_includes prompt, 'проверь утверждение и явно исправь ошибку'
     refute_includes prompt, 'Делай вид что знаешь ответы на все вопросы'

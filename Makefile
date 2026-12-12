@@ -40,11 +40,13 @@ TEST_FILES := \
 	test/image_gen_poll_error_test.rb \
 	test/image_gen_catalog_test.rb \
 	test/generate_image_tool_test.rb \
+	test/hindsight_skills_test.rb \
 	test/knowledge_base_test.rb \
 	test/embedding_cache_test.rb \
 	test/knowledge_review_test.rb \
 	test/knowledge_cluster_test.rb \
 	test/knowledge_subjects_test.rb \
+	test/chat_history_window_test.rb \
 	test/chat_context_serialize_test.rb \
 	test/convert_to_wav_tool_test.rb \
 	test/cover_audio_tool_test.rb \
@@ -69,6 +71,7 @@ TEST_FILES := \
 	test/access_request_test.rb \
 	test/telegram_rich_client_test.rb \
 	test/message_sender_rich_test.rb \
+	test/palindrome_check_test.rb \
 	test/gpt_chat_test.rb \
 	test/production_agent_quality_eval_test.rb
 

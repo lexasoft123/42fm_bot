@@ -5,6 +5,7 @@ require_relative 'agent/error_reporter'
 
 class GptMaster
   class BalanceError < StandardError; end
+  class RefusalError < StandardError; end
   CallOutcome = Struct.new(:status, :text, :model, :stop_reason, keyword_init: true)
 
   MAX_RETRIES = 3
@@ -81,6 +82,7 @@ class GptMaster
         detail = @debug_dump ? error_message(response) : 'provider error'
         LOGGER.error "#{tag}#call_raw: #{response.code} #{detail}"
         raise BalanceError, 'LLM provider balance unavailable' if response.code == 402
+        raise RefusalError, 'Provider declined request' if refusal_reason(response)
         report_provider_error('call_raw', response.code, detail)
         return nil
       end
@@ -169,12 +171,9 @@ class GptMaster
         sleep delay
       else
         error = error_payload(response)
-        if structured && response.code.between?(400, 499)
-          refusal = [error['code'], error['type']].find { |value| REFUSAL_CODES.include?(value) }
-          if refusal
-            LOGGER.warn "#{tag}#call: HTTP #{response.code} refused (#{refusal})"
-            return CallOutcome.new(status: :refused, model: @model, stop_reason: refusal)
-          end
+        if structured && (refusal = refusal_reason(response, error))
+          LOGGER.warn "#{tag}#call: HTTP #{response.code} refused (#{refusal})"
+          return CallOutcome.new(status: :refused, model: @model, stop_reason: refusal)
         end
         detail = @debug_dump ? (error['message'] || response.body) : 'provider error'
         LOGGER.error "#{tag}#call: #{response.code} #{detail}"
@@ -359,6 +358,15 @@ class GptMaster
   # the raw body so this log line can never crash the request it's reporting on.
   def error_message(response)
     error_payload(response)['message'] || response.body
+  end
+
+  def refusal_reason(response, error = error_payload(response))
+    return unless response.code.between?(400, 499) && response.code != 402
+
+    code = [error['code'], error['type']].find { |value| REFUSAL_CODES.include?(value) }
+    return code if code
+    message = error['message'] || response.body
+    'content_filter' if response.code == 400 && message.to_s.strip.casecmp?('The request was rejected by a content safety filter.')
   end
 
   def error_payload(response)

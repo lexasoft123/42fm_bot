@@ -21,6 +21,7 @@ require_relative '../lib/agent/tool_result'
 require_relative '../lib/rate_limiter'
 require_relative '../lib/suno_client'
 require_relative '../lib/agent/tools/suno'
+require_relative '../lib/agent/song_revision'
 
 # Tests for compose_song's `theme`-vs-`lyrics` split.
 #
@@ -50,6 +51,42 @@ class ComposeSongToolTest < BotTest
     args = keyword_args if args.empty? && !keyword_args.empty?
     ctx = { chat_id: CHAT, user: @user, forum_thread_id: forum_thread_id }.merge(context)
     @tool.handler.call(args, ctx)
+  end
+
+  def test_repeat_tool_calls_and_replayed_message_share_a_durable_receipt
+    ctx = { message_id: 46, user_initiated: true }
+    brief = { 'theme' => 'summer rain', 'genre' => 'rock' }
+    first = call_tool(brief, context: ctx)
+    again = call_tool(brief.to_a.reverse.to_h, context: ctx)
+    assert_equal first.task_id, again.task_id
+    BackgroundTask.find(first.task_id).mark_failed!('fixture')
+    replay = call_tool(brief.merge('instrumental' => false), context: ctx.dup)
+    assert_equal first.task_id, replay.task_id
+    assert_equal 'failed', replay.action_status
+    assert_equal 1, BackgroundTask.where(chat_id: CHAT).count
+    refute_equal first.task_id, call_tool(brief.merge('theme' => 'winter snow'), context: ctx).task_id
+    refute_equal first.task_id, call_tool(brief, context: ctx.merge(message_id: 47)).task_id
+  end
+
+  def test_implicit_defaults_and_ignored_fields_reuse_the_effective_song_brief
+    ctx = { message_id: 46, user_initiated: true }
+    first = call_tool({ 'theme' => ' дождь ', 'instrumental' => true }, context: ctx)
+    with_rate_limited_suno do
+      replay = call_tool({ 'theme' => 'дождь', 'instrumental' => true, 'genre' => 'рок',
+                           'lyrics' => 'ignored for an instrumental', 'title' => 'Песня от 42FM' }, context: ctx)
+      assert_equal first.task_id, replay.task_id
+    end
+    refute_equal first.task_id, call_tool({ 'theme' => 'дождь', 'genre' => 'джаз' }, context: ctx).task_id
+  end
+
+  def test_database_rejects_a_duplicate_key_and_allows_it_in_another_chat
+    ctx = { message_id: 46, user_initiated: true }
+    result = call_tool({ 'theme' => 'summer rain' }, context: ctx)
+    task = BackgroundTask.find(result.task_id)
+    assert_raises(ActiveRecord::RecordNotUnique) { task.dup.save! }
+    other = task.dup
+    other.chat_id = CHAT - 1
+    assert other.save!
   end
 
   def test_forum_thread_is_persisted
@@ -194,6 +231,48 @@ class ComposeSongToolTest < BotTest
     assert_equal 'failed', result.action_status
     assert_equal 2, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
   end
+  def test_general_topic_can_only_reuse_lyrics_and_context_from_general
+    ctx = { chat_id: CHAT, forum_chat: true, forum_thread_id: nil }
+    [nil, 41].each_with_index do |topic, index|
+      task = BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_generate', status: 'done',
+        external_id: "song-#{index}", params: { lyrics: "Lyrics #{index}", forum_thread_id: topic }.to_json)
+      Message.create!(chat_id: CHAT, role: 'bot', body: 'audio', message_id: index + 10,
+        bg_task_external_id: task.external_id, message_thread_id: topic)
+    end
+    assert_equal 'Lyrics 0', SunoSongBrief.source_lyrics(ctx, 10)
+    assert_nil SunoSongBrief.source_lyrics(ctx, 11)
+    assert_equal 'Lyrics 1', SunoSongBrief.source_lyrics(ctx.merge(forum_chat: false), 11)
+    rows = [{ id: 10, msg: 'general' }, { id: 11, thread: 41, msg: 'other' }]
+    assert_equal [10], JSON.parse(SunoSongBrief.context_snapshot(ctx.merge(image_prompt_context: rows.to_json))).map { |r| r['id'] }
+  end
+
+  def test_confirmed_revision_resolves_receipt_and_keeps_lyrics_once
+    song = { lyrics: "Synthetic original\nSecond line", origin_message_id: 10 }
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_generate', status: 'done', params: song.to_json)
+    rows = [[10, 'user', nil, 'Сочини песню'], [11, 'bot', 10, 'Готовлю песню'],
+            [20, 'user', 11, 'Хочется мажора'], [21, 'bot', 20, Agent::SongRevision::OFFER]]
+    rows.each do |id, role, parent, body|
+      Message.create!(chat_id: CHAT, message_id: id, reply_to_message_id: parent, role: role, body: body,
+                      user_uid: role == 'user' ? @user.uid : nil, message_thread_id: parent)
+    end
+    ctx = { chat_id: CHAT, user: @user, message_id: 22, reply_to_message_id: 11 }
+    assert_nil Agent::SongRevision.lookup(ctx, 'Хочется мажора')
+    assert Agent::SongRevision.lookup(ctx, 'Хочется мажора', offer_only: true)
+    assert Agent::SongRevision.lookup(ctx, 'Сделай новую версию, тот же текст, но веселее')
+    ctx[:reply_to_message_id] = 21
+    assert_nil Agent::SongRevision.lookup(ctx.merge(user: OpenStruct.new(uid: 888)), 'запускай')
+    assert_nil Agent::SongRevision.lookup(ctx.merge(forum_chat: true), 'запускай')
+    assert_nil Agent::SongRevision.lookup(ctx, 'не запускай')
+    revision = Agent::SongRevision.lookup(ctx, 'запускай')
+    assert_equal 'Хочется мажора', revision.fetch(:request)
+    2.times do |n|
+      call_tool({ 'lyrics' => 'Invented', 'instrumental' => true }, context: ctx.merge(message_id: 22+n, song_revision: revision))
+    end
+    assert_equal song[:lyrics], last_song_params['lyrics']
+    assert_equal false, last_song_params['instrumental']
+    assert_equal 2, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
+  end
+
   def test_model_arg_persists_and_blank_means_default
     call_tool({ 'theme' => 'про море', 'title' => 'Море', 'model' => 'V5_5' })
     assert_equal 'V5_5', last_song_params['model']

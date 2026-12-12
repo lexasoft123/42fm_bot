@@ -1,3 +1,4 @@
+require 'telegram/bot'
 require_relative 'test_helper'
 require 'ostruct'
 require_relative '../lib/listen_supervisor'

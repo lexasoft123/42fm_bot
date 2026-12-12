@@ -771,6 +771,17 @@ class GptMasterErrorBodyTest < BotTest
   end
 
   # Hash error bodies still get their nested error.message extracted for the log.
+  def test_call_raw_distinguishes_content_filter_rejections_from_operational_errors
+    [{ 'message' => 'The request was rejected by a content safety filter.' }, { 'type' => 'content_filter' }].each do |error|
+      HTTPartyStub.with_response(FakeResponse.new(400, { 'error' => error })) do
+        assert_raises(GptMaster::RefusalError) do
+          GptMaster.new([{ role: 'user', content: 'hello' }], setting: 'openai', chat_id: 1, purpose: 'agent').call_raw
+        end
+      end
+    end
+    assert_empty BackgroundTask.where(chat_id: 1, task_type: 'agent_event')
+  end
+
   def test_call_raw_raises_typed_balance_error_without_enqueuing_failure_event
     HTTPartyStub.with_response(FakeResponse.new(402, { 'error' => { 'message' => 'Insufficient Balance' } })) do
       assert_raises(GptMaster::BalanceError) do

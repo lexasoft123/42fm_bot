@@ -155,6 +155,46 @@ class GptChatExecuteTest < BotTest
     c
   end
 
+  def test_quoted_word_is_checked_locally_in_every_chat
+    request = 'бот «Топот» — это палиндром?'
+    [true, false].each do |enrolled|
+      HindsightMemory.stub(:configured_chat?, enrolled) do
+        c = command(request, type: 'supergroup')
+        c.define_singleton_method(:get_relevant_knowledge) { |_| raise 'unexpected embedding' }
+        assert_match(/\AДа/, c.execute.payload)
+        assert_nil Agent::Runner.last_kwargs
+      end
+    end
+  end
+
+  def test_setting_filters_generated_palindrome_list_before_delivery
+    draft = Object.new
+    draft.define_singleton_method(:run) { "1. Топот\n2. Скала" }
+    q = 'бот Придумай 2 палиндрома'
+    Agent::Runner.stub(:new, draft) do
+      PalindromeList.stub(:enabled?, true) do
+        assert_equal "Подходящих примеров — 1 из 2.\n1. Топот", command(q).execute.payload
+      end
+      PalindromeList.stub(:enabled?, false) do
+        assert_equal draft.run, command(q).execute.payload
+      end
+    end
+  end
+
+  def test_count_uses_local_history_regardless_of_hindsight_enrollment
+    Message.create!(chat_id: -100123, role: 'user', message_id: 99, body: 'ритм ритм')
+    request = 'бот Сколько раз встречается слово «ритм» в последних 30 сообщениях?'
+    Message.create!(chat_id: -100123, role: 'user', message_id: 100, body: request)
+    c = command(request, type: 'supergroup')
+    c.define_singleton_method(:get_chat_context) { flunk 'no history sent to model' }
+    [true, false].each do |enrolled|
+      HindsightMemory.stub(:configured_chat?, enrolled) do
+        assert_includes c.execute.payload, '— 2, в сообщениях — 1'
+        assert_nil Agent::Runner.last_kwargs
+      end
+    end
+  end
+
   def test_prefixed_text_is_stripped_before_the_agent
     command('бот привет').execute
     assert_equal 'привет', Agent::Runner.last_kwargs[:text]
@@ -345,6 +385,14 @@ class GptChatAddressedTest < Minitest::Test
   def test_reply_to_bot_is_addressed_reply_to_human_is_not
     assert Commands::GptChat.addressed?(msg('ага', reply_from: 4242))
     refute Commands::GptChat.addressed?(msg('ага', reply_from: 7))
+  end
+
+  def test_group_reply_can_address_someone_else_about_the_bot
+    m = msg('@moderator верни прежний рисунок', reply_from: 4242)
+    m.reply_to_message.from.username = 'radio_bot'
+    refute Commands::GptChat.addressed?(m)
+    m.text = '@radio_bot попробуй ещё раз'
+    assert Commands::GptChat.addressed?(m)
   end
 
   def test_addressed_agrees_with_match

@@ -1,0 +1,118 @@
+require 'digest'
+require 'securerandom'
+
+module HindsightMemory
+  TOOLS = %w[hindsight_recall hindsight_reflect].freeze
+  DIRECTORY = 'db/hindsight-skills'.freeze
+  MISS = 'Не нашёл достаточно подтверждённых сведений в памяти чата.'.freeze
+  OFFLINE = 'Память Hindsight сейчас недоступна.'.freeze
+  def self.configured_chat?(chat)
+    return false unless defined?(Settings) && Settings.respond_to?(:knowledge)
+    configured = (Settings.knowledge || {})['hindsight_chat_id']
+    chat.is_a?(Integer) && configured.is_a?(Integer) && configured == chat
+  end
+
+  def self.enabled?(chat)
+    configured_chat?(chat) && File.directory?(DIRECTORY)
+  end
+
+  # Suppress new paid lookups briefly after a verified billing rejection.
+  # Keep enabled? separate so already completed answers can still be delivered.
+  def self.available_for_lookup?(chat, now: Time.now)
+    return false unless enabled?(chat)
+    return false if File.exist?(File.join(DIRECTORY, ".pause-lookup-#{chat}"))
+
+    age = now - File.mtime(File.join(DIRECTORY, ".provider-402-#{chat}"))
+    !age.between?(0, 300)
+  rescue Errno::ENOENT
+    true
+  end
+
+  # Only split explicit second questions. Never split an ordinary list of nouns.
+  CLAUSE = /(?:,?\s+(?:и|а|and)\s+|[?;]\s*)(?=(?:(?:в|на|над|с|со|у|к|о|об|от|из|за|для|по|под|перед|про|без)\s+)?(?:как(?:ой|ая|ое|ие|ую|ого|ому|им|ом|их|ими)?|кто|кого|кем|кому|что|чем|чём|чего|чему|где|когда|почему|зачем|куда|откуда|сколько|who|what|how|where|when|why|which)\b(?![-‑]))/i
+
+  def self.clauses(text)
+    parts = text.to_s.split(CLAUSE)
+    parts if parts.size == 2 && parts.all? { |part| part.scan(/[[:alnum:]]+/).size >= 2 }
+  end
+
+  def self.augment(text, chat, initial)
+    parts = clauses(text)
+    return initial unless parts && !initial.empty?
+    facts = JSON.parse(initial)
+    extra = parts.flat_map { |part| KnowledgeBase.search(part, chat_id: chat, top_k: 2) }
+    (facts + extra.map { |row| { 'topic' => row.topic, 'fact' => row.content } }).uniq.to_json
+  end
+
+  # Pass identifiers only. Resolve the actual, same-chat rows before enqueue and
+  # recheck their fingerprints in the worker and again at Telegram delivery.
+  def self.context_refs(raw, chat)
+    entries = JSON.parse(raw.to_s)
+    return [] unless entries.is_a?(Array)
+    entries.first(12).filter_map do |entry|
+      next unless entry.is_a?(Hash) && entry['topic'].is_a?(String) && entry['fact'].is_a?(String)
+      id = Knowledge.live.where(chat_id: chat, topic: entry['topic'], content: entry['fact']).minimum(:id)
+      [id, Digest::SHA256.hexdigest(entry['topic'] + "\0" + entry['fact'])] if id
+    end.uniq
+  rescue JSON::ParserError
+    []
+  end
+
+  def self.enqueue(mode, ctx)
+    return OFFLINE unless enabled?(ctx[:chat_id]) && ctx[:user_initiated]
+    return 'Память Hindsight временно недоступна. Проверь факты чата через knowledge_search.' unless available_for_lookup?(ctx[:chat_id])
+    origin = ctx[:message_id]
+    question = ctx[:original_request_text].to_s.strip
+    return 'Нужен короткий вопрос о памяти чата.' unless origin.is_a?(Integer) && origin.positive? &&
+      !question.empty? && question.length <= 1200
+    scope = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'hindsight_memory')
+    task = scope.where("json_extract(params, '$.origin') = ?", origin).order(:id).last
+    return 'По этому сообщению поиск уже завершён.' if task && task.status != 'pending'
+    unless task
+      return 'В очереди уже есть запросы к памяти. Попробуй позже.' if scope.pending.limit(3).count >= 3
+      task = scope.create!(max_attempts: 24, delivery_status: 'pending', params: {
+        mode: mode, origin: origin, question: question, ticket: SecureRandom.hex(16),
+        context_refs: mode == 'recall' ? context_refs(ctx[:image_prompt_knowledge], ctx[:chat_id]) : [],
+        forum_thread_id: ctx[:forum_thread_id]
+      }.to_json)
+    end
+    Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: task.id,
+      task_type: task.task_type, phase: 'queued', delivery: 'pending',
+      user_text: "Проверяю память чата. #{mode == 'reflect' ? 'Сопоставление фактов может занять минуту или дольше. ' : ''}Пришлю ответ отдельно (задача ##{task.id}).")
+  end
+
+  def self.result_path(task)
+    token = task.params_hash.fetch('ticket')
+    raise ArgumentError, 'invalid memory ticket' unless /\A[0-9a-f]{32}\z/.match?(token)
+    File.join(DIRECTORY, "#{Integer(task.id)}-#{token}.json")
+  end
+
+  # Only the current SQLite fact may be quoted. If any cited row changed
+  # since reflection, suppress the entire synthesized answer.
+  def self.render(task, result)
+    return OFFLINE unless result.is_a?(Hash) && result['chat_id'] == task.chat_id && result['status'] == 'ok'
+    refs = result['sources']
+    if refs == [] && task.params_hash['mode'] == 'recall' && task.params_hash['question'].to_s.match?(/\bпрапор(?:а|у|ом|е|ы|ов|ам|ами|ах)?\b/i)
+      return 'По фактам чата не могу надёжно установить, кого называют «прапором».'
+    end
+    if refs == [] && task.params_hash['mode'] == 'recall' && task.params_hash['question'].to_s.match?(/\b(?:сказал[аи]?|говорил[аи]?|писал[аи]?)\b/i)
+      return 'В памяти чата не нашёл подтверждённого высказывания этого участника по теме.'
+    end
+    if refs == [] && task.params_hash['mode'] == 'recall' &&
+       task.params_hash['question'].to_s.match?(/(?:что (?:такое|значит|означает)|дай определение|объясни (?:слово|термин)|what does .+ mean)/i)
+      return 'В фактах чата определения нет. В какой фразе встретилось это слово?'
+    end
+    return MISS unless refs.is_a?(Array) && refs.size.between?(1, 64)
+    return MISS unless refs.all? { |r| r.is_a?(Array) && r.size == 2 && r.first.is_a?(Integer) && r.last.is_a?(String) }
+    scope = Knowledge.live.where(chat_id: task.chat_id)
+    rows = scope.where(id: refs.map(&:first)).index_by(&:id)
+    facts = refs.map do |id, hash|
+      row = rows[id]
+      return MISS unless row && Digest::SHA256.hexdigest(row.topic + "\0" + row.content) == hash
+      row
+    end
+    answer = result['answer'].to_s.strip
+    return MISS if answer.empty?
+    "#{answer[0, 1800]}\n\nФакты чата: #{facts.first(8).map { |f| "##{f.id}" }.join(', ')}"
+  end
+end

@@ -3,6 +3,10 @@ require 'unicode_utils'
 require_relative '../telegram_file'
 require_relative '../audio_attachment'
 require_relative '../pending_audio_request'
+require_relative '../chat_history_window'
+require_relative '../palindrome_check'
+require_relative '../palindrome_list'
+require_relative '../hindsight_memory'
 require_relative '../chat_context/local_lookup'
 
 module Commands
@@ -35,7 +39,12 @@ module Commands
     def self.reply_to_bot?(message, cmd)
       return false unless cmd && message.reply_to_message
       bot_id = Settings.telegram['token'].split(':').first.to_i
-      message.reply_to_message.from&.id == bot_id
+      sender = message.reply_to_message.from
+      return false unless sender&.id == bot_id
+
+      # A reply can point at the bot as an example while addressing a moderator.
+      addressee = cmd[/\A\s*@([a-z0-9_]+)(?=[\s,:!?]|\z)/i, 1]
+      !addressee || sender.username.to_s.casecmp?(addressee)
     end
 
     def match?
@@ -59,10 +68,18 @@ module Commands
       phrase = explicitly_addressed ? maybe_save_phrase(text) : nil
       forum_chat = AudioAttachment.forum?(message)
       thread_id = message.message_thread_id if forum_chat
+      archived = ChatHistoryWindow.answer(text: text, chat_id: chat_id, origin: message.message_id,
+          forum_chat: forum_chat, thread_id: thread_id, reply_id: message.reply_to_message&.message_id)
+      return CommandResult.text(archived, reply_to_message_id: message.message_id) if archived
+
       photo_message, file_id = photo_source(thread_id, forum_chat: forum_chat)
       replied_image = download_photo(file_id) if file_id
       audio = attached_audio
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
+      if !photo_message && !audio
+        checked = PalindromeCheck.answer(text, reply: reply_source)
+        return CommandResult.text(checked, reply_to_message_id: message.message_id) if checked
+      end
       history = context_with_live_reply(get_chat_context, reply_source)
       local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
       if local_lookup&.clarify
@@ -84,6 +101,7 @@ module Commands
         forum_thread_id: thread_id, forum_chat: forum_chat,
         private_chat: message.chat&.type == 'private'
       ).run
+      reply = PalindromeList.validate(text, reply) if PalindromeList.enabled? && !photo_message && !audio
       CommandResult.text(reply, reply_to_message_id: message.message_id)
     end
 

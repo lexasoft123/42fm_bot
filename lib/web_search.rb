@@ -29,7 +29,7 @@ module WebSearch
   private_class_method :settings
 
   def self.enqueue(chat_id:, user_uid:, message_id:, forum_thread_id:, query:, kind:,
-                   question:, web_query: nil, web_question: nil)
+                   question:, web_query: nil, web_question: nil, reply_to_message_id: nil, forum_chat: false)
     return unless enabled? && KINDS.include?(kind) && query.is_a?(String) && query.strip.present?
 
     scope = BackgroundTask.where(task_type: TASK_TYPE)
@@ -41,6 +41,14 @@ module WebSearch
     pending = scope.pending
     return if pending.where(chat_id: chat_id).count >= MAX_PENDING_PER_CHAT || pending.count >= MAX_PENDING
 
+    if kind == :web && reply_to_message_id && research_refinement?(question)
+      prior = delivered_search(chat_id, forum_thread_id, reply_to_message_id, forum_chat)&.fetch('question', nil)
+      if prior.present?
+        # Reserve room for the latest constraint when a thread has several refinements.
+        question = "#{prior.first(1100)}\nУточнение пользователя: #{question.first(450)}"
+      end
+    end
+
     task = scope.create!(chat_id: chat_id, external_id: origin, max_attempts: 3,
                          params: { kind: kind, query: query.strip.slice(0, MAX_QUERY_LENGTH),
                                    question: question.to_s.slice(0, 1600),
@@ -50,6 +58,50 @@ module WebSearch
                                    forum_thread_id: forum_thread_id }.to_json)
     TaskRunner.wake if defined?(TaskRunner)
     task
+  end
+
+  # Only inherit an earlier brief for a dependent instruction replying directly
+  # to the recorded result. Never append arbitrary Telegram text to a search.
+  def self.research_refinement?(question)
+    words = question.to_s.downcase.scan(/[[:alnum:]]+/)
+    return false if words.empty? || words.length > 14
+    # A short source restriction can name any country, publisher or language.
+    # Preserve it verbatim instead of maintaining a list of eligible sources.
+    return true if words.length <= 10 && words.any? { |word| word.start_with?('источник') } &&
+      (words & %w[не кроме вместо без только другие других другой]).any?
+    return false unless words.any? { |word| word.match?(/\A(?:проверь(?:те)?|перепроверь|поищи|источник(?:и|ах|ам|ов)?|verify|check|sources)\z/) }
+
+    words.all? do |word|
+      word.match?(/\A(?:бот|ну|так|тогда|иди|давай|и|а|ты|это|уже|ещ[её]|сам|раз|лучше|пожалуйста|проверь(?:те)?|перепроверь|ищи|поищи|найди|возьми|используй|источник(?:и|ах|ам|ов)?|в|по|только|не|на|из|рф|(?:друг|иностранн|зарубежн|русск|российск|англоязычн)(?:ие|их|ые|ых)|please|go|verify|check|again|it|that|use|other|sources)\z/)
+    end
+  end
+
+  def self.delivered_search(chat_id, thread_id, reply_id, forum_chat)
+    rows = Message.where(chat_id: chat_id, message_id: reply_id, role: 'bot')
+    rows = rows.where(message_thread_id: thread_id) if forum_chat || thread_id
+    row = rows.first
+    return unless row&.reply_to_message_id
+
+    origin = "web_search:#{chat_id}:#{row.reply_to_message_id}"
+    task = BackgroundTask.find_by(chat_id: chat_id, external_id: origin, task_type: TASK_TYPE, delivery_status: 'delivered')
+    params = task&.params_hash
+    return unless params && params['forum_thread_id'] == thread_id &&
+                  params.dig('reply_receipt', 'message_id') == reply_id && params['kind'] == 'web'
+
+    params
+  end
+  private_class_method :research_refinement?, :delivered_search
+
+  def self.refinement_query(question, chat_id:, thread_id:, reply_id:, forum_chat:)
+    return unless reply_id && research_refinement?(question)
+    prior = delivered_search(chat_id, thread_id, reply_id, forum_chat)
+    return unless prior && prior['query'].present?
+    words = question.downcase
+    if words.match?(/источник|sources/i)
+      [prior['query'].first(400), question.first(180)].join(' ')
+    else
+      prior['query']
+    end
   end
 
   def self.now

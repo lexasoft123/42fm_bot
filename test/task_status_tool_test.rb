@@ -28,8 +28,8 @@ class TaskStatusToolTest < BotTest
     )
   end
 
-  def call_result(args = {}, chat_id: CHAT)
-    result = @tool.handler.call(args, { chat_id: chat_id })
+  def call_result(args = {}, chat_id: CHAT, **context)
+    result = @tool.handler.call(args, { chat_id: chat_id, **context })
     assert_instance_of Agent::ToolResult, result
     assert result.action?
     result
@@ -66,6 +66,25 @@ class TaskStatusToolTest < BotTest
     assert_equal 'deferred', foreign_result.phase
     assert_equal 'unknown', foreign_result.delivery
     refute_includes foreign_payload.to_json, 'secret'
+  end
+
+  def test_forum_task_status_filters_before_recent_limit_and_explicit_lookup
+    general = create_task
+    named = create_task(params: { forum_thread_id: 17 })
+    sibling = create_task(params: { forum_thread_id: 20 })
+    create_task(chat_id: OTHER_CHAT, params: { forum_thread_id: 17 })
+    malformed = create_task
+    malformed.update_column(:params, 'invalid')
+
+    [ [nil, general, named], [17, named, sibling] ].each do |topic, own, foreign|
+      ctx = { forum_chat: true, forum_thread_id: topic }
+      assert_equal own.id, call_result({ 'limit' => 1 }, **ctx).task_id
+      assert_equal own.id, call_result({ 'task_id' => own.id }, **ctx).task_id
+      [foreign, malformed].each do |hidden|
+        payload = JSON.parse(call_result({ 'task_id' => hidden.id }, **ctx).user_text)
+        refute payload.fetch('found')
+      end
+    end
   end
 
   def test_explicit_task_id_requires_an_actual_positive_integer

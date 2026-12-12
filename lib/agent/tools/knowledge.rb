@@ -17,7 +17,7 @@ Agent::ToolRegistry.register(
 
 Agent::ToolRegistry.register(
   name: 'knowledge_add',
-  description: 'Добавляет факт в базу знаний чата. Только для администраторов',
+  description: 'Сохраняет устойчивый факт, предпочтение, решение или результат в памяти чата. Укажи, кого касается факт. Не сохраняй секреты, переписку целиком или сведения, которые просили не запоминать. Только для администраторов',
   parameters: {
     'topic'   => { type: 'string', description: 'Краткая тема факта' },
     'content' => { type: 'string', description: 'Текст факта' },

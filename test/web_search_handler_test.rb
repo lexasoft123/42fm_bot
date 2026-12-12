@@ -37,6 +37,30 @@ class WebSearchHandlerTest < BotTest
     assert_equal 'queued', task.lifecycle_phase
   end
 
+  def test_research_followup_preserves_original_cutoff_only_for_matching_delivery
+    original = 'Найди публикацию о фестивале до 1985 года'
+    args = { chat_id: CHAT_ID, user_uid: 123, forum_thread_id: THREAD_ID, kind: :web, query: 'первый фестиваль' }
+    parent = WebSearch.enqueue(**args, message_id: REPLY_ID, question: original)
+    receipt = { 'message_id' => 2100 }
+    parent.update!(params: parent.params_hash.merge('reply_receipt' => receipt).to_json)
+    parent.mark_done!(receipt, delivery_status: 'delivered')
+    Message.persist_bot_reply(chat_id: CHAT_ID, response: receipt, message_thread_id: THREAD_ID,
+                              reply_to: REPLY_ID, body: '[Ответ веб-поиска]')
+    follow = ->(id, text, **overrides) {
+      task = WebSearch.enqueue(**args, message_id: id, reply_to_message_id: 2100, question: text, **overrides)
+      task.mark_done!
+      task.params_hash.fetch('question')
+    }
+    ['иди проверь', 'не РФ источники'].each_with_index do |text, n|
+      question = follow.call(2200 + n, text)
+      assert_includes question, original
+      assert_includes question, text
+    end
+    assert_equal 'проверь', follow.call(2202, 'проверь', forum_thread_id: 55)
+    assert_equal 'проверь', follow.call(2203, 'проверь', chat_id: CHAT_ID - 1)
+    assert_equal 'проверь погоду', follow.call(2204, 'проверь погоду')
+  end
+
   def test_answer_timeout_is_bounded_and_invalid_values_use_the_default
     { nil => 5.0, 'bad' => 5.0, 3 => 5.0, '8.5' => 8.5, 40 => 12.0 }.each do |raw, expected|
       Settings.stub(:web_search, { 'answer_timeout_seconds' => raw }) do
@@ -74,13 +98,13 @@ class WebSearchHandlerTest < BotTest
     assert_equal '[Ответ веб-поиска]', row.body
   end
 
-  def test_unverified_result_uses_a_clickable_title_with_utf16_offsets
+  def test_candidate_links_use_clickable_titles_with_utf16_offsets
     handler = WebSearchHandler.new
     url = 'https://example.com/ada'
-    heading = "🔎 Результаты поиска (не проверены)\n"
-    label = '[1] example.com — Ада Лавлейс — архив'
+    heading = "Результаты поиска\n"
+    label = '[1] example.com — 🎙 Ада Лавлейс — архив'
 
-    text, entities = handler.send(:telegram_reply, "#{heading}[1] #{url} Ада Лавлейс — архив")
+    text, entities = handler.send(:telegram_reply, "#{heading}[1] #{url} 🎙 Ада Лавлейс — архив")
 
     assert_equal "#{heading}#{label}", text
     assert_equal [{ type: 'text_link', url: url, offset: heading.encode('UTF-16LE').bytesize / 2,

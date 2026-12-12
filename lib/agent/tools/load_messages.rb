@@ -15,7 +15,7 @@ Agent::ToolRegistry.register(
     anchor = Message.where(chat_id: ctx[:chat_id], message_id: anchor_id)
     scoped_topic = ctx[:forum_chat] || !ctx[:forum_thread_id].nil?
     anchor = anchor.where(message_thread_id: ctx[:forum_thread_id]) if scoped_topic
-    anchor_ts = anchor.pick(:created_at)
+    anchor_ts, anchor_row_id = anchor.pick(:created_at, :id)
     unless anchor_ts
       next "Сообщение с id=#{anchor_id} не найдено в базе — возможно это картинка/аудио/стикер без сохранённого текста, или сообщение пришло до того как бот начал сохранять message_id. Посмотри ближайшие сообщения в контексте по времени."
     end
@@ -27,14 +27,14 @@ Agent::ToolRegistry.register(
 
     rows = case direction
     when 'before'
-      scope.where('messages.created_at < ?', anchor_ts).order('messages.created_at DESC').limit(count).reverse
+      scope.where('(messages.created_at, messages.id) < (?, ?)', anchor_ts, anchor_row_id).order('messages.created_at DESC, messages.id DESC').limit(count).reverse
     when 'after'
-      scope.where('messages.created_at > ?', anchor_ts).order('messages.created_at ASC').limit(count).to_a
+      scope.where('(messages.created_at, messages.id) > (?, ?)', anchor_ts, anchor_row_id).order('messages.created_at ASC, messages.id ASC').limit(count).to_a
     when 'around'
       half = count / 2
       anchor_row = scope.where(message_id: anchor_id).first
-      before = scope.where('messages.created_at < ?', anchor_ts).order('messages.created_at DESC').limit(half).reverse
-      after  = scope.where('messages.created_at > ?', anchor_ts).order('messages.created_at ASC').limit(count - half - 1).to_a
+      before = scope.where('(messages.created_at, messages.id) < (?, ?)', anchor_ts, anchor_row_id).order('messages.created_at DESC, messages.id DESC').limit(half).reverse
+      after  = scope.where('(messages.created_at, messages.id) > (?, ?)', anchor_ts, anchor_row_id).order('messages.created_at ASC, messages.id ASC').limit(count - half - 1).to_a
       [*before, anchor_row, *after].compact
     end
 

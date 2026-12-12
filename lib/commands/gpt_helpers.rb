@@ -16,7 +16,10 @@ module Commands
     end
 
     def get_relevant_knowledge(query)
-      super(query, chat_id)
+      initial = super(query, chat_id)
+      return initial unless defined?(HindsightMemory) && HindsightMemory.enabled?(chat_id)
+
+      HindsightMemory.augment(query, chat_id, initial)
     end
   end
 end

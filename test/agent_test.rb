@@ -25,6 +25,7 @@ LOGGER       = Logger.new(IO::NULL) unless defined?(LOGGER)
 # FakeGptMaster — scripted replacement for GptMaster in Runner tests
 # ==========================================================================
 class FakeGptMaster
+  RefusalError = GptMaster::RefusalError
   BalanceError = GptMaster::BalanceError
   @@responses = []
   @@calls     = []
@@ -78,7 +79,9 @@ class FakeGptMaster
     @@calls << { messages: @messages.dup, setting: @setting,
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
                  system_prompt: @system_prompt, method: :call }
-    @@responses.shift
+    response = @@responses.shift
+    raise response if response.is_a?(Exception)
+    response
   end
 end
 
@@ -314,6 +317,134 @@ class RunnerTest < BotTest
   end
 
   # API returns text-only response — Runner returns it directly
+  def test_general_reply_instructions_apply_with_or_without_hindsight_enrollment
+    stub_settings!(knowledge: { 'hindsight_chat_id' => 100 })
+    Settings.chat_gpt['agent_prompt'] = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__)).dig('chat_gpt', 'agent_prompt')
+    [100, 101].each do |id|
+      prompt = build_runner(text: 'Ответь', chat_id: id, user: @user, phrase: 'пример').send(:build_initial_content).join
+      assert_includes prompt, 'без встречной обзывалки'
+      assert_includes prompt, 'сохраняй предмет и отношение'
+    end
+  end
+
+  def test_two_part_memory_guidance_is_scoped_and_leaves_tool_choice_open
+    question = 'Кто придумал название и какую песню поставили?'
+    hint = 'проверь обе части отдельно'
+    render = lambda do |opts|
+      build_runner(**{text: question, user: @user, knowledge: '[{"fact":"Название придумала Лада"}]'}.merge(opts))
+        .send(:build_initial_content).join
+    end
+    HindsightMemory.stub(:enabled?, ->(id) { id == 100 }) do
+      prompt = render.call({})
+      assert_includes prompt, hint
+      assert_includes prompt, 'Когда обе части подтверждены, ответь сразу'
+      [{chat_id: 200}, {tools_enabled: false}, {user_initiated: false}, {local_chat_lookup: true},
+       {excluded_tools: ['hindsight_recall']}, {knowledge: ''}, {text: 'Какие чай и кофе выбрали?'}].each do |opts|
+        refute_includes render.call(opts), hint
+      end
+    end
+  end
+
+  def test_initial_memory_abstention_gets_one_unforced_retry
+    FakeGptMaster.enqueue(anthropic_text('Не помню.'), anthropic_text('Не знаю.'))
+    runner = build_runner(text: 'Кто предложил песню в чате?', user: @user, knowledge: '[{"fact":"Слушали радио"}]')
+    HindsightMemory.stub(:enabled?, true) { assert_equal 'Не знаю.', runner.run }
+    assert_equal 2, runner.last_turn_metrics[:llm_calls]
+    assert_equal 0, runner.last_turn_metrics[:tool_calls]
+  end
+
+  def test_unverified_affirmative_draft_can_be_reconsidered_without_mandating_a_tool
+    FakeGptMaster.enqueue(anthropic_text('Это был Илья.'), 'GAP', anthropic_text('В переписке указан Антон.'))
+    runner = build_runner(text: 'Кто предложил песню в чате?', user: @user, knowledge: '[{"fact":"Слушали радио"}]')
+    HindsightMemory.stub(:enabled?, true) { assert_equal 'В переписке указан Антон.', runner.run }
+    assert_equal 3, runner.last_turn_metrics[:llm_calls]
+    assert_equal 0, runner.last_turn_metrics[:tool_calls]
+  end
+
+  def test_optional_memory_review_transport_failure_preserves_the_answer
+    FakeGptMaster.enqueue(anthropic_text('Это Антон.'), IOError.new('simulated outage'))
+    runner = build_runner(text: 'Кто предложил песню в чате?', user: @user, knowledge: '[{"fact":"Это Антон"}]')
+    HindsightMemory.stub(:enabled?, true) { assert_equal 'Это Антон.', runner.run }
+  end
+
+  def test_simple_memory_question_returns_real_receipt_without_speculating
+    receipt = 'Проверяю память чата. Пришлю ответ отдельно (задача #17).'
+    Agent::ToolRegistry.register(name: 'hindsight_recall', description: 'test', handler: ->(*) {
+      Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 17,
+        task_type: 'hindsight_memory', delivery: 'pending', user_text: receipt)
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', {}), anthropic_text('Наверное, это Мира.'))
+    runner = build_runner(text: 'Кто предложил песню в чате?', user: @user)
+    HindsightMemory.stub(:enabled?, true) { assert_equal receipt, runner.run }
+    assert_equal 1, runner.last_turn_metrics[:llm_calls]
+  end
+
+  def test_memory_receipt_does_not_skip_separate_requested_work
+    Agent::ToolRegistry.register(name: 'hindsight_recall', description: 'test', handler: ->(*) {
+      Agent::ToolResult.action(status: 'queued', action: 'memory_lookup', task_id: 17,
+        task_type: 'hindsight_memory', delivery: 'pending', user_text: 'Ищу.')
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', {}), anthropic_text('Песня по-английски — song.'))
+    runner = build_runner(text: 'Кто предложил песню в чате? Переведи слово «песня».', user: @user)
+    HindsightMemory.stub(:enabled?, true) { assert_includes runner.run, 'song' }
+    assert_equal 2, runner.last_turn_metrics[:llm_calls]
+  end
+
+  def test_confirmed_past_chat_event_does_not_require_public_medical_evidence
+    r = build_runner(text: 'Кто заменял Анну в эфире во время болезни?', user: @user, knowledge: '[{"fact":"Дежурил Илья"}]')
+    HindsightMemory.stub(:enabled?, true) do
+      refute r.send(:medical_factual_request?)
+      assert r.send(:personal_event_context?)
+      refute r.send(:factual_search_required?)
+      r.stub(:search_tool_available?, true) { refute r.send(:queued_search_available?) }
+      assert_includes r.send(:execute_tool, 'google_search', {'query'=>'тест'}), 'локальные факты'
+    end
+    assert_empty FakeGptMaster.calls
+  end
+
+  def test_medical_advice_or_uncertain_scope_keeps_existing_evidence_rules
+    HindsightMemory.stub(:enabled?, true) do
+      ['Как лечить болезнь?', 'Какие симптомы болезни?', 'Погугли сведения о болезни.'].each do |q|
+        assert build_runner(text: q, user: @user, knowledge: '[]').send(:medical_factual_request?)
+      end
+      assert_empty FakeGptMaster.calls
+      [nil, 'OTHER', IOError.new('simulated outage')].each do |reply|
+        FakeGptMaster.enqueue(reply)
+        assert build_runner(text: 'Расскажи о болезни?', user: @user, knowledge: '[{}]').send(:medical_factual_request?)
+      end
+    end
+  end
+
+  def test_health_scope_timeout_asks_without_web_search_or_further_model_calls
+    FakeGptMaster.enqueue(Timeout::Error.new)
+    r = build_runner(text: 'Кто был в эфире во время болезни Анны?', user: @user, knowledge: '')
+    HindsightMemory.stub(:enabled?, true) { assert_includes r.run, 'о событии с участником чата' }
+    assert_equal 1, FakeGptMaster.calls.size
+    assert_equal 0, r.last_turn_metrics[:tool_calls]
+  end
+
+  def test_sqlite_search_draft_review_uses_retrieved_facts_once
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'test', handler: ->(*) { '[радио] Вёл Антон.' })
+    FakeGptMaster.enqueue(anthropic_tool_call('knowledge_search', {}), anthropic_text('Вёл Илья.'), 'GAP', anthropic_text('Вёл Антон.'))
+    r = build_runner(text: 'Кто вёл эфир?', user: @user, knowledge: '[{"fact":"Был эфир"}]')
+    HindsightMemory.stub(:enabled?, true) { assert_equal 'Вёл Антон.', r.run }
+    review = FakeGptMaster.calls.select { |c| c[:method]==:call }
+    assert_equal 1, review.size
+    assert_equal ['[радио] Вёл Антон.'], JSON.parse(review.first[:messages].first[:content]).fetch('search_results')
+  end
+
+  def test_sqlite_draft_review_with_empty_initial_context_and_hindsight_outage
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'test', handler: ->(*) { '[радио] Вёл Антон.' })
+    FakeGptMaster.enqueue(anthropic_tool_call('knowledge_search', {}), anthropic_text('Вёл Илья.'), 'GAP', anthropic_text('Вёл Антон.'))
+    r = build_runner(text: 'Кто вёл эфир?', user: @user, knowledge: '')
+    HindsightMemory.stub(:enabled?, true) do
+      HindsightMemory.stub(:available_for_lookup?, false) { assert_equal 'Вёл Антон.', r.run }
+    end
+    hint = FakeGptMaster.calls.last[:messages].last[:content].to_s
+    assert_includes hint, 'Сверь ответ'
+    refute_includes hint, 'hindsight_recall'
+  end
+
   def test_text_response
     FakeGptMaster.enqueue(anthropic_text('Hello world'))
     runner = build_runner(text: 'hi', user: @user)
@@ -523,7 +654,7 @@ class RunnerTest < BotTest
 
   def test_factual_answer_without_text_search_is_not_presented_as_verified
     FakeGptMaster.enqueue(anthropic_text('Это точно правда.'), anthropic_text('Это точно правда.'))
-    assert_match(/не могу надёжно проверить/, build_runner(text: 'Проверь новости про Марс', user: @user).run)
+    assert_match(/Пока не знаю ответа/, build_runner(text: 'Проверь новости про Марс', user: @user).run)
   end
 
   def test_text_search_evidence_must_match_query_and_request
@@ -874,6 +1005,41 @@ class RunnerTest < BotTest
     refute_includes reply, '87 тысяч'
   end
 
+  def test_sqlite_search_remains_available_during_hindsight_billing_outage
+    %w[hindsight_recall hindsight_reflect knowledge_search].each do |name|
+      Agent::ToolRegistry.register(name: name, description: name, handler: ->(*) { 'ok' })
+    end
+    FakeGptMaster.enqueue(anthropic_text('Привет.'))
+    HindsightMemory.stub(:available_for_lookup?, false) do
+      build_runner(text: 'Привет', user: @user).run
+    end
+    tools = FakeGptMaster.calls.first[:tools].map { |t| t[:name] }
+    assert_includes tools, 'knowledge_search'
+    refute_includes tools, 'hindsight_recall'
+    refute_includes tools, 'hindsight_reflect'
+    assert_empty BackgroundTask.where(task_type: 'hindsight_memory')
+  end
+
+  def test_short_refinement_keeps_historical_cutoff_when_model_would_skip_search
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'inline search' })
+    params = { kind: 'web', query: 'городской фестиваль 1985', question: 'Найди публикацию о фестивале до 1985 года',
+               forum_thread_id: nil, reply_receipt: { message_id: 501 } }
+    BackgroundTask.create!(chat_id: 100, task_type: WebSearch::TASK_TYPE, status: 'done', delivery_status: 'delivered',
+      external_id: 'web_search:100:499', params: params.to_json)
+    Message.create!(chat_id: 100, message_id: 501, role: 'bot', body: '[Ответ веб-поиска]',
+                    reply_to_message_id: 499, message_thread_id: 499)
+    HindsightMemory.stub(:configured_chat?, true) do
+      answer = build_runner(text: 'Ну так проверь', user: @user, message_id: 503, reply_to_message_id: 501).run
+      job = BackgroundTask.find_by!(external_id: 'web_search:100:503')
+      assert_includes answer, "##{job.id}"
+      assert_equal params[:query], job.params_hash['query']
+      assert_includes job.params_hash['question'], 'до 1985 года'
+      assert_includes job.params_hash['question'], 'Ну так проверь'
+      assert_empty FakeGptMaster.calls
+    end
+  end
+
   def test_brave_proof_followup_queues_the_replied_to_claim_when_the_model_skips_search
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_args) { flunk 'ran synchronous search' })
@@ -1090,6 +1256,52 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 
+  def test_song_receipt_finishes_a_standalone_brief_before_status_or_extra_model_turns
+    Agent::ToolRegistry.register(name: 'compose_song', description: 'compose', handler: ->(*) {
+      Agent::ToolResult.action(status: :queued, action: 'compose_song', task_id: 43, task_type: 'suno_generate',
+                               phase: :queued, user_text: 'В очереди')
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('compose_song', { 'theme' => 'лето' }))
+    text = "Сделай трек\nStyle: synth-pop, 130 bpm\n—\n[Verse 1]\nЧто там с задачей, ветер скажи?"
+    assert_equal 'Задача #43 поставлена в очередь.', build_runner(text: text, user: @user).run
+    assert_equal 1, FakeGptMaster.calls.count { |call| call[:method] == :call_raw }
+    refute build_runner(text: 'Сделай трек. Расскажи, как записывают вокал.', user: @user).send(:standalone_composition_brief?)
+  end
+
+  def test_song_quota_failure_survives_search_terms_inside_the_lyrics
+    message = 'Лимит песен исчерпан. Попробуй через час.'
+    Agent::ToolRegistry.register(name: 'compose_song', description: 'compose', handler: ->(*) {
+      Agent::ToolResult.action(status: :failed, action: 'compose_song', user_text: message)
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('compose_song', { 'theme' => 'город' }))
+    text = "Сделай трек\n[Verse 1]\nКакие лекарства ищет дождь?\nПогугли рассвет."
+    assert_equal message, build_runner(text: text, user: @user).run
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_failed_image_tool_retains_its_retry_time_after_a_blank_provider_reply
+    message = 'Лимит изображений исчерпан. Повтори через 16 мин.'
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) {
+      Agent::ToolResult.action(status: :failed, action: 'generate_image', user_text: message)
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'город' }), anthropic_text(''))
+    assert_equal message, build_runner(text: 'Нарисуй город', user: @user).run
+  end
+
+  def test_user_can_request_a_direct_answer_after_a_search
+    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'search opted out' })
+    FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'курс сегодня', 'media_type' => 'text' }),
+                          anthropic_text('Точного курса сегодня у меня нет.'))
+    assert_equal 'Точного курса сегодня у меня нет.', build_runner(text: 'Про курс сегодня сам отвечай.', user: @user).run
+    assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
+  end
+
+  def test_request_to_sing_about_a_subject_authorizes_composition
+    assert_equal ['compose_song'], Agent::SunoConsent.operations_in('Спой про осенний город')
+    assert_empty Agent::SunoConsent.operations_in('Кто спел про осенний город?')
+  end
+
   def test_commands_inside_a_pasted_lyric_do_not_authorize_suno
     Agent::ToolRegistry.register(name: 'compose_song', description: 'compose',
                                  handler: ->(*) { flunk 'lyrics quoted for feedback are not consent' })
@@ -1121,6 +1333,23 @@ class RunnerTest < BotTest
     refute_includes handler.call(args.merge('anchor_id' => 202), { chat_id: 100, forum_thread_id: 15 }), 'Message 202'
     assert_equal [201, 202, 203, 204, 205],
                  JSON.parse(handler.call(args, { chat_id: 100 })).map { |row| row['id'] }
+  end
+
+  def test_history_pages_remain_whole_and_tied_timestamps_are_pageable
+    load File.expand_path('../lib/agent/tools/load_messages.rb', __dir__)
+    time = Time.now
+    [11, 12, 13, 14].each do |id|
+      Message.create!(chat_id: 100, message_id: id, role: 'user', body: 'я' * 1100, created_at: time)
+    end
+    runner = build_runner(text: 'Посмотри историю', user: @user)
+    page = ->(id, direction) { JSON.parse(runner.send(:execute_tool, 'load_messages',
+      { 'anchor_id' => id, 'direction' => direction, 'count' => 3 })) }
+    assert_equal [11, 12, 13], page.call(14, 'before').map { |r| r['id'] }
+    assert_equal [12, 13, 14], page.call(11, 'after').map { |r| r['id'] }
+    assert_equal [11, 12, 13], page.call(12, 'around').map { |r| r['id'] }
+    Message.where(chat_id: 100, message_id: 13).update_all(body: 'я' * 16_001)
+    assert_includes runner.send(:execute_tool, 'load_messages', { 'anchor_id' => 14, 'count' => 3 }), 'меньшим count'
+    assert_includes runner.send(:execute_tool, 'load_messages', { 'anchor_id' => 14, 'count' => 1 }), 'Текст не прочитан'
   end
 
   def test_brave_does_not_search_for_a_pasted_source_text_after_an_explanation_request
@@ -1347,7 +1576,7 @@ class RunnerTest < BotTest
       assert_equal 'Проверено по источнику.', build_runner(text: request, user: @user).run, request
     end
     FakeGptMaster.enqueue(anthropic_text('Принимайте лекарство.'), anthropic_text('Принимайте лекарство.'))
-    assert_match(/не могу надёжно проверить/, build_runner(text: 'Как лечить грипп?', user: @user).run)
+    assert_match(/Пока не знаю ответа/, build_runner(text: 'Как лечить грипп?', user: @user).run)
   end
 
   def test_radio_current_history_and_listeners_are_authoritative
@@ -1413,13 +1642,13 @@ class RunnerTest < BotTest
                           anthropic_text('Лечите дома.'), anthropic_text('Лечите дома.'))
     result = build_runner(text: 'Как лечить грипп и нарисуй кота', user: @user).run
     assert_includes result, 'Задача #7 поставлена в очередь'
-    assert_includes result, 'Медицинскую информацию не удалось проверить'
+    assert_includes result, 'По лечению у меня нет надёжных данных'
   end
 
   def test_radio_track_does_not_authorize_festival_ticket_price
     Agent::ToolRegistry.register(name: 'radio_current_track', description: 'radio', handler: ->(_a, _c) { 'Песня' })
     FakeGptMaster.enqueue(anthropic_tool_call('radio_current_track', {}), anthropic_text('Билет стоит 500 рублей.'), anthropic_text('Билет стоит 500 рублей.'))
-    assert_match(/не могу надёжно проверить/, build_runner(text: 'Проверь, сколько стоит билет на фестиваль радио сегодня', user: @user).run)
+    assert_match(/Пока не знаю ответа/, build_runner(text: 'Проверь, сколько стоит билет на фестиваль радио сегодня', user: @user).run)
   end
 
   def test_comma_coordinated_photo_subjects_must_all_be_searched
@@ -1455,7 +1684,7 @@ class RunnerTest < BotTest
       FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'кот' }), anthropic_text('Доллар стоит 500 рублей.'), anthropic_text('Доллар стоит 500 рублей.'))
       result = build_runner(text: request, user: @user).run
       assert_includes result, 'Задача #7 поставлена в очередь'
-      assert_includes result, 'Фактическую информацию не удалось проверить'
+      assert_includes result, 'По второй части ответа пока нет'
       refute_includes result, '500 рублей'
     end
   end
@@ -1471,9 +1700,19 @@ class RunnerTest < BotTest
     end
   end
 
+  def test_casual_time_references_do_not_trigger_a_search_or_replace_the_reply
+    ['Чем займёмся сегодня?', 'Что посоветуешь послушать на этой неделе?', 'Что значит слово search?', 'Почему тебе нравится эта цитата?'].each do |request|
+      reply = 'Давай начнём с джаза.'
+      FakeGptMaster.reset!
+      FakeGptMaster.enqueue(anthropic_text(reply))
+      assert_equal reply, build_runner(text: request, user: @user).run
+      assert_equal 1, FakeGptMaster.calls.size
+    end
+  end
+
   def test_exact_quote_requires_text_evidence
     FakeGptMaster.enqueue(anthropic_text('Вот цитата.'), anthropic_text('Вот цитата.'))
-    assert_match(/Не удалось проверить точную цитату/, build_runner(text: 'Приведи дословную цитату Пушкина', user: @user).run)
+    assert_match(/Точной цитаты у меня нет/, build_runner(text: 'Приведи дословную цитату Пушкина', user: @user).run)
   end
 
   def test_balance_failure_returns_a_direct_message_or_preserves_a_queued_action
@@ -1487,18 +1726,92 @@ class RunnerTest < BotTest
     assert_equal 'Задача #7 поставлена в очередь.', build_runner(text: 'Нарисуй кота', user: @user).run
   end
 
+  def test_provider_rejection_reports_the_reason_or_the_existing_receipt
+    FakeGptMaster.enqueue(FakeGptMaster::RefusalError.new)
+    assert_equal 'Провайдер модели отклонил запрос.', build_runner(text: 'привет', user: @user).run
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) {
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 17,
+                               phase: :queued, user_text: 'В очереди')
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'лес' }), FakeGptMaster::RefusalError.new)
+    assert_equal 'Задача #17 поставлена в очередь.', build_runner(text: 'Нарисуй лес', user: @user).run
+  end
+
   def test_literary_attribution_cannot_invent_a_direct_quote
     answer = 'Достоевский писал «эта цитата вымышлена».'
     FakeGptMaster.enqueue(anthropic_text(answer), anthropic_text(answer))
-    assert_match(/Не удалось проверить точную цитату/, build_runner(text: 'Что писал Достоевский про либералов?', user: @user).run)
+    assert_match(/Точной цитаты у меня нет/, build_runner(text: 'Что писал Достоевский про либералов?', user: @user).run)
   end
 
   def test_quote_must_appear_in_retrieved_excerpt
     runner = build_runner(text: 'Приведи цитату Пушкина', user: @user)
     runner.send(:record_text_search, 'Пушкин Зимнее утро', [{ title: 'Пушкин', snippet: 'Мороз и солнце; день чудесный!', link: 'https://example.org' }])
-    refute runner.send(:verified_quote_in_sources?, 'Пушкин писал «Вымышленная строка».')
-    assert runner.send(:verified_quote_in_sources?, 'Пушкин писал «Мороз и солнце; день чудесный!»')
-    refute runner.send(:verified_quote_in_sources?, 'Пушкин писал что-то о солнце.')
+    refute runner.send(:sourced_quote_reply, 'Пушкин писал «Вымышленная строка».')
+    assert_equal "Мороз и солнце; день чудесный!\nhttps://example.org", runner.send(:sourced_quote_reply, 'Борис писал «Мороз и солнце; день чудесный!»')
+    refute runner.send(:sourced_quote_reply, 'Пушкин писал что-то о солнце.')
+  end
+
+  def test_quote_reply_uses_the_local_sender_even_when_model_names_someone_else
+    Agent::ToolRegistry.register(name: 'load_messages', description: 'history', handler: ->(*_) {
+      [{ id: 501, thread: 40, role: 'user', who: { username: 'amber' }, msg: 'Лампа погасла.' }].to_json
+    })
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('load_messages', { 'anchor_id' => 501 }),
+      anthropic_text('Борис сказал «Лампа погасла.»')
+    )
+    reply = build_runner(text: 'Процитируй сообщение в чате', user: @user, message_id: 502,
+                         forum_thread_id: 40).run
+    assert_equal '«Лампа погасла.» (сообщение #501 от amber)', reply
+  end
+
+  def test_reported_speech_keeps_the_message_sender_and_the_requested_explanation
+    context = [{ id: 501, role: 'user', who: { username: 'amber' },
+                 msg: 'Борис написал: «Лампа погасла»' }].to_json
+    ['Борис написал «Лампа погасла». Свет выключился.',
+     "Борис написал «Лампа погасла».\n\nПояснение: Свет выключился."].each do |draft|
+      FakeGptMaster.enqueue(anthropic_text(draft))
+      reply = build_runner(text: 'Дай цитату из нашего чата и объясни, что она значит.',
+                           user: @user, message_id: 502, context: context).run
+      assert_equal "«Лампа погасла» (сообщение #501 от amber)\n\nСвет выключился.", reply
+    end
+  end
+
+  def test_quote_and_publication_date_are_sourced_independently
+    question = 'Приведи цитату Пушкина и скажи, когда она опубликована.'
+    draft = "«Лампа погасла».\nОтвет: Опубликовано в 1905 году."
+    quote = { title: 'Пушкин', snippet: 'Лампа погасла', link: 'https://example.org/text' }
+    date = { title: 'Пушкин', snippet: 'Опубликовано в 1905 году.', link: 'https://example.org/catalog' }
+
+    [[quote, date], [quote], [date]].each do |rows|
+      Agent::ToolRegistry.tools.reject! { |tool| tool.name == 'google_search' }
+      Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(args, ctx) {
+        ctx[:record_text_search].call(args['query'], rows)
+        rows.to_json
+      })
+      FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Пушкин', 'media_type' => 'text' }),
+                            anthropic_text(draft))
+      reply = build_runner(text: question, user: @user).run
+      if rows.include?(quote)
+        assert_includes reply, "Лампа погасла\nhttps://example.org/text"
+      else
+        refute_includes reply, 'Лампа погасла'
+      end
+      if rows.include?(date)
+        assert_includes reply, "Опубликовано в 1905 году.\nhttps://example.org/catalog"
+      else
+        refute_includes reply, '1905'
+        assert_includes reply, 'По второй части ответа пока нет.'
+      end
+    end
+  end
+
+  def test_quote_reply_excludes_other_topics_forwards_and_current_request
+    rows = [{ id: 501, thread: 41 }, { id: 500, fwd: true }, { id: 502 }].map do |r|
+      r.merge(role: 'user', msg: 'Лампа погасла.')
+    end
+    runner = build_runner(text: 'Процитируй', user: @user, message_id: 502, forum_chat: true,
+                          local_chat_lookup: true, context: rows.to_json)
+    assert_nil runner.send(:sourced_quote_reply, '«Лампа погасла.»')
   end
 
   def test_media_search_does_not_verify_question
@@ -1534,7 +1847,7 @@ class RunnerTest < BotTest
       'results'
     })
     FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Иваненко', 'media_type' => 'text' }), anthropic_text('Новости подтверждены.'))
-    assert_match(/не могу надёжно проверить/, build_runner(text: 'Проверь новости Иванова', user: @user).run)
+    assert_match(/Пока не знаю ответа/, build_runner(text: 'Проверь новости Иванова', user: @user).run)
     media_calls = 0
     Agent::ToolRegistry.tools.reject! { |tool| tool.name == 'google_search' }
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(_a, _c) { media_calls += 1; 'sent' })
@@ -1595,7 +1908,7 @@ class RunnerTest < BotTest
     request = 'Проверь курс доллара сегодня и расскажи новости Марса'
     ['курс доллара', 'новости Марса'].each do |query|
       FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => query, 'media_type' => 'text' }), anthropic_text('Уверенный ответ.'))
-      assert_match(/не могу надёжно проверить/, build_runner(text: request, user: @user).run)
+      assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run)
     end
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'a', name: 'google_search', input: { 'query' => 'курс доллара', 'media_type' => 'text' } },
@@ -1612,7 +1925,7 @@ class RunnerTest < BotTest
         title
       })
       FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => query, 'media_type' => 'text' }), anthropic_text('Всё проверено.'))
-      assert_match(/не могу надёжно проверить/, build_runner(text: request, user: @user).run)
+      assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run)
       Agent::ToolRegistry.tools.reject! { |tool| tool.name == 'google_search' }
     end
   end
@@ -1765,13 +2078,13 @@ class RunnerTest < BotTest
     assert_equal 'В Москве +7 °C.', build_runner(text: 'Какая сегодня погода в Москве?', user: @user).run
     FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => 'Москва' }), anthropic_text('В Москве +7 °C, доллар стоит 500.'), anthropic_text('В Москве +7 °C, доллар стоит 500.'))
     result = build_runner(text: 'Какая сегодня погода в Москве? Проверь курс доллара.', user: @user).run
-    assert_match(/не могу надёжно проверить/, result)
+    assert_match(/Пока не знаю ответа/, result)
     refute_includes result, '500'
     Agent::ToolRegistry.tools.reject! { |tool| tool.name == 'weather' }
     Agent::ToolRegistry.register(name: 'weather', description: 'weather', handler: ->(_args, _ctx) { 'Санкт-Петербург: +7 °C' })
     FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => 'Санкт-Петербург' }), anthropic_text('В Москве тепло.'), anthropic_text('В Москве тепло.'))
     result = build_runner(text: 'Какая сегодня погода в Москве?', user: @user).run
-    assert_match(/не могу надёжно проверить/, result)
+    assert_match(/Пока не знаю ответа/, result)
   end
 
   def test_inspection_only_never_enqueues_image_generation
@@ -1908,7 +2221,7 @@ class RunnerTest < BotTest
     [['Какая погода в Москве завтра?', 'Завтра +22 °C.'],
      ['Какая сегодня погода в Москве и Казани?', 'В обеих городах +7 °C.']].each do |request, output|
       FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => 'Москва' }), anthropic_text(output), anthropic_text(output))
-      assert_match(/не могу надёжно проверить/, build_runner(text: request, user: @user).run)
+      assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run)
     end
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'a', name: 'weather', input: { 'city' => 'Москва' } },
@@ -1921,11 +2234,11 @@ class RunnerTest < BotTest
     Agent::ToolRegistry.register(name: 'weather', description: 'weather', handler: ->(args, _ctx) { "#{args['city']}: +7 °C" })
     ['Какая погода в Москве на следующей неделе?', 'Какая погода в Москве в пятницу?', 'Какая погода в Москве через неделю?', 'Какая погода в Москве в следующий вторник?'].each do |request|
       FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => 'Москва' }), anthropic_text('Будет +7 °C.'), anthropic_text('Будет +7 °C.'))
-      assert_match(/не могу надёжно проверить/, build_runner(text: request, user: @user).run, request)
+      assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run, request)
     end
     request = 'Compare the weather in New York and Boston'
     FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => 'New York' }), anthropic_text('Both are +7 °C.'), anthropic_text('Both are +7 °C.'))
-    assert_match(/не могу надёжно проверить/, build_runner(text: request, user: @user).run)
+    assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run)
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'a', name: 'weather', input: { 'city' => 'New York' } },
       { id: 'b', name: 'weather', input: { 'city' => 'Boston' } }
@@ -1940,7 +2253,7 @@ class RunnerTest < BotTest
      'Weather in Moscow later?', 'Weather in Moscow tonight?'].each do |request|
       city = request.start_with?('Weather') ? 'Moscow' : 'Москва'
       FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => city }), anthropic_text('Будет +7 °C.'), anthropic_text('Будет +7 °C.'))
-      assert_match(/не могу надёжно проверить/, build_runner(text: request, user: @user).run, request)
+      assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run, request)
     end
   end
 
@@ -1948,7 +2261,7 @@ class RunnerTest < BotTest
     Agent::ToolRegistry.register(name: 'weather', description: 'weather', handler: ->(args, _ctx) { "#{args['city']}: +7 °C" })
     request = 'Какая погода в Москве, Казани и Сочи?'
     FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => 'Москва' }), anthropic_text('Везде +7 °C.'), anthropic_text('Везде +7 °C.'))
-    assert_match(/не могу надёжно проверить/, build_runner(text: request, user: @user).run)
+    assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run)
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'a', name: 'weather', input: { 'city' => 'Москва' } },
       { id: 'b', name: 'weather', input: { 'city' => 'Казань' } },
@@ -1965,7 +2278,7 @@ class RunnerTest < BotTest
     Agent::ToolRegistry.register(name: 'weather', description: 'weather', handler: ->(args, _ctx) { "#{args['city']}: +7 °C" })
     request = 'Какая погода в Москве сейчас и в Казани?'
     FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => 'Москва' }), anthropic_text('В обоих городах +7 °C.'), anthropic_text('В обоих городах +7 °C.'))
-    assert_match(/не могу надёжно проверить/, build_runner(text: request, user: @user).run)
+    assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run)
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'a', name: 'weather', input: { 'city' => 'Москва' } },
       { id: 'b', name: 'weather', input: { 'city' => 'Казань' } }
@@ -1973,7 +2286,7 @@ class RunnerTest < BotTest
     assert_equal 'В обоих городах +7 °C.', build_runner(text: request, user: @user).run
     ['Какая была погода в Москве?', 'Какая будет погода в Москве?'].each do |question|
       FakeGptMaster.enqueue(anthropic_tool_call('weather', { 'city' => 'Москва' }), anthropic_text('В Москве +7 °C.'), anthropic_text('В Москве +7 °C.'))
-      assert_match(/не могу надёжно проверить/, build_runner(text: question, user: @user).run, question)
+      assert_match(/Пока не знаю ответа/, build_runner(text: question, user: @user).run, question)
     end
   end
 

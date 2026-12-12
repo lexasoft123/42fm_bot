@@ -1100,6 +1100,13 @@ class HandlerAdapterIntegrationTest < BotTest
     assert_equal 'moderation', BackgroundTask.find(task.id).result_hash['failure_reason']
   end
 
+  def test_composer_explanation_in_russian_is_not_an_image_prompt
+    task = fresh_task
+    FakeGptMaster.response = 'Не могу подготовить этот промпт дословно.'
+    assert_equal :failed, ImageGenTaskHandler.new.call(task, @bot)
+    assert_empty @fake_adapter.submit_calls
+  end
+
   def test_explicitly_requested_literal_refusal_words_can_be_visible_signage
     request = 'Нарисуй табличку «I can’t help» на стойке'
     task = fresh_task(request: request, prompt_context: '[]')

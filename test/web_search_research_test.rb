@@ -56,7 +56,7 @@ class WebSearchResearchTest < Minitest::Test
       pages: { URL => PAGE, other => 'Ещё одна открытая страница.' },
       model: { claims: [claim('Пушкин родился 6 июня 1799 года.')], partial: false }
     )
-    assert_equal "Выдержки из источников\nПушкин родился 6 июня 1799 года. [1]\n\nИсточники\n[1] #{URL}", output
+    assert_equal "Пушкин родился 6 июня 1799 года. [1]\n\nИсточники\n[1] #{URL}", output
     assert_equal [URL], @opens.map(&:first)
     assert_operator @opens.first.last, :<=, @deadline - WebSearch::Research::MIN_MODEL_TIME
     assert_equal 1, @requests.size
@@ -112,6 +112,15 @@ class WebSearchResearchTest < Minitest::Test
                             .fetch('sources').map { |source| source['id'] }
   end
 
+  def test_model_timeout_retry_can_use_another_page_in_the_existing_results
+    other = 'https://example.com/archive'
+    output = answer(queries: [search_result(URL, other)], pages: { URL => 'История архива.', other => PAGE },
+                    model: [GptMaster::CallOutcome.new(status: :timeout),
+                            { claims: [claim('Пушкин родился 6 июня 1799 года.', source_id: 2)], partial: false }])
+    assert_includes output, 'Пушкин родился 6 июня 1799 года. [2]'
+    assert_equal 1, @requests.size
+  end
+
   def test_keeps_the_first_partial_extract_if_the_second_model_call_fails
     other = 'https://example.com/other'
     output = answer(
@@ -122,7 +131,7 @@ class WebSearchResearchTest < Minitest::Test
       ]
     )
     assert_includes output, 'Пушкин родился 6 июня 1799 года. [1]'
-    assert_includes output, WebSearch::Research::PARTIAL
+    refute_match(/подтвердить/i, output)
     assert_includes output, "[1] #{URL}"
     refute_includes output, other
     assert_equal 2, @model_calls.size
@@ -157,7 +166,7 @@ class WebSearchResearchTest < Minitest::Test
       }
     )
     assert_includes output, 'Пушкин родился 6 июня 1799 года. [1]'
-    assert_includes output, WebSearch::Research::PARTIAL
+    refute_match(/подтвердить/i, output)
     %w[смерти Москву точное июля 1800].each { |bad| refute_includes output, bad }
 
     @requests.clear
@@ -166,7 +175,7 @@ class WebSearchResearchTest < Minitest::Test
       question: 'Александр Пушкин дата рождения',
       model: { claims: [claim('Произвольная ссылка https://other.example/unsafe')], partial: false }
     )
-    assert_includes output, WebSearch::Research::UNVERIFIED
+    assert_match(/\AРезультаты поиска\n/, output)
     refute_includes output, 'other.example'
   end
 
@@ -179,7 +188,7 @@ class WebSearchResearchTest < Minitest::Test
                               excerpt: 'Летопись сообщает: «Весна пришла рано».')], partial: true }
     )
     assert_includes output, '«Весна пришла рано». [1]'
-    assert_includes output, WebSearch::Research::PARTIAL
+    refute_match(/подтвердить/i, output)
   end
 
   def test_valid_same_year_excerpt_cannot_back_a_relation_or_subject_swap
@@ -196,9 +205,8 @@ class WebSearchResearchTest < Minitest::Test
         partial: false
       }
     )
-    assert_includes output, 'Выдержки из источников'
     assert_includes output, 'Пушкин родился в 1799 году. [1]'
-    assert_includes output, WebSearch::Research::PARTIAL
+    refute_match(/подтвердить/i, output)
     refute_includes output, 'стал президентом'
     refute_includes output, 'Вашингтон родился'
   end
@@ -215,7 +223,7 @@ class WebSearchResearchTest < Minitest::Test
         partial: false
       }
     )
-    assert_includes output, WebSearch::Research::UNVERIFIED
+    assert_match(/\AРезультаты поиска\n/, output)
     refute_includes output, 'ушкин родился'
   end
 
@@ -237,7 +245,7 @@ class WebSearchResearchTest < Minitest::Test
       queries: [search_result(URL)], pages: { URL => PAGE },
       model: GptMaster::CallOutcome.new(status: :transport_error)
     )
-    assert_includes out, WebSearch::Research::UNVERIFIED
+    assert_match(/\AРезультаты поиска\n/, out)
     assert_includes out, "[1] #{URL} api title"
     refute_includes out, PAGE
   end
@@ -299,7 +307,7 @@ class WebSearchResearchTest < Minitest::Test
     out = answer(queries: [search_result(URL), search_result(URL)], pages: { URL => nil })
 
     assert_includes out, WebSearch::Research::NO_READABLE_PAGES
-    assert_includes out, 'Результаты поиска (не проверены)'
+    assert_includes out, 'Результаты поиска'
     assert_includes out, "[1] #{URL}"
     assert_empty @model_calls
   end
@@ -311,7 +319,7 @@ class WebSearchResearchTest < Minitest::Test
                   model: { claims: [claim('100 рублей', excerpt: page)], partial: false })
 
     assert_includes text, page
-    assert_includes text, WebSearch::Research::PARTIAL
+    refute_match(/подтвердить/i, text)
   end
 
   def test_historical_price_keeps_its_date_when_the_evidence_passage_starts_mid_sentence
@@ -324,6 +332,6 @@ class WebSearchResearchTest < Minitest::Test
                   model: { claims: [claim(price, excerpt: price)], partial: false })
 
     assert_includes text, historic
-    assert_includes text, WebSearch::Research::PARTIAL
+    refute_match(/подтвердить/i, text)
   end
 end

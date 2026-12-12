@@ -447,6 +447,32 @@ class RunnerImageInjectionTest < BotTest
     )
   end
 
+  def test_question_about_delivered_image_recovers_only_the_replied_pixels
+    inspected = []
+    Agent::ToolRegistry.register(name: 'view_image', description: 'view', handler: ->(args, ctx) {
+      inspected << [args['message_id'], ctx[:chat_id], ctx[:forum_thread_id]]
+      Agent::ToolResult.image(user_text: 'ok', image: IMG)
+    })
+    Agent::ToolRegistry.register(name: 'task_status', description: 'status', handler: ->(*) { flunk 'no status lookup' })
+    ViFakeGptMaster.enqueue(openai_tool_calls([{ id: 'mistake', name: 'task_status' }]), openai_text('На фото нет лодки.'))
+    HindsightMemory.stub(:configured_chat?, true) do
+      answer = build_runner(text: 'А где лодка?', user: @user, photo_source_present: true,
+        photo_source_message_id: 45, reply_to_message_id: 45, forum_chat: true, forum_thread_id: 11).run
+      assert_equal 'На фото нет лодки.', answer
+    end
+    assert_equal [[45, 100, 11]], inspected
+    assert_equal 'agent_vision', ViFakeGptMaster.calls.first[:setting]
+  end
+
+  def test_inspection_without_pixels_reports_the_problem_without_guessing
+    HindsightMemory.stub(:configured_chat?, true) do
+      answer = build_runner(text: 'Кого тут нет на картинке?', user: @user, photo_source_present: true,
+        photo_source_message_id: 45, reply_to_message_id: 45).run
+      assert_includes answer, 'Не удалось рассмотреть'
+      assert_empty ViFakeGptMaster.calls
+    end
+  end
+
   # --- can_view_image ctx flag ---
 
   def captured_ctx_flag

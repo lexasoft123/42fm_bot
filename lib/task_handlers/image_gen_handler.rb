@@ -221,8 +221,8 @@ class ImageGenTaskHandler
   BARE_DRAW_REQUEST = /\A\s*(?:нарисуй(?:те)?|рисуй(?:те)?|draw|illustrate)(?:\s+(?:это|вот это|это вс[её]|this|it))?[.!?]*\s*\z/i
   STOCK_REFUSAL = /
     \A\s*(?:(?:I(?:['’]m|\s+am)\s+sorry|Sorry|извини(?:те)?|к\s+сожалению),?\s+)?
-    (?:I\s+(?:cannot|can['’]t|won['’]t)\s+(?:help|assist|comply|create)|
-      (?:я\s+)?не\s+могу\s+(?:помочь|выполнить|создать|сделать))(?![[:alpha:]])
+    (?:I\s+(?:cannot|can['’]t|won['’]t)\s+(?:help|assist|comply|create|prepare|generate)|
+      (?:я\s+)?не\s+могу\s+(?:помочь|выполнить|создать|сделать|подготовить|сгенерировать))(?![[:alpha:]])
   /ix
   OPERATIONAL_TEXT = /(?:\#\s*\d+|\btask\s*\#?\s*\d+|задач[аиуы]?\s*\#?\s*\d+|поставлен[аоы]?\s+в\s+очередь|статус\s+(?:очереди|доставки)|queued\s+for\s+(?:generation|delivery))/i
   COUNT_VALUES = {

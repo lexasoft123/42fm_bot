@@ -6,21 +6,13 @@ class FailureNoticeHandler
 
   def call(task, api)
     p = task.params_hash
-    text = if p['event_type'] || p['failure_stage'] || p['failure_reason']
-      ImageFailureNotice.render(
-        event_type: p['event_type'] || 'image_failed',
-        parent_task_id: p['parent_task_id'] || task.parent_task_id,
-        stage: p['failure_stage'],
-        reason: p['failure_reason']
-      )
-    else
-      p['text'].to_s
-    end
     forum_thread_id = p['forum_thread_id']
     receipt = p['delivery_receipt']
 
     unless receipt.is_a?(Hash)
-      send_params = { chat_id: task.chat_id, text: text }
+      text = delivery_text(task, p)
+      send_params = { chat_id: task.chat_id, text: text }.merge(reply_options(p)).merge(delivery_format(text, p))
+      text = send_params[:text]
       send_params[:message_thread_id] = forum_thread_id if forum_thread_id
       response = begin
         api.sendMessage(**send_params)
@@ -31,6 +23,7 @@ class FailureNoticeHandler
       raise DeliveryError, 'Telegram did not acknowledge failure notice' unless valid_message_id?(receipt['message_id'])
 
       p['delivery_receipt'] = receipt
+      p['sent_text'] = text if task.task_type == 'hindsight_memory'
       ActiveRecord::Base.connection_pool.with_connection do
         task.update!(params: p.to_json, lifecycle_phase: 'persisting_delivery',
                      delivery_status: 'delivered')
@@ -39,8 +32,9 @@ class FailureNoticeHandler
 
     persisted = Message.find_by(chat_id: task.chat_id, role: 'bot',
                                 message_id: receipt['message_id']) ||
-      Message.persist_bot_reply(chat_id: task.chat_id, body: text,
+      Message.persist_bot_reply(chat_id: task.chat_id, body: p['sent_text'] || delivery_text(task, p),
                                 response: { 'result' => receipt },
+                                reply_to: reply_options(p).dig(:reply_parameters, :message_id),
                                 message_thread_id: forum_thread_id)
     raise DeliveryError, 'failure notice receipt was not persisted' unless persisted
 
@@ -77,6 +71,27 @@ class FailureNoticeHandler
   end
 
   private
+
+  def delivery_format(_text, _params)
+    {}
+  end
+
+  def reply_options(_params)
+    {}
+  end
+
+  def delivery_text(task, p)
+    if p['event_type'] || p['failure_stage'] || p['failure_reason']
+      ImageFailureNotice.render(
+        event_type: p['event_type'] || 'image_failed',
+        parent_task_id: p['parent_task_id'] || task.parent_task_id,
+        stage: p['failure_stage'],
+        reason: p['failure_reason']
+      )
+    else
+      p['text'].to_s
+    end
+  end
 
   def valid_message_id?(message_id)
     message_id.is_a?(Integer) && message_id.positive?

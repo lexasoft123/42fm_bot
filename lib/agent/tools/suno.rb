@@ -1,4 +1,6 @@
 require 'json'
+require 'digest'
+require_relative 'task_status'
 require_relative '_suno_language_rule'
 require_relative '../../pending_audio_request'
 
@@ -9,6 +11,18 @@ module SunoSongBrief
     /\A(?:х[еэ]ви[ -]*метал{1,2}|heavy[ -]+metal)\z/i => 'heavy metal',
     /\A(?:пау[еэ]р[ -]*метал{1,2}|power[ -]+metal)\z/i => 'power metal'
   }.freeze
+
+  def request_key(ctx, brief, revision_key)
+    return "revision:#{revision_key}" if revision_key
+    id = ctx[:message_id]
+    return unless ctx[:user_initiated] && id.is_a?(Integer) && id.positive?
+
+    "#{id}:#{Digest::SHA256.hexdigest(JSON.generate(brief.sort))}"
+  end
+
+  def existing_receipt(task)
+    Agent::TaskStatus.action_result(status: 'ok', found: true, tasks: [Agent::TaskStatus.serialize(task)])
+  end
 
   def genre_correction(request)
     match = request.match(/(?:это|получилось|звучит)\s+не\s+(?<wanted>[^,.;!?]{2,40}),\s*а\s+(?:(?:какой-то|скорее)\s+)?(?<unwanted>[^,.;!?\n]{2,40})/i)
@@ -28,9 +42,10 @@ module SunoSongBrief
     return '[]' unless rows.is_a?(Array)
 
     thread_id = ctx[:forum_thread_id]
+    scoped_topic = ctx[:forum_chat] || !thread_id.nil?
     message_id = ctx[:message_id].to_i
     rows = rows.select do |row|
-      row.is_a?(Hash) && (!thread_id || row['thread'] == thread_id) &&
+      row.is_a?(Hash) && (!scoped_topic || row['thread'] == thread_id) &&
         (!message_id.positive? || row['id'].to_i <= message_id)
     end
     reply = rows.find { |row| row['id'] == ctx[:reply_to_message_id] } if ctx[:reply_to_message_id]
@@ -46,7 +61,8 @@ module SunoSongBrief
 
   def source_lyrics(ctx, message_id)
     scope = Message.where(chat_id: ctx[:chat_id], role: 'bot')
-    scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_thread_id]
+    scoped_topic = ctx[:forum_chat] || !ctx[:forum_thread_id].nil?
+    scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if scoped_topic
     source = scope.find_by(message_id: message_id)
     return unless source
 
@@ -56,7 +72,12 @@ module SunoSongBrief
 
     task = BackgroundTask.find_by(chat_id: ctx[:chat_id], external_id: external_id,
                                   task_type: 'suno_generate', status: 'done')
-    task&.params_hash&.fetch('lyrics', nil).presence
+    return unless task
+
+    params = task.params_hash
+    return if scoped_topic && params['forum_thread_id'] != ctx[:forum_thread_id]
+
+    params['lyrics'].presence
   end
 end
 
@@ -82,13 +103,13 @@ Agent::ToolRegistry.register(
     model, model_error = SunoToolModel.resolve(args['model'])
     next model_error if model_error
 
-    role = ctx[:user]&.role
-    if RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
-      reply = RateLimiter.reply(ctx[:chat_id], 'suno', role: role)
-      next Agent::ToolResult.action(status: :failed, action: 'compose_song',
-        user_text: "#{reply} Повтори полный запрос на песню, когда освободится лимит.")
+    revision = ctx[:song_revision]
+    revision_key = revision && (revision[:offer_id] || ctx[:message_id])
+    if revision_key && (previous = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_generate')
+                          .where("CASE WHEN json_valid(params) THEN json_extract(params, '$.revision_key') END = ?", revision_key).first)
+      next SunoSongBrief.existing_receipt(previous)
     end
-    request = ctx[:request_text].to_s
+    request = revision ? revision.fetch(:request) : ctx[:request_text].to_s
     genre = args['genre'].to_s.presence || 'рок'
     negative_tags = args['negative_tags'].to_s
     if (correction = SunoSongBrief.genre_correction(request))
@@ -98,8 +119,8 @@ Agent::ToolRegistry.register(
       end
       negative_tags = (tags + [unwanted_genre]).uniq.join(', ')
     end
-    instrumental = args['instrumental'] == true
-    revision_feedback = args['revision_feedback'].to_s.presence
+    instrumental = !revision && args['instrumental'] == true
+    revision_feedback = args['revision_feedback'].to_s.presence unless revision
     revision_source_id = args['revision_source_message_id'] || ctx[:reply_to_message_id]
     prior_lyrics = SunoSongBrief.source_lyrics(ctx, revision_source_id) if revision_feedback && revision_source_id
     if revision_feedback && !prior_lyrics
@@ -107,30 +128,40 @@ Agent::ToolRegistry.register(
         user_text: 'Не нашёл исходный текст для правки. Ответь на нужную песню или её текст.')
     end
     title = args['title'].to_s.presence || 'Песня от 42FM'
-    PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
-    task = BackgroundTask.enqueue_agent_media!(ctx,
-      task_type: 'suno_generate',
-      max_attempts: 60,
-      params: { negative_tags: negative_tags,
-                title: title,
-                lyrics: instrumental || revision_feedback ? nil : args['lyrics'].to_s.presence,
-                chorus: instrumental ? nil : args['chorus'].to_s.presence,
-                topic: args['theme'].to_s.strip.presence,
-                request: request.presence,
-                music_requirements: args['music_requirements'].to_s.presence,
-                instrumental: instrumental,
-                prior_lyrics: prior_lyrics,
-                revision_feedback: revision_feedback,
-                prompt_context: SunoSongBrief.context_snapshot(ctx),
-                artist: args['artist'].to_s,
-                genre: genre,
-                with_cover_art: args['with_cover_art'] == true,
-                # Exact allowed enum value (validated above), stored per task so
-                # resubmits use the same model.
-                model: model,
-                forum_thread_id: ctx[:forum_thread_id],
-                user_uid: ctx[:user]&.uid }
-    )
+    brief = {
+      negative_tags: negative_tags,
+      title: title,
+      lyrics: revision ? revision.fetch(:lyrics) : (args['lyrics'].to_s.presence unless instrumental || revision_feedback),
+      chorus: instrumental ? nil : args['chorus'].to_s.presence,
+      topic: args['theme'].to_s.strip.presence,
+      request: request.presence,
+      music_requirements: args['music_requirements'].to_s.presence,
+      instrumental: instrumental,
+      revision_key: revision_key, prior_lyrics: prior_lyrics,
+      revision_feedback: revision_feedback,
+      artist: args['artist'].to_s,
+      genre: genre,
+      with_cover_art: args['with_cover_art'] == true,
+      # Exact allowed enum value (validated above), stored per task so
+      # resubmits use the same model.
+      model: model,
+    }
+    key = SunoSongBrief.request_key(ctx, brief, revision_key)
+    if key && (previous = BackgroundTask.find_by(chat_id: ctx[:chat_id], song_request_key: key))
+      next SunoSongBrief.existing_receipt(previous)
+    end
+    role = ctx[:user]&.role
+    if RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
+      reply = RateLimiter.reply(ctx[:chat_id], 'suno', role: role)
+      next Agent::ToolResult.action(status: :failed, action: 'compose_song',
+        user_text: "#{reply} Повтори полный запрос на песню, когда освободится лимит.")
+    end
+    PendingAudioRequest.clear_for(ctx)
+    task = BackgroundTask.enqueue_agent_media!(ctx, task_type: 'suno_generate', max_attempts: 60,
+      song_request_key: key, params: brief.merge(prompt_context: SunoSongBrief.context_snapshot(ctx),
+        forum_thread_id: ctx[:forum_thread_id], user_uid: ctx[:user]&.uid))
+    next SunoSongBrief.existing_receipt(task) if key && !task.previously_new_record?
+
     suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
     Agent::ToolResult.action(
       status: :queued, action: 'compose_song', task_id: task.id, task_type: task.task_type,
