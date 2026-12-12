@@ -10,6 +10,7 @@ class MessageSender
   attr_reader :answers
   attr_reader :logger
   attr_reader :delivery_error
+  attr_reader :preview_receipt
   attr_reader :delivered_text
 
   def initialize(options)
@@ -74,6 +75,14 @@ class MessageSender
     begin
       edit_final_reply(sent_id)
       @delivered_text = text
+    rescue TelegramRichClient::Uneditable => e
+      replacement = try_rich_send(text, recover_formatting: true)
+      if replacement.is_a?(Integer)
+        @preview_receipt = [sent_id, @delivered_text]
+        @delivered_text = text
+        return replacement
+      end
+      @delivery_error ||= e
     rescue TelegramRichClient::Error => e
       @delivery_error = e
     end
@@ -124,13 +133,15 @@ class MessageSender
   # avoid a duplicate), or nil (rejected/not-sent → caller falls back to
   # classic). `text` is sent RAW: Rich Markdown natively handles **bold**,
   # tables and snake_case, so sanitize_markdown (a legacy workaround) is skipped.
-  def try_rich_send(markdown = text)
-    result = rich_client.send_rich(
-      chat_id: chat.id,
-      markdown: markdown,
-      message_thread_id: @message_thread_id,
-      reply_to_message_id: @reply_to_message_id
-    )
+  def try_rich_send(markdown = text, recover_formatting: false)
+    target = { chat_id: chat.id, message_thread_id: @message_thread_id, reply_to_message_id: @reply_to_message_id }
+    result = begin
+      rich_client.send_rich(**target, markdown: markdown)
+    rescue TelegramRichClient::FormattingRejected
+      raise unless recover_formatting
+
+      rich_client.send_literal(**target, text: markdown)
+    end
     id = result.is_a?(Hash) ? result['message_id'] : nil
     logger.debug "#{self.class.name}#send: rich=ok id=#{id} to #{chat.title}"
     id.is_a?(Integer) ? id : :sent   # ok:true but no id → delivered; don't re-send
@@ -150,9 +161,15 @@ class MessageSender
 
   def edit_final_reply(message_id)
     edit_reply(message_id, text)
-  rescue TelegramRichClient::Ambiguous
-    # Repeating the same edit is safe even if Telegram accepted it already.
-    edit_reply(message_id, text)
+  rescue TelegramRichClient::FormattingRejected
+    rich_client.edit_literal(chat_id: chat.id, message_id: message_id, text: text)
+  rescue TelegramRichClient::Ambiguous => uncertain
+    # Only a confirmed identical edit resolves the first uncertain result.
+    begin
+      edit_reply(message_id, text)
+    rescue TelegramRichClient::Error
+      raise uncertain
+    end
   end
 
   def rich_client

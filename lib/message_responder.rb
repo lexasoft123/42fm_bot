@@ -4,6 +4,7 @@ require 'fileutils'
 require 'unicode_utils'
 
 require './lib/message_sender'
+require_relative 'telegram_reply_receipts'
 require './lib/telegram_file'
 require './lib/reply_master'
 require './lib/gogolmogol'
@@ -82,6 +83,7 @@ class MessageResponder
   end
 
   def respond
+    return if !message.edit_date && TelegramReplyReceipts.pending?(@chat_id, message.message_id)
     already_saved = previously_saved?
     save_message unless already_saved
 
@@ -262,9 +264,13 @@ class MessageResponder
       sent_id = frames ? sender.send_animated(progress, frames) : sender.send
       if sent_id
         body = frames ? (sender.delivered_text || result.payload) : result.payload
-        ActiveRecord::Base.connection_pool.with_connection do
-          Message.create(role: 'bot', chat_id: @chat_id, body: body, message_id: sent_id,
-                         reply_to_message_id: result.meta[:reply_to_message_id], message_thread_id: @message.message_thread_id)
+        attrs = { chat_id: @chat_id, reply_to_message_id: result.meta[:reply_to_message_id],
+                  message_thread_id: @message.message_thread_id, role: 'bot' }
+        if frames && sender.preview_receipt
+          receipts = [sender.preview_receipt, [sent_id, body]].map { |id, content| attrs.merge(message_id: id, body: content) }
+          TelegramReplyReceipts.record(@chat_id, message.message_id, receipts)
+        else
+          ActiveRecord::Base.connection_pool.with_connection { Message.create(**attrs, message_id: sent_id, body: body) }
         end
       end
       raise sender.delivery_error if sender.delivery_error

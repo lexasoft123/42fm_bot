@@ -99,6 +99,58 @@ class MessageSenderRichTest < Minitest::Test
     assert_empty sent_messages
   end
 
+  def test_final_formatting_failure_recovers_on_the_original_message_without_exposing_spoilers
+    requests = []
+    rich = TelegramRichClient.new(token: 'T', http_post: lambda do |url, json|
+      method = url.split('/').last
+      payload = JSON.parse(json)
+      requests << [method, payload]
+      if method == 'editMessageText' && payload.fetch('rich_message').key?('markdown')
+        { ok: false, error_code: 400, description: "Bad Request: can't parse entities" }.to_json
+      else
+        { ok: true, result: { message_id: 777 } }.to_json
+      end
+    end)
+    reply = 'Полный ответ: ||секрет||'
+    message_sender = sender(rich: rich, text: reply)
+    assert_equal 777, message_sender.send_animated(NoPause.new(0), ['Пол'])
+    assert_nil message_sender.delivery_error
+    assert_equal reply, message_sender.delivered_text
+    assert_equal %w[sendRichMessage editMessageText editMessageText], requests.map(&:first)
+    fallback = requests.last.last
+    assert_equal 777, fallback.fetch('message_id')
+    assert_equal({ 'type' => 'spoiler', 'text' => reply }, fallback.dig('rich_message', 'blocks', 0, 'text'))
+    assert_empty sent_messages
+  end
+
+  def test_confirmed_uneditable_preview_is_recorded_and_replaced_once
+    rich = FakeRich.new(result: { 'message_id' => 777 })
+    rich.define_singleton_method(:send_rich) do |**args|
+      super(**args)
+      { 'message_id' => 776 + calls.length }
+    end
+    rich.define_singleton_method(:edit_rich) { |**_| raise TelegramRichClient::Uneditable, 'locked' }
+    msg = sender(rich: rich, text: 'Полный ответ.', message_thread_id: 8, reply_to_message_id: 55)
+    assert_equal 778, msg.send_animated(NoPause.new(0), ['Пол'])
+    assert_equal [777, 'Пол'], msg.preview_receipt
+    assert_equal ['Пол', 'Полный ответ.'], rich.calls.map { |c| c[:markdown] }
+    assert_equal [8, 55], rich.calls.last.values_at(:message_thread_id, :reply_to_message_id)
+    assert_equal 'Полный ответ.', msg.delivered_text
+    assert_nil msg.delivery_error
+  end
+
+  def test_uncertain_final_edit_never_creates_a_replacement
+    rich = FakeRich.new(result: { 'message_id' => 777 })
+    rich.define_singleton_method(:edit_rich) do |**params|
+      super(**params)
+      raise(edits.one? ? TelegramRichClient::Ambiguous : TelegramRichClient::Uneditable)
+    end
+    msg = sender(rich: rich, text: 'Полный ответ.')
+    assert_equal 777, msg.send_animated(NoPause.new(0), ['Пол'])
+    assert_instance_of TelegramRichClient::Ambiguous, msg.delivery_error
+    assert_equal 1, rich.calls.length
+  end
+
   def test_rejected_rich_falls_back_to_classic
     rich = FakeRich.new(raise_with: 'bad markdown', raise_class: TelegramRichClient::Rejected)
     id = sender(rich: rich).send

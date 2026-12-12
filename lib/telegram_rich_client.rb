@@ -17,6 +17,8 @@ class TelegramRichClient
   # Definitely NOT delivered (over-length, ok:false, connection failure) —
   # the caller may safely fall back to a classic sendMessage.
   class Rejected < Error; end
+  class FormattingRejected < Rejected; end
+  class Uneditable < Rejected; end
   # Possibly delivered: the request went out but the response never arrived
   # (read timeout / unknown transport state). The caller must NOT fall back, or
   # it risks a DUPLICATE message in the chat.
@@ -44,18 +46,36 @@ class TelegramRichClient
                 skip_entity_detection: false)
     rich = markdown_payload(markdown)
     rich[:skip_entity_detection] = true if skip_entity_detection
-    body = { chat_id: chat_id, rich_message: rich }
-    body[:message_thread_id] = message_thread_id if message_thread_id
-    body[:reply_parameters]  = { message_id: reply_to_message_id } if reply_to_message_id
+    send_payload(chat_id, rich, message_thread_id, reply_to_message_id)
+  end
 
-    result('sendRichMessage', body)
+  def send_literal(chat_id:, text:, message_thread_id: nil, reply_to_message_id: nil)
+    send_payload(chat_id, literal_payload(text), message_thread_id, reply_to_message_id)
   end
 
   def edit_rich(chat_id:, message_id:, markdown:)
     result('editMessageText', chat_id: chat_id, message_id: message_id, rich_message: markdown_payload(markdown))
   end
 
+  # Bypass Markdown parsing on a definite formatting error. Keep the whole
+  # literal reply behind a spoiler since malformed markup may hide its bounds.
+  def edit_literal(chat_id:, message_id:, text:)
+    result('editMessageText', chat_id: chat_id, message_id: message_id, rich_message: literal_payload(text))
+  end
+
   private
+
+  def literal_payload(text)
+    { blocks: [{ type: 'paragraph', text: { type: 'spoiler', text: text } }], skip_entity_detection: true }
+  end
+
+  def send_payload(chat_id, rich, message_thread_id, reply_to_message_id)
+    body = { chat_id: chat_id, rich_message: rich }
+    body[:message_thread_id] = message_thread_id if message_thread_id
+    body[:reply_parameters]  = { message_id: reply_to_message_id } if reply_to_message_id
+
+    result('sendRichMessage', body)
+  end
 
   def markdown_payload(markdown)
     md = markdown.to_s
@@ -76,6 +96,13 @@ class TelegramRichClient
     unless parsed['ok']
       description = parsed['description']
       return true if method == 'editMessageText' && parsed['error_code'] == 400 && description.to_s.match?(/message is not modified/i)
+
+      if method == 'editMessageText' && parsed['error_code'] == 400 && description.to_s.match?(/message (?:can't|can not|cannot) be edited/i)
+        raise Uneditable, "not ok: #{description}"
+      end
+      if parsed['error_code'] == 400 && description.to_s.match?(/can't parse (?:entities|markdown|rich message)|unsupported start tag|can't find end of the entity/i)
+        raise FormattingRejected, "not ok: #{description}"
+      end
 
       raise Rejected, "not ok: #{description}"
     end

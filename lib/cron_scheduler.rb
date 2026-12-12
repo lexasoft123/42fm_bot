@@ -1,4 +1,5 @@
 require 'set'
+require_relative 'telegram_reply_receipts'
 
 # Periodic dispatcher that wakes up every POLL_INTERVAL seconds and looks for
 # scratchpad intentions whose due_at has passed. For each such chat, emits a
@@ -35,6 +36,7 @@ class CronScheduler
     end
 
     def tick
+      TelegramReplyReceipts.flush_pending
       ActiveRecord::Base.connection_pool.with_connection do
         ChatState.where("scratchpad LIKE ?", '%due_at%').find_each do |state|
           due = Agent::Scratchpad.due_intentions(state.chat_id)

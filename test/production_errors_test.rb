@@ -1110,6 +1110,58 @@ class GptHelpersWrapperTest < BotTest
     assert_equal [4242, 7, 99, answer], saved.values_at(:message_id, :reply_to_message_id, :message_thread_id, :body)
   end
 
+  def test_replacement_receipts_survive_a_database_lock_and_replay
+    api = Object.new
+    responder = deliver_responder(api: api, thread_id: 99)
+    answer = 'Ответ содержит ||секрет||.'
+    result = CommandResult.text(answer, reply_to_message_id: 7, reply_progress: TelegramReplyProgress.new(
+      api: api, chat_id: 100, message_id: 7, thread_id: 99))
+    requests = []
+    responses = [
+      { ok: true, result: { message_id: 301 } },
+      { ok: false, error_code: 400, description: "Bad Request: message can't be edited" },
+      { ok: false, error_code: 400, description: "Bad Request: can't parse entities" },
+      { ok: true, result: { message_id: 302 } }
+    ]
+    client = TelegramRichClient.new(token: 'T', http_post: lambda do |url, body|
+      requests << [url.split('/').last, JSON.parse(body)]
+      responses.shift.to_json
+    end)
+    scope = Message.where(chat_id: 100, role: 'bot', message_id: [301, 302])
+    Dir.mktmpdir do |dir|
+      TelegramReplyReceipts.stub(:directory, dir) do
+        Settings.stub(:telegram, Settings.telegram.merge('rich_messages' => true)) do
+          TelegramRichClient.stub(:new, client) do
+            result.meta[:reply_progress].stub(:pause, nil) do
+              Message.stub(:transaction, ->(*) { raise ActiveRecord::StatementInvalid, 'database is locked' }) do
+                responder.send(:deliver, result, frames: ['Ответ'])
+                assert TelegramReplyReceipts.pending?(100, 7)
+                responder.stub(:dispatch, ->(*) { flunk 'a confirmed replacement must never be regenerated' }) { responder.respond }
+                assert_empty scope
+              end
+            end
+          end
+        end
+        original = Message.create!(role: 'user', chat_id: 100, message_id: 7, body: 'бот привет')
+        responder.message.edit_date = Time.now.to_i
+        responder.message.text = 'бот, уточнение'
+        responder.stub(:dispatch, ->(*) { flunk 'edits update history without a new reply' }) { responder.respond }
+        assert_equal 'бот, уточнение', original.reload.body
+        assert_equal responder.message.edit_date, original.edited_at.to_i
+        assert TelegramReplyReceipts.pending?(100, 7)
+        TelegramReplyReceipts.flush_pending
+        refute TelegramReplyReceipts.pending?(100, 7)
+        TelegramReplyReceipts.flush_pending
+        assert_equal [[301, 'Ответ', 7, 99], [302, answer, 7, 99]],
+                     scope.order(:message_id).pluck(:message_id, :body, :reply_to_message_id, :message_thread_id)
+      end
+    end
+    assert_equal %w[sendRichMessage editMessageText sendRichMessage sendRichMessage], requests.map(&:first)
+    literal = requests.last.last
+    assert_equal ['spoiler', answer], literal.dig('rich_message', 'blocks', 0, 'text').values_at('type', 'text')
+    assert_equal [7, 99], [literal.dig('reply_parameters', 'message_id'), literal['message_thread_id']]
+  end
+
   # Blank/whitespace text neither sends nor persists (prevents the Telegram
   # "message text is empty" 400 from blank agent responses).
   def test_deliver_blank_text_sends_and_persists_nothing
