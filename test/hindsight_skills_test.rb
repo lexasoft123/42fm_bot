@@ -69,6 +69,21 @@ class HindsightSkillsTest < BotTest
     end
   end
 
+  def test_reply_author_request_retains_original_question_and_reply_edge
+    ctx = { chat_id: 20, user_initiated: true, message_id: 12, memory_question: 'А где он играл и когда?',
+            reply_to_message_id: 10, forum_thread_id: 7, recall_subject: 'Слова другого человека' }
+    HindsightMemory.stub(:enabled?, true) do
+      HindsightMemory.stub(:available_for_lookup?, true) do
+        HindsightMemory.enqueue('recall', ctx, reply_author_question: 'Где играл автор?')
+      end
+    end
+    params = BackgroundTask.last.params_hash
+    assert_equal ctx[:memory_question], params['question']
+    assert_equal 'Где играл автор?', params['reply_author_question']
+    assert_equal [12,10,7], params.values_at('origin','reply_author_message_id','forum_thread_id')
+    refute params.key?('recall_subject')
+  end
+
   def test_definition_miss_asks_for_usage_without_repeating_an_unsupported_answer
     task = BackgroundTask.create!(chat_id: 20, task_type: 'hindsight_memory',
       params: { mode: 'recall', question: 'Что означает «лунозвон»?' }.to_json)

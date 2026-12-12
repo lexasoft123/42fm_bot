@@ -58,13 +58,17 @@ module HindsightMemory
     []
   end
 
-  def self.enqueue(mode, ctx)
+  def self.enqueue(mode, ctx, reply_author_question: nil)
     return OFFLINE unless enabled?(ctx[:chat_id]) && ctx[:user_initiated]
     return 'Память Hindsight временно недоступна. Проверь факты чата через knowledge_search.' unless available_for_lookup?(ctx[:chat_id])
     origin = ctx[:message_id]
     question = (ctx[:memory_question] || ctx[:original_request_text]).to_s.strip
     return 'Нужен короткий вопрос о памяти чата.' unless origin.is_a?(Integer) && origin.positive? &&
       !question.empty? && question.length <= 1200
+    author_lookup = mode == 'recall' && reply_author_question.is_a?(String) && reply_author_question.strip.present?
+    if author_lookup && !ctx[:reply_to_message_id].is_a?(Integer)
+      return 'Уточни, об авторе какого сообщения идёт речь.'
+    end
     scope = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'hindsight_memory')
     task = scope.where("json_extract(params, '$.origin') = ?", origin).order(:id).last
     return 'По этому сообщению поиск уже завершён.' if task && task.status != 'pending'
@@ -73,7 +77,9 @@ module HindsightMemory
       task = scope.create!(max_attempts: 24, delivery_status: 'pending', params: {
         mode: mode, origin: origin, question: question, ticket: SecureRandom.hex(16),
         context_refs: mode == 'recall' ? context_refs(ctx[:image_prompt_knowledge], ctx[:chat_id]) : [],
-        recall_subject: (ctx[:recall_subject].presence if mode == 'recall'),
+        recall_subject: (ctx[:recall_subject].presence if mode == 'recall' && !author_lookup),
+        reply_author_message_id: (ctx[:reply_to_message_id] if author_lookup),
+        reply_author_question: (reply_author_question.strip[0, 1200] if author_lookup),
         forum_thread_id: ctx[:forum_thread_id]
       }.compact.to_json)
     end
