@@ -1402,6 +1402,60 @@ class RunnerTest < BotTest
     assert_equal "#{second} — «Capacity is 25 seats.»\nНе удалось прочитать #{first}.", runner.run
   end
 
+  def test_partial_web_research_preserves_the_answer_from_an_opened_source
+    primary, secondary = %w[https://stats.example.org/annual https://news.example.org/article]
+    Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
+      parallel_key: ->(args) { args.fetch('query') }, handler: ->(*_args) { 'Directory of search results' })
+    Agent::ToolRegistry.register(name: 'fetch_page', effect: :external_read, description: 'page',
+      parallel_key: ->(args) { args.fetch('url') }, handler: ->(args, ctx) {
+        next WebSearch::PAGE_UNAVAILABLE if args['url'] == secondary
+
+        ctx.fetch(:record_page).call(primary, 'In 2025 the share was 7.4%.')
+        JSON.generate(page_text: 'In 2025 the share was 7.4%.')
+      })
+    runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
+    runner.send(:record_search_discovery, 'annual energy share', [primary, secondary].map { |link| { link: link } })
+    calls = [{ id: 'a', name: 'google_search', input: { 'query' => 'annual energy share', 'media_type' => 'text' } },
+             { id: 'b', name: 'fetch_page', input: { 'url' => secondary } },
+             { id: 'c', name: 'fetch_page', input: { 'url' => primary } }]
+    answer = "7,4% в 2025 году. [Статистика](#{primary})"
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text(answer))
+    assert_equal answer, runner.run
+  end
+
+  def test_partial_web_synthesis_requires_all_cited_sources_to_be_opened
+    primary, secondary = %w[https://stats.example.org/annual https://news.example.org/article]
+    runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
+    runner.send(:record_search_discovery, 'annual energy share', [primary, secondary].map { |link| { link: link } })
+    runner.send(:record_page, primary, 'In 2025 the share was 7.4%.')
+    refute runner.send(:use_search_synthesis?, "7,4% в 2025 году. [Статистика](#{primary}), [Обзор](#{secondary})")
+  end
+
+  def test_search_draft_cannot_replace_the_outcome_of_an_independent_read
+    url = 'https://stats.example.org/annual'
+    runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году и какая погода в Париже?', user: @user)
+    runner.send(:record_search_discovery, 'annual energy share', [{ link: url }])
+    runner.send(:record_page, url, 'In 2025 the share was 7.4%.')
+    evidence = runner.instance_variable_get(:@parallel_evidence)
+    evidence[['weather', { 'city' => 'Париж' }]] = Agent::ParallelReads::Outcome.new('offline', nil, true)
+    refute runner.send(:use_search_synthesis?, "7,4% в 2025 году. [Статистика](#{url})")
+    assert_equal 'Не удалось получить погоду для Париж.', runner.send(:partial_parallel_reply)
+  end
+
+  def test_partial_web_research_does_not_dump_discovery_results_without_a_readable_source
+    url = 'https://stats.example.org/annual'
+    Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
+      parallel_key: ->(args) { args.fetch('query') }, handler: ->(*_args) { '1. Stale result from 2024' })
+    Agent::ToolRegistry.register(name: 'fetch_page', effect: :external_read, description: 'page',
+      parallel_key: ->(args) { args.fetch('url') }, handler: ->(*_args) { WebSearch::PAGE_UNAVAILABLE })
+    runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
+    runner.send(:record_search_discovery, 'annual energy share', [{ link: url }])
+    calls = [{ id: 'a', name: 'google_search', input: { 'query' => 'annual energy share', 'media_type' => 'text' } },
+             { id: 'b', name: 'fetch_page', input: { 'url' => url } }]
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text("9,2%. #{url}"))
+    assert_equal 'Пока не знаю ответа.', runner.run
+  end
+
   def test_parallel_read_deadline_releases_the_worker
     pool = Concurrent::ThreadPoolExecutor.new(max_threads: 1, max_queue: 0, synchronous: true)
     exited = Queue.new

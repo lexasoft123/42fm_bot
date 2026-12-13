@@ -137,6 +137,7 @@ module Agent
       @inline_recall_results = []
       @search_result_urls = []
       @search_queries_by_url = {}
+      @opened_search_pages = Set.new
       @media_search_results = {}
       @text_search_queries = []
       @text_search_evidence = false
@@ -1518,19 +1519,34 @@ module Agent
         if name == 'weather'
           result.failed ? "Не удалось получить погоду для #{args['city']}." : result.text
         elsif name == 'google_search'
-          result.failed ? 'Веб-поиск не дал результатов.' : result.text.truncate(1000)
+          unverified_search_reply
         elsif name == 'hindsight_recall'
           result.failed ? 'В памяти нет подтверждённого ответа.' : result.text
         else
           url = args.fetch('url')
-          if result.failed
+          if @search_queries_by_url.key?(url) && !referenced_urls.include?(url)
+            unverified_search_reply
+          elsif result.failed
             "Не удалось прочитать #{url}."
           else
             excerpt = result.evidence&.last || (JSON.parse(result.text)['page_text'] rescue nil)
             "#{url} — «#{excerpt.to_s.squish.truncate(300)}»"
           end
         end
-      end.join("\n")
+      end.uniq.join("\n")
+    end
+
+    def use_search_synthesis?(text)
+      return false if @opened_search_pages.empty? || text.blank? || integrity_violation?(text)
+      return false unless @parallel_evidence.keys.all? do |name, args|
+        name == 'google_search' || (name == 'fetch_page' && @search_queries_by_url.key?(args['url']) &&
+          !referenced_urls.include?(args['url']))
+      end
+
+      # A failed discovery read does not invalidate a draft grounded in
+      # the pages that were actually opened.
+      citations = URI::DEFAULT_PARSER.extract(text, %w[http https])
+      citations.any? && citations.all? { |url| @opened_search_pages.include?(url.delete_suffix(')')) }
     end
 
     def pending_direct_page
@@ -1823,7 +1839,9 @@ module Agent
     # real user turn one bounded rewrite attempt, but never execute tool calls
     # from that attempt. Synthetic agent_event/cron turns stay silent.
     def finalize_output(text, messages:, system_prompt:, tools:, iteration:, raw: nil, correction_allowed: true)
-      return partial_parallel_reply if incomplete_parallel_reads? && !@last_action_payload
+      if incomplete_parallel_reads? && !@last_action_payload && !use_search_synthesis?(text)
+        return partial_parallel_reply
+      end
       return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page && !@text_search_evidence
       text = sanitize_telegram_identity_links(text.to_s)
       if private_proof_followup? && proof_reply&.fetch('quote', nil).present? &&
@@ -2260,6 +2278,7 @@ module Agent
     end
 
     def record_page(url, excerpt)
+      @opened_search_pages << url if @search_queries_by_url.key?(url) && excerpt.present?
       @read_dependencies.record(:web, url, excerpt)
       query = @search_queries_by_url.fetch(url, @text)
       record_text_search(query, [{ title: '', snippet: excerpt, link: url }])
