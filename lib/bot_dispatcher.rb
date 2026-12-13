@@ -151,7 +151,7 @@ module BotDispatcher
                                 reply_to: message.message_id, message_thread_id: topic)
       return
     end
-    MessageResponder.new({ bot: bot, message: message, radio: radio, async_ai: TelegramReplyControls.enabled? }).respond
+    MessageResponder.new({ bot: bot, message: message, radio: radio, async_ai: TelegramReplyControls.enabled? || (Settings.respond_to?(:chat_gpt) && Settings.chat_gpt&.fetch('parallel_reads', false)) }).respond
   rescue => e
     # Localise per-message faults so one bad update doesn't bounce the entire
     # bot.listen loop into the outer 5s retry-from-scratch cycle. MessageResponder

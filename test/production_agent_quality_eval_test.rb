@@ -5,6 +5,55 @@ when 'agent'
   require_relative 'agent_test'
 
   class RunnerTest
+    def test_parallel_page_reads_overlap_and_deliver_one_telegram_reply
+      require_relative '../lib/message_responder'
+      load File.expand_path('../lib/agent/tools/fetch_page.rb', __dir__) unless Agent::ToolRegistry.find('fetch_page')
+      first = 'https://example.org/east'
+      second = 'https://example.org/west'
+      started = Queue.new
+      release_first = Queue.new
+      finished = Queue.new
+      fetcher = Object.new
+      fetcher.define_singleton_method(:page) do |url, deadline:|
+        if url == first
+          started << true
+          raise 'second read never entered' unless release_first.pop(timeout: 2)
+          finished << url
+          'East venue: 30 seats.'
+        else
+          raise 'first read never entered' unless started.pop(timeout: 2)
+          finished << url
+          release_first << true
+          'West venue: 50 seats.'
+        end
+      end
+      answer = 'East has 30 seats and West has 50.'
+      FakeGptMaster.enqueue(anthropic_multi_tool([
+        { id: 'east', name: 'fetch_page', input: { 'url' => first } },
+        { id: 'west', name: 'fetch_page', input: { 'url' => second } }
+      ]), anthropic_text(answer))
+      sent = []
+      api = Object.new
+      api.define_singleton_method(:sendMessage) { |params| sent << params; { 'message_id' => 508 } }
+      bot = OpenStruct.new(api: api)
+      text = "бот сравни площадки #{first} и #{second}"
+      msg = OpenStruct.new(message_id: 507, message_thread_id: 40, text: text, date: Time.now.to_i,
+                           chat: OpenStruct.new(id: 100, type: 'supergroup', is_forum: true, title: 'Test'),
+                           from: OpenStruct.new(id: @user.uid, username: @user.name))
+      responder = MessageResponder.new(bot: bot, message: msg, retrying: true)
+      WebSearch::PublicFetch.stub(:new, fetcher) do
+        result = Commands::GptChat.new(build_ctx(cmd: text, user: @user, message: msg, bot: bot)).execute
+        responder.send(:deliver_response, result)
+      end
+      assert_equal [second, first], finished.size.times.map { finished.pop }
+      results = FakeGptMaster.calls.last.fetch(:messages).last.fetch(:content)
+      assert_equal %w[east west], results.map { |r| r[:tool_use_id] }
+      assert_equal ['East venue: 30 seats.', 'West venue: 50 seats.'], results.map { |r| JSON.parse(r.fetch(:content)).fetch('page_text') }
+      assert_equal [[answer, 507, 40]], sent.map { |r| r.values_at(:text, :reply_to_message_id, :message_thread_id) }
+      assert_equal [508], Message.where(chat_id: 100, role: 'bot').pluck(:message_id)
+      assert_empty BackgroundTask.where(chat_id: 100)
+    end
+
     def test_quality_keeps_unselected_private_attribution_local
       stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
       Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'external search' })
@@ -310,6 +359,7 @@ else
         hidden_original_author: %w[gpt_chat quality_hidden_forward_preserves_sender_without_claiming_original_author gpt_chat]
       },
       search_and_evidence: {
+        parallel_pages: %w[agent parallel_page_reads_overlap_and_deliver_one_telegram_reply agent],
         historical_price: %w[web_search_research historical_price_keeps_its_date_even_if_the_model_omits_it],
         readable_source: %w[web_search_handler quality_cited_search_runs_in_the_worker_from_query_to_topic_receipt web_search_handler],
         unreadable_candidates: %w[web_search_research unreadable_pages_still_show_unverified_candidate_links],

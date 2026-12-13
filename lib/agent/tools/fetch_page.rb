@@ -4,6 +4,7 @@ require_relative '../../web_search/public_fetch'
 
 Agent::ToolRegistry.register(
   name: 'fetch_page', effect: :external_read,
+  parallel_key: ->(args) { args['url'] if args['url'].is_a?(String) && !args['url'].strip.empty? },
   description: 'Читает страницу по точному URL из запроса, реплики-ссылки или поиска. Открывай, если ответ требует содержимого страницы. Для обработки самого адреса как текста или при запрете открывать ссылку чтение не требуется.',
   parameters: { 'url' => { type: 'string', description: 'Точный URL страницы' } },
   handler: ->(args, ctx) {

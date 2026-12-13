@@ -9,13 +9,15 @@ class Weather
     @cmd = cmd.split(/\s/).join(",")
   end
 
-  def search!
-    response = RestClient.get @api_url, {params: {q: @cmd, appid: @app_id, units: 'metric'}}
+  def search!(raise_errors: false)
+    response = RestClient::Request.execute(method: :get, url: @api_url, open_timeout: 3, read_timeout: 5,
+                                           headers: { params: { q: @cmd, appid: @app_id, units: 'metric' } })
     LOGGER.debug "#{self.class.name}#search!: code=#{response.code}"
     generate_answer JSON.parse(response.body)
   rescue => e
     LOGGER.error "#{self.class.name}#search!: #{e.message}"
-    "хуйня какая-то..."
+    raise if raise_errors
+    "Не удалось получить прогноз погоды."
   end
 
   def generate_answer response

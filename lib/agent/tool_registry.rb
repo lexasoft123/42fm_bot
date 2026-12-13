@@ -1,17 +1,20 @@
 module Agent
   class ToolRegistry
-    ToolDef = Struct.new(:name, :description, :parameters, :handler, :admin_only, :effect, :uses_audio, :resolve_target, keyword_init: true)
+    ToolDef = Struct.new(:name, :description, :parameters, :handler, :admin_only, :effect, :uses_audio, :resolve_target, :parallel_key, keyword_init: true)
 
     class << self
       def tools
         @tools ||= []
       end
 
-      def register(name:, description:, parameters: {}, handler:, admin_only: false, effect: :action, uses_audio: false, resolve_target: nil)
+      def register(name:, description:, parameters: {}, handler:, admin_only: false, effect: :action, uses_audio: false, resolve_target: nil, parallel_key: nil)
+        if parallel_key && (!%i[read external_read].include?(effect) || resolve_target || uses_audio)
+          raise ArgumentError, 'parallel tools must be independent reads'
+        end
         tools << ToolDef.new(
           name: name, description: description,
           parameters: parameters, handler: handler,
-          admin_only: admin_only, effect: effect, uses_audio: uses_audio, resolve_target: resolve_target
+          admin_only: admin_only, effect: effect, uses_audio: uses_audio, resolve_target: resolve_target, parallel_key: parallel_key
         )
       end
 

@@ -106,12 +106,12 @@ class TelegramReplyProgress
     @turn&.checkpoint!
   end
 
-  def tool_started(name)
-    @activity.start(name)
+  def tool_started(name, id: name)
+    @activity.start(name, id: id)
   end
 
-  def tool_finished(name, outcome:)
-    @activity.finish(name, outcome: outcome)
+  def tool_finished(name, outcome:, id: name)
+    @activity.finish(name, outcome: outcome, id: id)
   end
 
   def call(phase = nil)

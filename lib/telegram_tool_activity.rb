@@ -42,21 +42,22 @@ class TelegramToolActivity
   def initialize(thinking_text:)
     @thinking_text = thinking_text
     @steps = []
+    @active = {}
     @lock = Mutex.new
   end
 
-  def start(name)
-    @lock.synchronize { @active = LABELS.fetch(name, DEFAULT_LABEL).first }
+  def start(name, id: name)
+    @lock.synchronize { @active[id] = LABELS.fetch(name, DEFAULT_LABEL).first }
   end
 
-  def finish(name, outcome:)
+  def finish(name, outcome:, id: name)
     marker, detail = OUTCOMES.fetch(outcome)
     label = LABELS.fetch(name, DEFAULT_LABEL).last
     line = "#{marker} #{label}"
     line += " · #{detail}" if detail
 
     @lock.synchronize do
-      @active = nil
+      @active.delete(id)
       if @steps.last&.first == line
         @steps.last[1] += 1
       else
@@ -68,7 +69,7 @@ class TelegramToolActivity
 
   def status
     @lock.synchronize do
-      headline = @active || (@steps.empty? ? @thinking_text : '✍ Готовлю ответ…')
+      headline = @active.values.last || (@steps.empty? ? @thinking_text : '✍ Готовлю ответ…')
       lines = @steps.map { |line, count| count == 1 ? line : "#{line} ×#{count}" }
       Status.new(headline, lines)
     end

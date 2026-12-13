@@ -2,8 +2,10 @@ require_relative '../hindsight_memory'
 require 'erb'
 require 'timeout'
 require 'uri'
+require 'set'
 require 'digest'
 require_relative 'scratchpad'
+require_relative 'parallel_reads'
 require_relative 'tool_result'
 require_relative 'error_reporter'
 require_relative '../image_gen/catalog'
@@ -123,6 +125,8 @@ module Agent
       # tool results, then the setting upgrades to agent_vision.
       @pending_images = []
       @pending_image_source_ids = []
+      @pages_attempted = Set.new
+      @parallel_evidence = {}
       @search_result_urls = []
       @search_queries_by_url = {}
       @media_search_results = {}
@@ -325,7 +329,7 @@ module Agent
             args = { 'url' => url }
             result = execute_tool('fetch_page', args)
             return @action_timeout_reply if @action_timeout_reply
-            if @page_attempted == url
+            if @pages_attempted.include?(url)
               return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page
               messages << build_watchdog_call('fetch_page', "read_link_#{i}", args)
               messages << build_tool_result_message("read_link_#{i}", result)
@@ -509,6 +513,10 @@ module Agent
         messages << build_assistant_message(raw)
 
         memory_reads_only &&= tool_calls.all? { |tc| %w[load_messages knowledge_search hindsight_recall hindsight_reflect].include?(tc[:name]) }
+        if parallel_read_batch?(tool_calls)
+          append_parallel_reads(messages, tool_calls)
+          next
+        end
         # Recall receives the original request. A rewritten SQLite query can
         # describe an independent question, even within the same sentence.
         duplicate_lookup = i.zero? && tool_calls.size == 2 &&
@@ -814,7 +822,7 @@ module Agent
     end
 
     def live_answer_allowed?
-      @user_initiated && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
+      @user_initiated && !incomplete_parallel_reads? && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
         !factual_search_required? && !medical_factual_request? && !exact_quote_request? &&
         !attribution_request?(@text) && !proof_followup? && !private_proof_followup? &&
         !task_status_request_args && !operational_followup_request? && !image_request_unanswered? &&
@@ -985,6 +993,59 @@ module Agent
       end
     end
 
+    def parallel_read_batch?(calls)
+      return false unless @user_initiated && calls.size >= 2 && Settings.chat_gpt&.fetch('parallel_reads', true)
+      ids = calls.map { |call| call[:id] }
+      return false if ids.any? { |id| !id.is_a?(String) || id.empty? } || ids.uniq.size != ids.size
+      keys = calls.map do |call|
+        key = ToolRegistry.find(call[:name])&.parallel_key
+        return false unless key && call[:input].is_a?(Hash) && (subject = key.call(call[:input]))
+        [call[:name], subject]
+      end
+      keys.uniq.size == keys.size
+    end
+
+    def append_parallel_reads(messages, calls)
+      jobs = []
+      outputs = {}
+      calls.each do |call|
+        outputs[call[:id]] = execute_tool(call[:name], call[:input]) do |tool, input|
+          args = JSON.parse(JSON.generate(input), freeze: true)
+          jobs << ParallelReads::Job.new(call[:id], tool.name, args, tool.handler)
+          nil
+        end
+      end
+      jobs.reject! do |job|
+        next false unless @denied_tools.include?(job.name)
+        outputs[job.id] = ToolAuthorization::DENIAL
+        true
+      end
+      outcomes = ParallelReads.run(jobs, progress: @progress)
+      @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
+      jobs.each do |job|
+        result = outcomes.fetch(job.id)
+        text = result.text
+        @parallel_evidence[[job.name, job.args]] = result
+        if job.name == 'fetch_page'
+          url = job.args.fetch('url')
+          @pages_attempted << url
+          @web_read_executed = true
+          record_page(*result.page) if result.page
+          @failed_direct_page = result.failed || text == WebSearch::PAGE_UNAVAILABLE if url == preferred_page_url
+          outputs[job.id] = text.first(16_000)
+        else
+          record_weather_evidence(job.args, text) if job.name == 'weather' && !result.failed
+          outputs[job.id] = truncate(text)
+        end
+      end
+      replies = calls.map { |call| build_tool_result_message(call[:id], outputs.fetch(call[:id])) }
+      if anthropic?
+        messages << { role: 'user', content: replies.flat_map { |reply| reply.fetch(:content) } }
+      else
+        messages.concat(replies)
+      end
+    end
+
     def execute_tool(name, input)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       @web_tool_seen = true if %w[fetch_page google_search].include?(name)
@@ -1022,7 +1083,7 @@ module Agent
       if name == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' &&
          @user_initiated && !public_lookup && !proof_followup? && !@direct_link_hint_given &&
          !@excluded_tools.include?('fetch_page') && ToolRegistry.find('fetch_page') && !@denied_tools.include?('fetch_page') &&
-         !@text.match?(EXPLICIT_RESEARCH) && (url = preferred_page_url) && url != @page_attempted
+         !@text.match?(EXPLICIT_RESEARCH) && (url = preferred_page_url) && !@pages_attempted.include?(url)
         @direct_link_hint_given = true
         return "В сообщении есть точная ссылка: #{url}. Если вопрос о ней, вызови fetch_page. Для отдельного вопроса об источниках можно продолжить веб-поиск."
       end
@@ -1179,9 +1240,14 @@ module Agent
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
-      @page_attempted = input['url'] if name == 'fetch_page'
+      return yield(tool, input) if block_given?
+      @pages_attempted << input['url'] if name == 'fetch_page'
       @web_read_executed = true if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
       result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
+      key = [name, input]
+      if @parallel_evidence.key?(key)
+        @parallel_evidence[key] = ParallelReads::Outcome.new(result, nil, ParallelReads.failed?(name, result))
+      end
       if name == 'fetch_page' && input['url'] == preferred_page_url
         @failed_direct_page = result == WebSearch::PAGE_UNAVAILABLE || Agent::ErrorReporter.tool_error_result?(result)
       end
@@ -1265,9 +1331,29 @@ module Agent
       result.action_status&.to_sym || :finished
     end
 
+    def incomplete_parallel_reads?
+      @parallel_evidence.each_value.any?(&:failed)
+    end
+
+    def partial_parallel_reply
+      @parallel_evidence.map do |(name, args), result|
+        if name == 'weather'
+          result.failed ? "Не удалось получить погоду для #{args['city']}." : result.text
+        else
+          url = args.fetch('url')
+          if result.failed
+            "Не удалось прочитать #{url}."
+          else
+            excerpt = result.page&.last || (JSON.parse(result.text)['page_text'] rescue nil)
+            "#{url} — «#{excerpt.to_s.squish.truncate(300)}»"
+          end
+        end
+      end.join("\n")
+    end
+
     def pending_direct_page
       url = preferred_page_url
-      return unless url && url != @page_attempted && @tools_enabled && @user_initiated
+      return unless url && !@pages_attempted.include?(url) && @tools_enabled && @user_initiated
       return if @public_nickname_search || @last_action_payload || local_search_only? || personal_event_context? || proof_followup?
       return if @excluded_tools.include?('fetch_page') || !ToolRegistry.find('fetch_page') || @text.match?(EXPLICIT_RESEARCH)
       url
@@ -1555,6 +1641,7 @@ module Agent
     # real user turn one bounded rewrite attempt, but never execute tool calls
     # from that attempt. Synthetic agent_event/cron turns stay silent.
     def finalize_output(text, messages:, system_prompt:, tools:, iteration:, raw: nil, correction_allowed: true)
+      return partial_parallel_reply if incomplete_parallel_reads? && !@last_action_payload
       return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page && !@text_search_evidence
       text = sanitize_telegram_identity_links(text.to_s)
       if private_proof_followup? && proof_reply&.fetch('quote', nil).present? &&

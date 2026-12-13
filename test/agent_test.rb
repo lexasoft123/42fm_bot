@@ -1143,6 +1143,116 @@ class RunnerTest < BotTest
     refute_includes FakeGptMaster.calls.last[:messages].inspect, '9 утра'
   end
 
+  def test_parallel_reads_use_openai_ids_and_isolate_one_failed_handler
+    parent_thread = Thread.current
+    ran = Queue.new
+    Agent::ToolRegistry.register(name: 'weather', effect: :external_read, description: 'weather',
+                                 parallel_key: ->(args) { args['city'] }, handler: ->(args, ctx) {
+      raise 'worker received Telegram state' if ctx.key?(:api)
+      ran << [args['city'], Thread.current != parent_thread, args.frozen? && args['city'].frozen?]
+      raise IOError, 'weather unavailable' if args['city'] == 'West'
+      'East: 2°C'
+    })
+    runner = build_runner(text: 'Compare East and West', user: @user)
+    runner.instance_variable_set(:@api_type, 'openai')
+    messages = []
+    calls = %w[West East].map { |city| { id: city, name: 'weather', input: { 'city' => city } } }
+    runner.send(:append_parallel_reads, messages, calls)
+    assert_equal [%w[tool West], %w[tool East]], messages.map { |r| r.values_at(:role, :tool_call_id) }
+    assert_equal 'error', JSON.parse(messages.first[:content])['status']
+    assert_equal 'East: 2°C', messages.last[:content]
+    refute runner.send(:live_answer_allowed?)
+    partial = runner.send(:finalize_output, 'Invented', messages: [], system_prompt: '', tools: [], iteration: 2)
+    assert_equal "Не удалось получить погоду для West.\nEast: 2°C", partial
+    assert_equal [['East', true, true], ['West', true, true]], ran.size.times.map { ran.pop }.sort
+  end
+
+  def test_mixed_and_duplicate_batches_and_disabled_setting_use_serial_path
+    Agent::ToolRegistry.register(name: 'weather', effect: :external_read, description: 'weather',
+                                 parallel_key: ->(args) { args['city'] }, handler: ->(*) { 'ok' })
+    runner = build_runner(text: 'Compare A and B', user: @user)
+    reads = %w[A B].map { |city| { id: city, name: 'weather', input: { 'city' => city } } }
+    assert runner.send(:parallel_read_batch?, reads)
+    refute runner.send(:parallel_read_batch?, [reads.first, reads.first.merge(id: 'another')])
+    refute runner.send(:parallel_read_batch?, [reads.first, reads.last.merge(name: 'compose_song')])
+    Settings.chat_gpt['parallel_reads'] = false
+    refute runner.send(:parallel_read_batch?, reads)
+  end
+
+  def test_parallel_reads_check_stop_while_handlers_are_still_running
+    entered = Queue.new
+    release = Queue.new
+    finished = Queue.new
+    progress = Object.new
+    progress.define_singleton_method(:checkpoint!) { throw :stopped, :cancelled unless entered.empty? }
+    jobs = %w[a b].map do |id|
+      Agent::ParallelReads::Job.new(id, 'probe', {}.freeze, ->(*) {
+        entered << id
+        release.pop(timeout: 2)
+        finished << id
+        'late result'
+      })
+    end
+    assert_equal :cancelled, catch(:stopped) { Agent::ParallelReads.run(jobs, progress: progress) }
+    assert finished.empty?
+  ensure
+    2.times { release << true }
+  end
+
+  def test_failed_page_reads_cannot_support_a_comparison
+    urls = %w[https://example.org/a https://example.org/b]
+    Agent::ToolRegistry.register(name: 'fetch_page', description: 'page', effect: :external_read,
+                                 parallel_key: ->(args) { args.fetch('url') }, handler: ->(*) { WebSearch::PAGE_UNAVAILABLE })
+    runner = build_runner(text: "Сравни #{urls.join(' и ')}", user: @user)
+    calls = urls.map { |url| { id: url, name: 'fetch_page', input: { 'url' => url } } }
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text('Invented comparison'))
+    assert_equal urls.map { |url| "Не удалось прочитать #{url}." }.join("\n"), runner.run
+    refute runner.send(:live_answer_allowed?)
+  end
+
+  def test_partial_parallel_page_results_keep_the_source_and_excerpt
+    first, second = %w[https://example.org/a https://example.org/b]
+    Agent::ToolRegistry.register(name: 'fetch_page', description: 'page', effect: :external_read,
+                                 parallel_key: ->(args) { args.fetch('url') }, handler: ->(args, ctx) {
+      next WebSearch::PAGE_UNAVAILABLE if args['url'] == first
+      ctx.fetch(:record_page).call(second, 'Capacity is 25 seats.')
+      JSON.generate(page_text: 'Capacity is 25 seats.')
+    })
+    runner = build_runner(text: "Сравни #{first} и #{second}", user: @user)
+    calls = [second, first].map { |url| { id: url, name: 'fetch_page', input: { 'url' => url } } }
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text('Invented comparison'))
+    assert_equal "#{second} — «Capacity is 25 seats.»\nНе удалось прочитать #{first}.", runner.run
+  end
+
+  def test_parallel_read_deadline_releases_the_worker
+    pool = Concurrent::ThreadPoolExecutor.new(max_threads: 1, max_queue: 0, synchronous: true)
+    exited = Queue.new
+    blocked = Queue.new
+    job = Agent::ParallelReads::Job.new('a', 'probe', {}, ->(*) {
+      begin
+        blocked.pop
+      ensure
+        exited << true
+      end
+    })
+    assert Agent::ParallelReads.run([job], pool: pool, progress: nil, seconds: 0.1).fetch('a').failed
+    assert exited.pop(timeout: 1)
+    probe = Agent::ParallelReads::Job.new('b', 'probe', {}, ->(*) { 'ready' })
+    assert_equal 'ready', Agent::ParallelReads.run([probe], pool: pool, progress: nil, seconds: 1).fetch('b').text
+  ensure
+    blocked << true
+    pool.shutdown
+  end
+
+  def test_parallel_read_timeout_on_saturated_pool_never_invokes_handler
+    rejected = Object.new
+    rejected.define_singleton_method(:post) { |*| raise Concurrent::RejectedExecutionError }
+    job = Agent::ParallelReads::Job.new('a', 'probe', {}.freeze, ->(*) { flunk 'over capacity' })
+    result = Agent::ParallelReads.run([job], pool: rejected, progress: nil, seconds: 0.02).fetch('a')
+    assert result.failed
+    assert_equal 'Timeout::Error', JSON.parse(result.text)['error_class']
+  end
+
   def test_generic_reply_to_a_link_redirects_a_search_proposal_to_the_link
     url = 'https://example.org/program?day=2'
     parent = { 'id' => 80, 'thread' => 9, 'msg' => url }
