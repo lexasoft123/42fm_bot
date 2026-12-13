@@ -60,6 +60,13 @@ module PendingAudioRequest
       end
     end
 
+    def pending?(chat_id, uid, now: Time.now)
+      @mutex.synchronize do
+        entry = @entries[[chat_id, uid]]
+        !!(entry && entry[:expires_at] > now)
+      end
+    end
+
     # Removes and returns the live entry, or nil.
     def take(chat_id, uid, now: Time.now)
       @mutex.synchronize do

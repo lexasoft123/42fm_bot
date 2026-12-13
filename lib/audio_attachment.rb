@@ -74,6 +74,8 @@ module AudioAttachment
     return nil unless chat_id
     scope = Message.where(chat_id: chat_id, role: 'user')
                    .where('created_at >= ?', now - LOOKBACK_MAX_AGE_MIN * 60)
+    origin = message.message_id if message.respond_to?(:message_id)
+    scope = scope.where('message_id IS NULL OR message_id < ?', origin) if origin.to_i.positive?
     scope = scope.where(message_thread_id: message.message_thread_id) if forum?(message)
     row = scope.order(id: :desc).limit(LOOKBACK_ROWS).find { |m| m.attachment_file_id }
     return nil unless row

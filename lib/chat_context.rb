@@ -9,13 +9,21 @@ module ChatContext
                 'messages.attachment_photo_file_id, ' \
                 'users.uid, users.name, users.first_name, users.last_name'.freeze
 
-  def get_chat_context(chat_id, thread_id: nil, forum_chat: false)
+  def get_chat_context(chat_id, thread_id: nil, forum_chat: false, through_message_id: nil)
     scope = Message.left_outer_joins(:user).select(ChatContext::SELECT_COLS).where(chat_id: chat_id)
     # Callers pass thread_id only after confirming that the live Telegram chat
     # is a forum. A nil value preserves the full-chat behavior needed by normal
     # groups, where Telegram may use message_thread_id for reply roots rather
     # than forum topics. The General topic can also use nil.
     scope = scope.where(message_thread_id: thread_id) if forum_chat || !thread_id.nil?
+    if through_message_id.to_i.positive?
+      # Intake runs ahead of queued replies. Include prior answers even if
+      # Telegram assigned their final message ID after this request arrived.
+      scope = scope.where(<<~SQL, origin: through_message_id)
+        messages.message_id IS NULL OR messages.message_id <= :origin
+        OR (messages.role = 'bot' AND messages.reply_to_message_id < :origin)
+      SQL
+    end
 
     rows = scope
       .order('messages.created_at DESC')

@@ -316,6 +316,43 @@ class TelegramReplyProgressTest < Minitest::Test
     end
   end
 
+  def test_term_waits_for_final_delivery_on_an_interactive_worker
+    child = <<~'RUBY'
+      require './lib/telegram_reply_progress'
+      require 'logger'
+      require 'ostruct'
+      LOGGER = Logger.new(IO::NULL)
+      TelegramReplyProgress.install_shutdown_hook
+      source = OpenStruct.new(message_id: 57, chat: OpenStruct.new(id: 1, type: 'private'))
+      STDOUT.sync = true
+      TelegramReplyControls.start(source) do |turn|
+        turn.complete!
+        puts 'generation complete'
+        sleep 0.01 while TelegramReplyProgress::DELIVERY_POOL.running?
+        sleep 0.1
+        puts 'final delivered'
+      end
+      sleep
+    RUBY
+    io = IO.popen([RbConfig.ruby, '-e', child])
+    Timeout.timeout(10) do
+      assert_equal "generation complete\n", io.gets
+      Process.kill('TERM', io.pid)
+      assert_equal "final delivered\n", io.gets
+      io.close
+      assert_predicate $?, :success?
+    end
+  ensure
+    if io && !io.closed?
+      begin
+        Process.kill('KILL', io.pid)
+      rescue Errno::ESRCH
+        # Test child already exited.
+      end
+      io.close
+    end
+  end
+
   def test_reveal_frames_grow_and_keep_spoilers_hidden
     progress = build_progress(private_chat: true)
     pool = TelegramReplyProgress::DELIVERY_POOL

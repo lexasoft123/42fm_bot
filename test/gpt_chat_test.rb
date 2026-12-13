@@ -361,6 +361,35 @@ class GptChatExecuteTest < BotTest
     assert_equal 77, kwargs.fetch(:reply_to_message_id)
   end
 
+  def test_reply_to_a_completed_preview_uses_that_messages_final_body
+    c = command('А почему?', type: 'supergroup')
+    input = c.send(:message)
+    input.reply_to_message = OpenStruct.new(
+      message_id: 77, chat: input.chat, from: OpenStruct.new(id: 4242), text: '🔎 Ищу в интернете…'
+    )
+    Message.create!(chat_id: -100123, message_id: 77, role: 'bot', reply_to_message_id: 65, body: 'Текст готового ответа.')
+    Message.create!(chat_id: -100123, message_id: 78, role: 'bot', reply_to_message_id: 65, body: 'Картинка в очереди.')
+
+    c.execute
+
+    source = JSON.parse(Agent::Runner.last_kwargs.fetch(:context)).find { |row| row['id'] == 77 }
+    assert_equal 'Текст готового ответа.', source.fetch('msg')
+  end
+
+  def test_reply_to_a_bot_media_caption_keeps_the_live_caption
+    c = command('А почему?', type: 'supergroup')
+    input = c.send(:message)
+    input.reply_to_message = OpenStruct.new(
+      message_id: 77, chat: input.chat, from: OpenStruct.new(id: 4242), caption: 'Сохранил трек в WAV.'
+    )
+    Message.create!(chat_id: -100123, message_id: 77, role: 'bot', body: '[wav: Радио]')
+
+    c.execute
+
+    source = JSON.parse(Agent::Runner.last_kwargs.fetch(:context)).find { |row| row['id'] == 77 }
+    assert_equal 'Сохранил трек в WAV.', source.fetch('msg')
+  end
+
   def test_live_reply_keeps_all_4096_characters_without_a_stored_parent
     c = command('бот переведи это сообщение', type: 'supergroup')
     telegram_message = c.send(:message)

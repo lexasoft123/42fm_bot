@@ -26,6 +26,21 @@ class ChatContextSerializeTest < BotTest
     end
   end
 
+  def test_waiting_turn_sees_prior_answers_and_excludes_later_user_messages
+    Message.create!(chat_id: CHAT, message_id: 8, role: 'user', body: 'Earlier')
+    Message.create!(chat_id: CHAT, message_id: 9, role: 'user', body: 'Current')
+    Message.create!(chat_id: CHAT, message_id: 10, role: 'user', body: 'Later')
+    Message.create!(chat_id: CHAT, message_id: 11, reply_to_message_id: 8, role: 'bot', body: 'Answer to the earlier turn')
+    context = Object.new.extend(ChatContext)
+    defaults = { 'context_messages_size' => 10 }
+    Settings.define_singleton_method(:chat_gpt) { defaults } unless Settings.respond_to?(:chat_gpt)
+
+    Settings.stub(:chat_gpt, defaults) do
+      rows = JSON.parse(context.get_chat_context(CHAT, through_message_id: 9))
+      assert_equal [8, 9, 11], rows.map { |row| row.fetch('id') }.sort
+    end
+  end
+
   # Minimal stub matching the shape serialize_msg expects from the
   # left-joined messages+users SELECT in get_chat_context. Avoids hitting
   # the DB schema at all — these tests are about the JSON shape, not

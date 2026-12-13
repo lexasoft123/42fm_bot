@@ -71,14 +71,14 @@ class BotDispatcherAuthorizedTest < BotTest
 end
 
 class BotDispatcherReplyControlsTest < BotTest
-  def telegram_message(id:, uid: 7, chat_id: -1001, type: 'supergroup', topic: 55)
+  def telegram_message(id:, uid: 7, chat_id: -1001, type: 'supergroup', topic: 55, text: nil, reply_to: nil)
     chat = { id: chat_id, type: type }
     chat[:is_forum] = true if type == 'supergroup'
-    Telegram::Bot::Types::Message.new(
+    Telegram::Bot::Types::Message.new(**{
       message_id: id, date: Time.now.to_i, message_thread_id: topic,
-      chat: chat,
+      chat: chat, text: text, reply_to_message: reply_to&.to_h,
       from: { id: uid, first_name: 'User', is_bot: false }
-    )
+    }.compact)
   end
 
   def test_old_answer_buttons_are_acknowledged_and_never_dispatch_an_action
@@ -124,15 +124,19 @@ class BotDispatcherReplyControlsTest < BotTest
   def test_shutdown_timeout_leaves_a_durable_notice_without_rerunning_generation
     source = telegram_message(id: 5)
     pool = TelegramReplyControls::POOL
-    pool.stub(:post, ->(&work) { work.call; true }) do
-      TelegramReplyControls.start(source) do |turn|
-        pool.stub(:shutdown, nil) do
-          pool.stub(:wait_for_termination, false) { TelegramReplyControls.drain(0) }
+    TelegramReplyControls.stub(:scheduler, TelegramReplyControls::Scheduler.new(pool)) do
+      pool.stub(:post, ->(&work) { work.call; true }) do
+        TelegramReplyControls.start(source) do |turn|
+          dependent = telegram_message(id: 6, reply_to: source)
+          assert_equal :queued, TelegramReplyControls.start(dependent) { flunk 'resumed pending turn during shutdown' }
+          pool.stub(:shutdown, nil) do
+            pool.stub(:wait_for_termination, false) { TelegramReplyControls.drain(0) }
+          end
+          assert turn.interrupted?
+          refute turn.complete!
+          jobs = BackgroundTask.where(task_type: 'failure_notice', chat_id: source.chat.id)
+          assert_equal [[5, 55], [6, 55]], jobs.map { |job| job.params_hash.values_at('reply_origin', 'forum_thread_id') }.sort
         end
-        assert turn.interrupted?
-        refute turn.complete!
-        job = BackgroundTask.find_by!(task_type: 'failure_notice', chat_id: source.chat.id)
-        assert_equal [5,55], job.params_hash.values_at('reply_origin','forum_thread_id')
       end
     end
   end
@@ -141,24 +145,27 @@ class BotDispatcherReplyControlsTest < BotTest
     source = telegram_message(id: 5)
     pool = TelegramReplyControls::POOL
     recovered = []
-    pool.stub(:post, ->(&work) { work.call; true }) do
-      TelegramReplyControls.start(source) do |turn|
-        progress = TelegramReplyProgress.new(api: nil, chat_id: source.chat.id, thread_id: 55,
-                                             message_id: 5, private_chat: false, turn: turn)
-        turn.preview_id = 19
-        progress.stub(:call, nil) do
-          progress.live_reply.stub(:abandon, -> { flunk 'deleted the shutdown recovery target' }) do
-            catch(:telegram_answer_stopped) do
-              progress.track do
-                TelegramReplyReceipts.stub(:defer_final_edit, ->(chat, origin, attrs, retry_after:) {
-                  recovered << [chat, origin, attrs[:message_id]]
-                }) do
-                  pool.stub(:shutdown, nil) do
-                    pool.stub(:wait_for_termination, false) { TelegramReplyControls.drain(0) }
+    fresh_scheduler = TelegramReplyControls::Scheduler.new(pool)
+    TelegramReplyControls.stub(:scheduler, fresh_scheduler) do
+      pool.stub(:post, ->(&work) { work.call; true }) do
+        TelegramReplyControls.start(source) do |turn|
+          progress = TelegramReplyProgress.new(api: nil, chat_id: source.chat.id, thread_id: 55,
+                                               message_id: 5, private_chat: false, turn: turn)
+          turn.preview_id = 19
+          progress.stub(:call, nil) do
+            progress.live_reply.stub(:abandon, -> { flunk 'deleted the shutdown recovery target' }) do
+              catch(:telegram_answer_stopped) do
+                progress.track do
+                  TelegramReplyReceipts.stub(:defer_final_edit, ->(chat, origin, attrs, retry_after:) {
+                    recovered << [chat, origin, attrs[:message_id]]
+                  }) do
+                    pool.stub(:shutdown, nil) do
+                      pool.stub(:wait_for_termination, false) { TelegramReplyControls.drain(0) }
+                    end
                   end
+                  progress.checkpoint!
+                  flunk 'generation continued after shutdown'
                 end
-                progress.checkpoint!
-                flunk 'generation continued after shutdown'
               end
             end
           end
@@ -178,6 +185,140 @@ class BotDispatcherReplyControlsTest < BotTest
         refute turn.complete!
       }
     end
+  end
+
+  def test_independent_topics_run_concurrently_and_saturation_waits
+    limit = TelegramReplyControls::MAX_ACTIVE
+    executor = Concurrent::FixedThreadPool.new(limit)
+    scheduler = TelegramReplyControls::Scheduler.new(executor)
+    started = Queue.new
+    release = Queue.new
+    Timeout.timeout(5) do
+      TelegramReplyControls.stub(:scheduler, scheduler) do
+        (limit + 1).times do |index|
+          source = telegram_message(id: 10 + index, topic: 55 + index)
+          assert_equal :started, TelegramReplyControls.start(source) { |turn|
+            started << turn.source.message_id
+            release.pop
+          }
+        end
+        assert_equal((10...(10 + limit)).to_a, Array.new(limit) { started.pop }.sort)
+        assert started.empty?
+        duplicate = telegram_message(id: 10 + limit, topic: 55 + limit)
+        assert_equal :duplicate, TelegramReplyControls.start(duplicate) { flunk 'duplicate ran' }
+        release << true
+        assert_equal 10 + limit, started.pop
+      end
+    end
+  ensure
+    (limit + 1).times { release << true }
+    executor.shutdown
+    executor.wait_for_termination(3)
+  end
+
+  def test_preview_followups_wait_while_independent_requests_continue
+    jobs = []
+    executor = Object.new
+    executor.define_singleton_method(:post) { |&work| jobs << work; true }
+    observed = []
+    TelegramReplyControls.stub(:scheduler, TelegramReplyControls::Scheduler.new(executor)) do
+      TelegramReplyControls.start(telegram_message(id: 5)) do |first|
+        first.preview_id = 20
+        preview = telegram_message(id: 20)
+        2.times do |index|
+          status = TelegramReplyControls.start(telegram_message(id: 21 + index, reply_to: preview)) { |turn| observed << turn.source.message_id }
+          assert_equal :queued, status
+        end
+        assert_empty jobs
+        assert_equal :started, TelegramReplyControls.start(telegram_message(id: 30, topic: 56)) { observed << :independent }
+        jobs.shift.call
+        observed << :parent_delivered
+      end
+      jobs.shift.call
+      assert_equal 1, jobs.size
+      jobs.shift.call until jobs.empty?
+    end
+    assert_equal [:independent, :parent_delivered, 21, 22], observed
+  end
+
+  def test_stop_can_target_a_waiting_turn_without_stopping_the_active_answer
+    jobs = []
+    executor = Object.new
+    executor.define_singleton_method(:post) { |&work| jobs << work; true }
+    stopped = []
+    TelegramReplyControls.stub(:scheduler, TelegramReplyControls::Scheduler.new(executor)) do
+      waiting = telegram_message(id: 6)
+      TelegramReplyControls.start(telegram_message(id: 5)) do |first|
+        TelegramReplyControls.start(waiting) { |second| stopped << second.stopped? }
+        refute TelegramReplyControls.stop(telegram_message(id: 7, uid: 8, reply_to: waiting), 8)
+        assert TelegramReplyControls.stop(telegram_message(id: 8, reply_to: waiting), 7)
+        stopped << first.stopped?
+      end
+      jobs.shift.call until jobs.empty?
+    end
+    assert_equal [false, true], stopped
+  end
+
+  def test_overlapping_bot_requests_get_real_replies_instead_of_a_busy_notice
+    jobs = []
+    executor = Object.new
+    executor.define_singleton_method(:post) { |&work| jobs << work; true }
+    api = Object.new
+    sent = []
+    api.define_singleton_method(:sendMessage) do |params|
+      sent << params
+      { 'message_id' => 100 + sent.size }
+    end
+    bot = OpenStruct.new(api: api)
+    settings = Settings.telegram.merge('reply_streaming' => true, 'rich_messages' => false)
+    Settings.stub(:telegram, settings) do
+      BotDispatcher.stub(:authorized?, true) do
+        TelegramReplyControls.stub(:scheduler, TelegramReplyControls::Scheduler.new(executor)) do
+          [5, 6].each do |id|
+            BotDispatcher.handle_message(bot, telegram_message(id: id, text: 'бот?'))
+          end
+          assert_equal 1, jobs.size
+          assert_empty sent
+          jobs.shift.call until jobs.empty?
+        end
+      end
+    end
+    assert_equal [5, 6], sent.map { |params| params[:reply_to_message_id] }
+    assert_equal ['Я здесь. Чем помочь?'], sent.map { |params| params[:text] }.uniq
+    assert_equal [5, 6], Message.where(role: 'bot', chat_id: -1001).order(:message_id).pluck(:reply_to_message_id)
+  end
+
+  def test_captionless_audio_rechecks_its_pending_request_after_the_earlier_text_turn
+    jobs = []
+    executor = Object.new
+    executor.define_singleton_method(:post) { |&work| jobs << work; true }
+    sent = []
+    api = Object.new
+    api.define_singleton_method(:sendMessage) { |params| sent << params; { 'message_id' => 80 } }
+    bot = OpenStruct.new(api: api)
+    text = telegram_message(id: 5, chat_id: 7, type: 'private', topic: nil, text: 'бот?')
+    audio = Telegram::Bot::Types::Message.new(**text.to_h.except(:text).merge(
+      message_id: 6, audio: { file_id: 'audio', file_unique_id: 'track', duration: 1 }
+    ))
+    PendingAudioRequest.register(chat_id: 7, uid: 7, text: 'Сделай кавер', message_id: 4, tool: 'cover_audio')
+
+    Settings.stub(:telegram, Settings.telegram.merge('reply_streaming' => true, 'rich_messages' => false)) do
+      BotDispatcher.stub(:authorized?, true) do
+        TelegramReplyControls.stub(:scheduler, TelegramReplyControls::Scheduler.new(executor)) do
+          AudioAttachment.stub(:resolve, ->(*) { flunk 'stale cover started' }) do
+            BotDispatcher.handle_message(bot, text)
+            BotDispatcher.handle_message(bot, audio)
+            assert PendingAudioRequest.pending?(7, 7)
+            assert_equal 1, jobs.size
+            jobs.shift.call until jobs.empty?
+          end
+        end
+      end
+    end
+    refute PendingAudioRequest.pending?(7, 7)
+    assert_equal [5], sent.map { |params| params[:reply_to_message_id] }
+  ensure
+    PendingAudioRequest.clear(7, 7)
   end
 end
 

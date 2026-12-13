@@ -34,6 +34,9 @@ class TelegramReplyProgress
       TelegramReplyControls.drain(4)
       DELIVERY_POOL.shutdown
       LOGGER.warn('Telegram reply delivery drain timed out') unless DELIVERY_POOL.wait_for_termination([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max)
+      unless TelegramReplyControls::POOL.wait_for_termination([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max)
+        LOGGER.warn('Telegram interactive reply drain timed out')
+      end
     end
     Signal.trap('TERM') { exit }
   end
@@ -151,7 +154,7 @@ class TelegramReplyProgress
 
   # A single animation per chat keeps edits ordered. If workers are busy,
   # the responder can deliver the final message immediately.
-  def enqueue(reply)
+  def enqueue(reply, inline: false)
     return false unless @message_id.is_a?(Integer) && @message_id.positive?
 
     chat_id = @target.fetch(:chat_id)
@@ -166,7 +169,7 @@ class TelegramReplyProgress
       return false
     end
 
-    DELIVERY_POOL.post do
+    deliver = lambda do
       if @live_reply.message_id
         LOGGER.debug "[chat=#{chat_id}] Telegram final reply edit started"
       else
@@ -180,10 +183,22 @@ class TelegramReplyProgress
     ensure
       IN_FLIGHT.delete(chat_id)
     end
+    if inline
+      deliver.call
+      true
+    else
+      DELIVERY_POOL.post(&deliver)
+    end
   rescue Concurrent::RejectedExecutionError
     IN_FLIGHT.delete(chat_id)
     LOGGER.debug "[chat=#{chat_id}] Telegram reply preview skipped: workers busy"
     false
+  end
+
+  # Already outside Telegram's update listener. Keep this conversation's
+  # turn until final delivery records its reply or journals a deferred edit.
+  def deliver_in_order(reply, &delivery)
+    enqueue(reply, inline: true, &delivery)
   end
 
   def pause(seconds = @private_chat ? FRAME_INTERVAL : TelegramLiveReply::EDIT_INTERVAL)

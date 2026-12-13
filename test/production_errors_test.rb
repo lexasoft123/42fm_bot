@@ -1331,7 +1331,7 @@ class GptHelpersWrapperTest < BotTest
                 command.define_singleton_method(:execute) do |turn:|
                   CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress)
                 end
-                responder.send(:run_answer, command, turn)
+                responder.send(:run_answer, turn) { |active| command.execute(turn: active) }
               end
             end
           end

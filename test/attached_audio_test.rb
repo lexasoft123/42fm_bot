@@ -151,7 +151,7 @@ class RecentChatAudioLookbackTest < BotTest
   def msg(**attrs)
     defaults = { audio: nil, voice: nil, document: nil, video: nil,
                  video_note: nil, animation: nil, reply_to_message: nil,
-                 message_thread_id: nil, chat: nil }
+                 message_thread_id: nil, chat: nil, message_id: nil }
     Struct.new(*defaults.keys).new(*defaults.merge(attrs).values_at(*defaults.keys))
   end
 
@@ -173,6 +173,13 @@ class RecentChatAudioLookbackTest < BotTest
   def test_lookback_returns_nil_when_no_recent_attachments
     20.times { |i| make_msg_row(message_id: i + 1, body: 'just text') }
     assert_nil AttachedAudioHarness.new(message: msg, chat_id: CHAT).attached_audio
+  end
+
+  def test_waiting_request_cannot_pick_an_audio_upload_sent_after_it
+    make_msg_row(message_id: 1, attachment_file_id: 'EARLIER')
+    make_msg_row(message_id: 3, attachment_file_id: 'LATER')
+    result = AttachedAudioHarness.new(message: msg(message_id: 2), chat_id: CHAT).attached_audio
+    assert_equal 'EARLIER', result[:file_id]
   end
 
   def test_lookback_skips_attachments_in_other_chats

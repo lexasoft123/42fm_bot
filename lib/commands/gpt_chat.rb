@@ -132,8 +132,14 @@ module Commands
       quote_text ||= flatten_rich_quote(quoted.rich_texts).presence if quoted.respond_to?(:rich_texts)
       forward = target.forward_origin if target.respond_to?(:forward_origin)
       edited = target.edit_date if target.respond_to?(:edit_date)
+      body = target.text.presence || target.caption.presence
+      if role == 'bot' && target.caption.blank?
+        scope = Message.where(chat_id: chat_id, role: 'bot', message_id: target.message_id)
+        scope = scope.where(message_thread_id: message.message_thread_id) if forum_chat || message.chat.type == 'private'
+        body = scope.pick(:body).presence || body
+      end
       { 'id' => target.message_id, 'thread' => thread_id, 'role' => role, 'who' => author,
-        'msg' => target.text.presence || target.caption.presence,
+        'msg' => body,
         'quote' => quote_text, 'reply_to' => parent&.message_id,
         'fwd' => (true if forward), 'edited' => (true if edited) }.compact
     end

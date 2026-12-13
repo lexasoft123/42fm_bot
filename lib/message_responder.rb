@@ -120,7 +120,7 @@ class MessageResponder
 
   private
 
-  def deliver_response(result)
+  def deliver_response(result, ordered: false)
     return unless result
 
     if @matched_command == Commands::GptChat && result&.type == :text
@@ -133,7 +133,7 @@ class MessageResponder
       end
     end
     LOGGER.debug "[chat=#{@chat_id}] #{self.class.name}#respond: delivering #{result&.type}"
-    deliver(result)
+    ordered ? deliver(result, ordered: true) : deliver(result)
   end
 
   def report_response_error(e)
@@ -185,7 +185,9 @@ class MessageResponder
   # Replies without reply_to_message_id (plain command output) can't be
   # matched, so such a command may answer twice after a restart.
   def already_answered?
-    answered = Message.where(chat_id: @chat_id, role: 'bot', reply_to_message_id: message.message_id).exists?
+    answered = Message.where(chat_id: @chat_id, role: 'bot', reply_to_message_id: message.message_id).exists? ||
+      BackgroundTask.pending.where(chat_id: @chat_id, task_type: 'failure_notice')
+                    .where("CASE WHEN json_valid(params) THEN json_extract(params, '$.reply_origin') END = ?", message.message_id).exists?
     LOGGER.info "[chat=#{@chat_id}] replay guard: #{answered ? 'skipped' : 're-dispatching unanswered'} msg=#{message.message_id}"
     answered
   rescue ActiveRecord::StatementInvalid => e
@@ -250,13 +252,25 @@ class MessageResponder
   def run_pending_audio_followup
     return unless message.chat&.type == 'private' && @user
     return unless message.audio || message.document&.mime_type&.start_with?('audio/')
+    if @async_ai
+      return unless PendingAudioRequest.pending?(@chat_id, @user.uid)
+
+      @matched_command = Commands::GptChat
+      result = enqueue_answer { |turn| pending_audio_command&.execute(turn: turn) }
+      return deliver_response(result)
+    end
+
+    deliver(pending_audio_command&.execute)
+  end
+
+  def pending_audio_command
     entry = PendingAudioRequest.take(@chat_id, @user.uid)
     return unless entry
 
     LOGGER.info "[chat=#{@chat_id}] #{self.class.name}#respond: audio follow-up for pending #{entry[:tool]} request"
     ctx = CommandContext.new(bot: @bot, message: @message, user: @user, chat_id: @chat_id,
                              radio: @radio, reply_master: @reply_master, cmd: entry[:text])
-    deliver(Commands::GptChat.new(ctx).execute)
+    Commands::GptChat.new(ctx)
   end
 
   def dispatch(ctx)
@@ -265,7 +279,9 @@ class MessageResponder
       if command.match?
         LOGGER.info "[chat=#{@chat_id}] #{self.class.name}#dispatch: matched #{klass.name}"
         @matched_command = klass
-        return enqueue_answer(command) if @async_ai && klass == Commands::GptChat
+        if @async_ai && klass == Commands::GptChat
+          return enqueue_answer { |turn| command.execute(turn: turn) }
+        end
 
         return command.execute
       end
@@ -273,18 +289,21 @@ class MessageResponder
     nil
   end
 
-  def enqueue_answer(command)
-    status = TelegramReplyControls.start(message) { |turn| run_answer(command, turn) }
-    return unless status == :busy
-
-    CommandResult.text('Бот уже отвечает. Попробуй чуть позже.', reply_to_message_id: message.message_id)
+  def enqueue_answer(&answer)
+    status = TelegramReplyControls.start(message) { |turn| run_answer(turn, &answer) }
+    case status
+    when :full
+      CommandResult.text('Очередь ответов заполнена. Запрос не принят.', reply_to_message_id: message.message_id)
+    when :unavailable
+      CommandResult.text('Не удалось принять запрос.', reply_to_message_id: message.message_id)
+    end
   end
 
-  def run_answer(command, turn)
+  def run_answer(turn)
     catch(:telegram_answer_stopped) do
       turn.checkpoint!
-      result = command.execute(turn: turn)
-      return deliver_response(result) if turn.complete!
+      result = yield(turn)
+      return deliver_response(result, ordered: true) if turn.complete!
 
       return if turn.interrupted?
 
@@ -303,7 +322,7 @@ class MessageResponder
   # direct create (MessageSender#send returns the bare message_id); media
   # types reuse Message.persist_bot_reply, which extracts id + thread_id
   # from the raw Telegram response.
-  def deliver(result, frames: nil)
+  def deliver(result, frames: nil, ordered: false)
     return unless result
     case result.type
     when :text
@@ -314,7 +333,8 @@ class MessageResponder
         return
       end
       if progress && !frames
-        return if progress.enqueue(result.payload) { |prefixes| deliver(result, frames: prefixes) }
+        delivery = ->(prefixes) { deliver(result, frames: prefixes) }
+        return if ordered ? progress.deliver_in_order(result.payload, &delivery) : progress.enqueue(result.payload, &delivery)
 
         frames = [] if live&.published?
       end
