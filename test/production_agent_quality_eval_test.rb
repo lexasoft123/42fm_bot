@@ -23,7 +23,11 @@ when 'agent'
 
     def test_quality_explicit_research_keeps_its_branch_after_a_prior_explanation
       stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
-      Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'synchronous search' })
+      observed = []
+      Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search', handler: ->(args, ctx) {
+        observed << [args['query'], ctx[:forum_thread_id]]
+        'Летнее расписание не опубликовано.'
+      })
       sender = { uid: @user.uid }
       context = [
         { id: 501, role: 'user', who: sender, thread: 40, msg: 'Объясни что написано в первом документе' },
@@ -34,15 +38,17 @@ when 'agent'
       question = 'Проверь, когда закрывается городская библиотека в воскресенье. ' +
         'Уточни расписание обычного читального зала в выходной день и назови страницу, которая подтверждает часы. ' +
         'Объясни, действует ли это расписание сейчас или было заменено на летнее по объявлению библиотеки.'
-      FakeGptMaster.enqueue(anthropic_text('Попробуем проверить.'))
+      query = 'городская библиотека воскресенье летнее расписание'
+      FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => query, 'media_type' => 'text' }),
+                            anthropic_text('Уточнить летние часы не удалось.'))
 
-      reply = build_runner(text: question, user: @user, message_id: 505, context: context,
+      build_runner(text: question, user: @user, message_id: 505, context: context,
                            reply_to_message_id: 504, forum_thread_id: 40).run
 
-      task = BackgroundTask.find_by!(task_type: WebSearch::TASK_TYPE)
-      assert_equal question, task.params_hash['question']
-      assert_equal 40, task.params_hash['forum_thread_id']
-      assert_includes reply, "задача ##{task.id}"
+      assert_equal [[query, 40]], observed
+      assert_includes FakeGptMaster.calls.last[:messages].inspect, question
+      assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Летнее расписание не опубликовано.'
+      assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
     end
 
     def test_quality_satire_preserves_the_request_and_returns_the_queued_receipt

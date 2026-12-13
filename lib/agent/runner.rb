@@ -19,7 +19,6 @@ module Agent
     MAX_ITERATIONS = 5
     MAX_HISTORY_RESULT_LENGTH = 16_000
     MAX_TOOL_RESULT_LENGTH = 2000
-    TOOL_RESULT_PREVIEW_CHARS = 600
     # Per-iteration latency above this threshold gets a WARN-level log so
     # slow API calls show up in `grep WARN log/bot.log` without having to
     # parse every iteration line. Pile-up of slow iterations is what
@@ -38,7 +37,6 @@ module Agent
     PHOTO_FACT_PROMPT = /(?:(?:рас?скажи|скажи|ответь|tell\s+me)\s+)?#{PHOTO_FACT_QUESTION}/i
     PHOTO_SUBJECT_PRONOUN = /(?<![[:alnum:]])(?:он|она|они|его|ее|её|их|ему|ей|им|he|she|they|him|her|his|their)(?![[:alnum:]])/i
     BIRTH_DATE_QUESTION = /(?:когда.{0,80}\sродил(?:ся|ась|ись)|дата\s+рождения|when.{0,80}\bborn\b|date of birth)/i
-    SEARCH_REQUEST = /(?<![[:alpha:]])(?:погугли|загугли|найди|поищи|проверь|google|search|find|look\s+up|verify)(?![[:alpha:]])/i
     EXPLICIT_WEB_SEARCH = /(?<![[:alpha:]])(?:погугли|загугли|(?:найди|поищи)\s+в\s+интернете|google|search\s+the\s+web|look\s+up\s+online)(?![[:alpha:]])/i
     PROOF_FOLLOWUP = ChatContext::PROOF_FOLLOWUP
     PRIVATE_PROOF_SUBJECT = /
@@ -61,17 +59,6 @@ module Agent
     CURRENT_TIME_TERM = /(?<![[:alpha:]])(?:сейчас|сегодня|текущ[[:alpha:]]+|актуальн[[:alpha:]]+|current(?:ly)?|today|now)(?![[:alpha:]])/i
     SEARCH_CREATIVE_OUTPUT = /(?:стих[[:alpha:]]*|рассказ[[:alpha:]]*|шутк[[:alpha:]]*|картинк[[:alpha:]]*|изображени[[:alpha:]]*|песн[[:alpha:]]*|трек[[:alpha:]]*|видео|poem|story|joke|image|picture|song|track|video)/i
     SEARCH_FOLLOWUP_ACTION = /(?:поставь|включи|закажи|удали|отмени|нарисуй|сочини|play|queue|remove|cancel|draw|(?:напиши|создай|сгенерируй|сделай|write|create|generate|make)(?=[^.!?;]{0,80}#{SEARCH_CREATIVE_OUTPUT}))(?![[:alpha:]])/i
-    SEARCH_RESULT_REFERENCE = /(?:по\s+(?:результатам|итогам|найденн[[:alpha:]]+|ним|ней|нему)|на\s+основе\s+(?:эт[[:alpha:]]+|найденн[[:alpha:]]+|результат[[:alpha:]]+|их)|(?:based\s+on|using)\s+(?:the\s+)?(?:results?|findings?|that|them|it))/i
-    SEARCH_FOLLOWUP_REFERENCE = /(?<![[:alpha:]])(?:#{SEARCH_RESULT_REFERENCE}|найденн[[:alpha:]]+|его|её|ее|их|это|такое|it|them|that)(?![[:alpha:]])/i
-    SEARCH_INDEPENDENT_READ_TOOLS = %w[radio_current_track radio_queue radio_listeners radio_history radio_meta task_status].freeze
-    SEARCH_COMPANION_OUTPUT_TOOLS = (SEARCH_INDEPENDENT_READ_TOOLS + %w[radio_search radio_request radio_remove weather horoscope get_random_phrase]).freeze
-    SEARCH_COMPANION_ACTION_TOOLS = %w[generate_image make_award compose_song add_vocals cover_audio cover_art convert_to_wav separate_vocals cancel_task].freeze
-    SEARCH_CONTEXT_TOOLS = %w[load_messages knowledge_search fetch_page].freeze
-    SEARCH_ACTION_CONNECTOR = /(?:(?:и|а)\s+)?(?:потом|затем)|и|(?:and\s+)?then|and/i
-    SEARCH_SEPARATE_ACTION = /(?:#{SEARCH_FOLLOWUP_ACTION}|(?:установи|добавь|запомни|забудь|сохрани|сними|переозвучь|отдели|конвертируй|set|save|remember|forget|add|revoke|convert)(?![[:alpha:]]))/i
-    SEARCH_COMPANION_LIMIT = 5
-    SEARCH_COMPANION_MAX_CHARS = 600
-    SEARCH_KIND_BY_MEDIA = { 'text' => :web, 'photo' => :photo, 'gif' => :gif }.freeze
     INTEGRITY_NUDGE = 'Предыдущий текст содержит внутренний синтаксис агента или вызова инструмента. ' \
                       'Перепиши только пользовательский ответ обычным русским текстом. Не показывай ' \
                       'рассуждения, JSON, имена функций, служебные поля и не вызывай инструменты. ' \
@@ -136,14 +123,15 @@ module Agent
       # tool results, then the setting upgrades to agent_vision.
       @pending_images = []
       @pending_image_source_ids = []
+      @search_result_urls = []
+      @search_queries_by_url = {}
+      @media_search_results = {}
       @text_search_queries = []
       @text_search_evidence = false
       @text_search_covered = []
       @text_search_sources = []
       @loaded_quote_rows = []
       @search_fallback_links = []
-      @queued_search_inputs = {}
-      @search_companion_outputs = []
       @weather_city_coverage = Hash.new { |hash, key| hash[key] = [] }
       @image_call_cache = {}
       @photo_search_attempted = false
@@ -169,7 +157,8 @@ module Agent
                      memory_question: memory_question,
                      image_prompt_context: context,
                      image_prompt_knowledge: knowledge,
-                     record_text_search: method(:record_text_search),
+                     record_text_search: method(:record_search_discovery),
+                     record_page: method(:record_page),
                      record_search_fallback_links: ->(links) { @search_fallback_links |= links },
                      message_id: message_id,
                      reply_to_message_id: reply_to_message_id,
@@ -210,8 +199,10 @@ module Agent
         status = sanitize_telegram_identity_links(@last_status_display)
         result = "#{status}\n#{result}" unless result.include?(status)
       end
-      result = finish_public_nickname_search(result) if @public_nickname_search
       @turn_status = classify_turn_status(result)
+      if @public_nickname_search && !public_nickname_web?
+        result = [result, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'].join("\n\n")
+      end
       with_search_fallback_links(result)
     rescue GptMaster::RefusalError
       @turn_status = 'provider_refusal'
@@ -221,7 +212,6 @@ module Agent
       @turn_status = 'provider_balance_error'
       result = deterministic_status_fallback || deterministic_action_fallback ||
         (@user_initiated ? 'Не могу ответить: у провайдера модели закончился баланс.' : '')
-      result = finish_public_nickname_search(result) if @public_nickname_search
       with_search_fallback_links(result)
     rescue => e
       @turn_status = 'exception'
@@ -235,12 +225,6 @@ module Agent
       if @personal_event_unresolved
         return 'Ты спрашиваешь о событии с участником чата или хочешь общую информацию о болезни?'
       end
-      if @user_initiated && @tools_enabled && !local_search_only? && queued_search_available? &&
-         (query = WebSearch.refinement_query(@text, chat_id: @chat_id, thread_id: @tool_ctx[:forum_thread_id],
-           reply_id: @tool_ctx[:reply_to_message_id], forum_chat: @tool_ctx[:forum_chat]))
-        @queued_search_inputs[:web] = [:web, query]
-        return finish_queued_search(refinement: true)
-      end
       return PROOF_CLARIFICATION if proof_followup? && !private_proof_followup? && !proof_subject
 
       if @user_initiated && @photo_source_present && ImageGen::EditIntent.age_change?(@text) &&
@@ -249,16 +233,10 @@ module Agent
       end
 
       if photo_lookup_requested?
-        subject = queued_search_enabled? ? canonical_photo_search_query : photo_lookup_subject
-        unless subject
+        subject = photo_lookup_subject
+        unless subject&.any? { |token| !token.match?(PHOTO_SUBJECT_PRONOUN) }
           @photo_clarification = true
           return 'Уточни, чьё или какое фото нужно найти.'
-        end
-        if queued_search_available? && existing_photo_lookup? && request_clauses.one? &&
-           !subject.match?(/[,;:\n]|\s(?:и|and|then)\s|(?<![[:alpha:]])#{SEARCH_FOLLOWUP_ACTION}/i) &&
-           @text.to_s.match?(/\A\s*(?:фото|photos?)\s+#{Regexp.escape(subject)}[.!]?\s*\z/i)
-          collect_queued_search('query' => subject, 'media_type' => 'photo')
-          return finish_queued_search
         end
       end
       system_prompt, user_content = build_initial_content
@@ -267,10 +245,9 @@ module Agent
         exclusions = @excluded_tools.dup
         exclusions |= HindsightMemory::TOOLS unless @user_initiated && HindsightMemory.available_for_lookup?(@chat_id)
         exclusions |= %w[google_search fetch_page] if personal_event_context?
-        exclusions |= ['fetch_page'] if queued_search_enabled?
         if local_search_only?
           local_tools = ['load_messages']
-          local_tools << 'google_search' if public_nickname_web? && search_tool_available?
+          local_tools << 'google_search' if public_nickname_web?
           exclusions |= ToolRegistry.tools.map(&:name) - local_tools
         end
         ToolRegistry.definitions_for(user_role: @user.role, api_type: @api_type, exclude_names: exclusions)
@@ -278,7 +255,7 @@ module Agent
         []
       end
 
-      alog :info, "START user=#{@user.name} (#{@user.role})\nREQUEST: #{@text}"
+      alog :info, "START user=#{@user.name} (#{@user.role})"
 
       generate_image_called = false
       watchdog_fired        = false
@@ -288,6 +265,12 @@ module Agent
       sqlite_evidence       = []
       task_status_called    = false
       status_watchdog_fired = false
+
+      if WebSearch.enabled? && @tools_enabled && @user_initiated && !local_search_only? && !personal_event_context? &&
+         (prior_search = WebSearch.refinement_context(@text, chat_id: @chat_id, thread_id: @tool_ctx[:forum_thread_id],
+           reply_id: @tool_ctx[:reply_to_message_id], forum_chat: @tool_ctx[:forum_chat]))
+        append_user_nudge(messages, "Пользователь уточняет предыдущий поиск. Исходный вопрос и поисковый запрос: #{prior_search.to_json}")
+      end
 
       if image_content_question?
         # GptChat may know the reply target even if its first download failed.
@@ -311,11 +294,8 @@ module Agent
         raw = request_model(messages, system_prompt, tools, live_answer: true)
         unless raw
           return '' unless @user_initiated
-          if queued_search_enabled? && compound_photo_search_edit?
-            perform_compound_photo_search unless @photo_search_attempted
-            return finish_queued_search if @queued_search_inputs.any?
-          end
-          return deterministic_status_fallback || queue_explicit_search || deterministic_action_fallback ||
+          return 'Модель не ответила. Поиск не выполнен.' if i.zero? && public_nickname_web?
+          return deterministic_status_fallback || deterministic_action_fallback ||
             @search_denial_fallback || @action_timeout_reply ||
             (factual_search_required? && !search_evidence_complete? ? unverified_search_reply : SAFE_FAILURE_REPLY)
         end
@@ -334,19 +314,42 @@ module Agent
           text = extract_text(raw)
           return deterministic_status_fallback if text.to_s.strip.empty? && deterministic_status_fallback
           if text.to_s.strip.empty? && (acknowledgement = deterministic_action_fallback)
-            return queue_explicit_search || acknowledgement
+            return acknowledgement
           end
           if compound_photo_search_edit?
             perform_compound_photo_search unless @photo_search_attempted
-            return finish_queued_search if @queued_search_inputs.any?
             return compound_photo_search_reply
           end
-          queued = queue_explicit_search
-          return queued if queued
+          if (url = pending_direct_page) && !@direct_page_checked
+            @direct_page_checked = true
+            args = { 'url' => url }
+            result = execute_tool('fetch_page', args)
+            return @action_timeout_reply if @action_timeout_reply
+            if @page_attempted == url
+              return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page
+              messages << build_watchdog_call('fetch_page', "read_link_#{i}", args)
+              messages << build_tool_result_message("read_link_#{i}", result)
+              next
+            end
+            # The authorization check can establish that the URL is input text
+            # and the answer needs no network access. Keep the local draft.
+          end
+          if i.zero? && !tools.empty? && tools.any? { |tool| (tool[:name] || tool.dig(:function, :name)) == 'google_search' } &&
+             @user_initiated && (public_nickname_web? || (!local_search_only? && !supplied_text_for_explanation? &&
+               (proof_followup? || routing_text.match?(EXPLICIT_RESEARCH))))
+            messages << build_assistant_message(raw)
+            append_user_nudge(messages, 'Пользователь явно попросил проверить открытый источник. Вызови fetch_page для присланной ссылки или google_search для поиска, затем ответь по полученным данным.')
+            @search_nudged = true
+            next
+          end
           if factual_search_required? && !search_evidence_complete? && (!trusted_simple_acknowledgement || medical_factual_request?) && @text_search_queries.size < 2 && !@search_nudged && i < MAX_ITERATIONS - 1
             @search_nudged = true
             messages << build_assistant_message(raw)
-            append_user_nudge(messages, 'Выполни google_search с media_type text для ещё не проверенной части запроса. Укажи предмет и нужные сведения. Если уже искал, попробуй другой запрос. Ответь по существу найденного. Если ответа нет, коротко скажи, чего не знаешь.')
+            if @search_result_urls.any? && evidence_needs.any? { |clause| current_external_question?(clause) }
+              append_user_nudge(messages, 'Открой найденную страницу через fetch_page и проверь актуальные данные в тексте источника. Если не удалось проверить, коротко скажи об этом.')
+            else
+              append_user_nudge(messages, 'Выполни google_search с media_type text для ещё не проверенной части запроса. Укажи предмет и нужные сведения. Если уже искал, попробуй другой запрос. Ответь по существу найденного. Если ответа нет, коротко скажи, чего не знаешь.')
+            end
             next
           end
           if !memory_reviewed && memory_reads_only && (i.zero? || sqlite_evidence.any?) &&
@@ -469,7 +472,7 @@ module Agent
             next
           end
 
-          alog :info, "DONE (#{i + 1} iteration#{i > 0 ? 's' : ''}, stop=#{stop}, no tools, took=#{iter_ms}ms)\nRESPONSE: #{text[0..500]}#{text.length > 500 ? '...' : ''}"
+          alog :info, "DONE (#{i + 1} iteration#{i > 0 ? 's' : ''}, stop=#{stop}, no tools, took=#{iter_ms}ms)"
           return finalize_output(text, messages: messages, system_prompt: system_prompt,
                                  tools: tools, iteration: i + 1, raw: raw)
         end
@@ -502,7 +505,7 @@ module Agent
           next
         end
 
-        alog :info, "iteration #{i + 1} [stop=#{stop} took=#{iter_ms}ms]: #{tool_calls.map { |t| "#{t[:name]}(#{t[:input].to_json})" }.join(', ')}"
+        alog :info, "iteration #{i + 1} [stop=#{stop} took=#{iter_ms}ms]: #{tool_calls.map { |t| t[:name] }.join(', ')}"
         messages << build_assistant_message(raw)
 
         memory_reads_only &&= tool_calls.all? { |tc| %w[load_messages knowledge_search hindsight_recall hindsight_reflect].include?(tc[:name]) }
@@ -514,26 +517,29 @@ module Agent
             tc[:name] == 'knowledge_search' && tc[:input] == { 'query' => (@tool_ctx[:memory_question] || @text) }
           end
         ordered_calls = duplicate_lookup && tool_calls.first[:name] == 'knowledge_search' ? tool_calls.reverse : tool_calls
-        # Establish whether the proposed search is authorized before applying
-        # its companion-action restrictions, even when the model lists it last.
-        if search_tool_available? && !local_search_only?
-          searches, others = ordered_calls.partition { |tc| tc[:name] == 'google_search' }
-          ordered_calls = searches + others
+        # Resolve web reads before a same-batch action. A rejected search has
+        # no evidence to wait for and must not suppress a separately authorized action.
+        reads, others = ordered_calls.partition do |call|
+          call[:name] == 'fetch_page' || (call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text')
         end
-        ordered_calls.each do |tc|
+        @web_read_executed = false
+        (reads + others).each do |tc|
+          if @web_read_executed && !reads.include?(tc) && !%i[read external_read].include?(ToolRegistry.find(tc[:name])&.effect)
+            messages << build_tool_result_message(tc[:id], 'Действие ещё не выполнено. Прочитай результаты поиска и затем вызови его отдельно, если требуется.')
+            next
+          end
           generate_image_called = true if tc[:name] == 'generate_image'
           tool_t0  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           result   = execute_tool(tc[:name], tc[:input])
           sqlite_evidence << result.to_s[0, 4000] if tc[:name] == 'knowledge_search' && sqlite_evidence.size < 3
           tool_ms  = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - tool_t0) * 1000).round
-          alog :info, "  #{tc[:name]} took=#{tool_ms}ms → #{result[0..TOOL_RESULT_PREVIEW_CHARS]}#{result.length > TOOL_RESULT_PREVIEW_CHARS ? '...' : ''}"
+          alog :info, "  #{tc[:name]} took=#{tool_ms}ms result_chars=#{result.length}"
           messages << build_tool_result_message(tc[:id], result)
           if duplicate_lookup && tc[:name] == 'hindsight_recall' && (receipt = simple_memory_receipt(memory_reads_only))
             return receipt
           end
         end
 
-        return finish_queued_search if @queued_search_inputs.any? && !@public_nickname_search
         return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
 
         if tool_calls.one? && tool_calls.first[:name] == 'compose_song' && @last_action_tool == 'compose_song' && @single_song
@@ -557,8 +563,6 @@ module Agent
       # Safety: MAX_ITERATIONS hit without the agent producing a final text response.
       # Append an explicit instruction, then call without tools so the model must
       # commit to text using whatever information it has already gathered.
-      queued = queue_explicit_search
-      return queued if queued
       alog :warn, "MAX_ITERATIONS (#{MAX_ITERATIONS}) reached, forcing no-tool finalizer"
       messages << build_tool_budget_instruction
       @progress&.call(:thinking)
@@ -567,7 +571,7 @@ module Agent
         alog :warn, "forced-final produced empty reply even with explicit instruction — falling back to stub"
         text = SAFE_FAILURE_REPLY
       end
-      alog :info, "DONE (#{MAX_ITERATIONS} iterations, forced final)\nRESPONSE: #{text[0..500]}#{text.length > 500 ? '...' : ''}"
+      alog :info, "DONE (#{MAX_ITERATIONS} iterations, forced final)"
       finalize_output(text, messages: messages, system_prompt: system_prompt,
                       tools: tools, iteration: MAX_ITERATIONS)
     end
@@ -791,7 +795,8 @@ module Agent
       @turn_llm_calls += 1 if @turn_metrics_active
       GptMaster.new(messages, setting: @setting,
                     chat_id: @chat_id, user_uid: @user&.uid, purpose: 'agent',
-                    system_prompt: system_prompt, report_errors: @report_errors)
+                    system_prompt: system_prompt, report_errors: @report_errors,
+                    debug_dump: !@web_tool_seen && referenced_urls.empty?)
     end
 
     def request_model(messages, system_prompt, tools, live_answer: false)
@@ -809,7 +814,7 @@ module Agent
     end
 
     def live_answer_allowed?
-      @user_initiated && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
+      @user_initiated && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
         !factual_search_required? && !medical_factual_request? && !exact_quote_request? &&
         !attribution_request?(@text) && !proof_followup? && !private_proof_followup? &&
         !task_status_request_args && !operational_followup_request? && !image_request_unanswered? &&
@@ -864,8 +869,8 @@ module Agent
         content += "\n\n[Пользователь прислал исходный текст для пересказа или объяснения. Объясни присланный текст и помечай его утверждения как утверждения источника. Проверка актуальности нужна по отдельному запросу.]"
       elsif @local_chat_lookup
         content += "\n\n[Ответь по истории этой темы и фактам чата. Сначала установи, кого или что здесь называют указанным именем. Подавай записи как сведения чата. Если имя неоднозначно или сведений мало, скажи об этом или попроси уточнить. В этой части ответа не делай выводов о том, что можно найти в открытых источниках.]"
-        if public_nickname_web? && search_tool_available?
-          content += "\n[Пользователь также явно попросил поискать в интернете. Вызови google_search с именем из запроса и media_type text, затем дай ответ по фактам чата. Не добавляй к поисковому запросу сведения из чата или найденную там личность. Результат публичного поиска придёт отдельно.]"
+        if public_nickname_web?
+          content += "\n[Пользователь также явно попросил поискать в интернете. Вызови google_search с именем из запроса и media_type text, затем дай ответ по фактам чата. Не добавляй к поисковому запросу сведения из чата или найденную там личность. Ответь по истории и найденным источникам в одной реплике.]"
         end
       elsif private_proof_followup?
         content += "\n\n[Проверь слова участников по сообщениям в этой теме. Если нужного сообщения нет, запроси точную ссылку или скажи, что авторство неизвестно.]"
@@ -982,6 +987,7 @@ module Agent
 
     def execute_tool(name, input)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
+      @web_tool_seen = true if %w[fetch_page google_search].include?(name)
       @turn_tool_calls += 1 if @turn_metrics_active
       unless @tools_enabled
         alog :warn, "blocked tool #{name} while tools are disabled"
@@ -994,23 +1000,34 @@ module Agent
       if %w[google_search fetch_page].include?(name.to_s) && personal_event_context?
         return 'Это вопрос о прошлом событии в чате. Проверь локальные факты или историю.'
       end
-      if @excluded_tools.include?(name.to_s) || (name == 'fetch_page' && queued_search_enabled?)
+      if @excluded_tools.include?(name.to_s)
         alog :warn, "blocked excluded tool #{name}"
         return JSON.generate(status: 'error', source: "tool.#{name}",
                              message: 'tool is unavailable for this turn')
       end
 
-      if %w[google_search fetch_page].include?(name) && supplied_text_for_explanation?
+      if name == 'fetch_page'
+        urls = referenced_urls + @search_result_urls
+        return 'Укажи ссылку из запроса, сообщения, на которое ответили, или результатов поиска.' unless input.is_a?(Hash) && urls.include?(input['url'])
+      end
+      if %w[google_search fetch_page].include?(name) && supplied_text_for_explanation? &&
+         !(name == 'fetch_page' && URI::DEFAULT_PARSER.extract(@text, %w[http https]).include?(input['url']))
         return 'Объясни исходный текст пользователя. В этом запросе не нужно искать или перепроверять источник.'
       end
-      if name == 'google_search' && public_nickname_web? && search_tool_available?
-        collect_public_nickname_search
-        return 'Запрос по открытому интернету подготовлен. Дай текущий ответ по истории и фактам чата.'
-      end
-      if local_search_only? && name != 'load_messages'
+      public_lookup = name == 'google_search' && public_nickname_web? && !private_proof_followup?
+      input = { 'query' => @public_nickname_search.fetch(:query), 'media_type' => 'text' } if public_lookup
+      if local_search_only? && name != 'load_messages' && !public_lookup
         return 'Проверяй переписку по сообщениям этого чата. Внешний поиск для этой проверки не нужен.'
       end
-      if name == 'google_search' && proof_followup? && !queued_search_enabled?
+      if name == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' &&
+         @user_initiated && !public_lookup && !proof_followup? && !@direct_link_hint_given &&
+         !@excluded_tools.include?('fetch_page') && ToolRegistry.find('fetch_page') && !@denied_tools.include?('fetch_page') &&
+         !@text.match?(EXPLICIT_RESEARCH) && (url = preferred_page_url) && url != @page_attempted
+        @direct_link_hint_given = true
+        return "В сообщении есть точная ссылка: #{url}. Если вопрос о ней, вызови fetch_page. Для отдельного вопроса об источниках можно продолжить веб-поиск."
+      end
+
+      if name == 'google_search' && !public_lookup && proof_followup?
         return PROOF_CLARIFICATION unless proof_subject
         return 'Для проверки утверждения нужен текстовый поиск.' unless input.is_a?(Hash) && input['media_type'] == 'text'
 
@@ -1048,15 +1065,6 @@ module Agent
         perform_compound_photo_search unless @photo_search_attempted
         return compound_photo_search_reply
       end
-      if name != 'google_search' && !SEARCH_INDEPENDENT_READ_TOOLS.include?(name) && queued_search_enabled? && search_dependency_query
-        return 'Не выполнял это действие: пока нет результатов поиска.'
-      end
-      if name != 'google_search' && queued_search_enabled? && @queued_search_tool_seen &&
-         (!search_companion_tool?(name) || @search_companion_outputs.size >= SEARCH_COMPANION_LIMIT)
-        @search_companion_deferred ||= !SEARCH_CONTEXT_TOOLS.include?(name) && separate_search_action_requested?
-        return 'Это действие не запускалось вместе с веб-поиском.'
-      end
-
       if name.to_s == 'generate_image' && attachment_only_edit?
         input = input.is_a?(Hash) ? input.dup : {}
         input.delete('source_message_ids')
@@ -1132,13 +1140,6 @@ module Agent
         messages = Settings.replies&.dig('admin_denied') rescue nil
         return messages&.sample || "Ошибка: недостаточно прав для #{name}"
       end
-      if name == 'google_search' && queued_search_enabled?
-        return collect_queued_search(input) do
-          @photo_search_attempted = true if compound_photo
-          @text_search_queries << query if query
-        end
-      end
-
       if tool.resolve_target
         input = tool.resolve_target.call(input, effective_ctx)
         return materialize_result(input) if input.is_a?(Agent::ToolResult)
@@ -1150,8 +1151,18 @@ module Agent
           @action_timeout_reply = ToolAuthorization::TIMEOUT_REPLY
           return @action_timeout_reply
         end
+        @search_denial_fallback = 'Что именно нужно найти?' if name == 'google_search'
         @offer_song_revision ||= name == 'compose_song' && SongRevision.lookup(@tool_ctx, @text, offer_only: true)
         return ToolAuthorization::DENIAL
+      end
+      if name == 'google_search'
+        return 'Поисковый запрос пуст или слишком длинный.' unless input.is_a?(Hash) && valid_search_query?(input['query'])
+        @search_denial_fallback = nil
+        @action_timeout_reply = nil
+      end
+      if name == 'google_search' && %w[photo gif].include?(input['media_type'])
+        media_key = [input['media_type'], input['query'].strip.downcase.gsub(/\s+/, ' ')]
+        return @media_search_results[media_key] if @media_search_results.key?(media_key)
       end
       @photo_search_attempted = true if compound_photo
       @text_search_queries << query if query
@@ -1168,7 +1179,12 @@ module Agent
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
+      @page_attempted = input['url'] if name == 'fetch_page'
+      @web_read_executed = true if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
       result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
+      if name == 'fetch_page' && input['url'] == preferred_page_url
+        @failed_direct_page = result == WebSearch::PAGE_UNAVAILABLE || Agent::ErrorReporter.tool_error_result?(result)
+      end
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'photo' && @photo_search_attempted && compound_photo_search_edit?
         @photo_search_outcome = result.to_s
       end
@@ -1193,7 +1209,6 @@ module Agent
       @current_view_id = nil
       record_task_status_evidence(materialized) if name == 'task_status'
       @last_status_result = materialized if name == 'task_status'
-      record_search_companion(name, result, materialized) if queued_search_enabled?
       output = if name == 'load_messages'
         if materialized.length <= MAX_HISTORY_RESULT_LENGTH
           @loaded_quote_rows.concat(quote_history_rows(materialized)) if local_search_only?
@@ -1203,14 +1218,19 @@ module Agent
         else
           'Окно истории слишком велико. Сообщения не прочитаны. Повтори load_messages с меньшим count.'
         end
+      elsif name == 'fetch_page'
+        materialized.first(16_000)
       else
         truncate(materialized)
       end
+      @media_search_results[media_key] = output if media_key
       @image_call_cache[cache_key] = output if cache_key
       output
     rescue => e
-      alog :error, "tool #{name} error: #{e.class}: #{e.message}"
+      @failed_direct_page = true if name == 'fetch_page' && input.is_a?(Hash) && input['url'] == preferred_page_url
+      alog :error, "tool #{name} error: #{e.class}"
       failure = Agent::ErrorReporter.tool_result(source: "tool.#{name}", error: e)
+      @media_search_results[media_key] = failure if media_key
       @image_call_cache[cache_key] = failure if cache_key
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'photo' && @photo_search_attempted
         @photo_search_outcome = failure
@@ -1245,100 +1265,33 @@ module Agent
       result.action_status&.to_sym || :finished
     end
 
-    def queued_search_enabled?
-      ::WebSearch.enabled?
+    def pending_direct_page
+      url = preferred_page_url
+      return unless url && url != @page_attempted && @tools_enabled && @user_initiated
+      return if @public_nickname_search || @last_action_payload || local_search_only? || personal_event_context? || proof_followup?
+      return if @excluded_tools.include?('fetch_page') || !ToolRegistry.find('fetch_page') || @text.match?(EXPLICIT_RESEARCH)
+      url
     end
 
-    def collect_queued_search(input)
-      return 'Поиск доступен по запросу пользователя.' unless @user_initiated && !status_only_request?
-      return 'Проверяй утверждение по сообщениям в этой теме.' if local_search_only?
+    def preferred_page_url
+      current = URI::DEFAULT_PARSER.extract(@text, %w[http https]).uniq
+      return current.first if current.one?
+      return if current.any?
 
-      kind = queued_search_kind(input)
-      return 'Некорректный запрос для поиска.' unless kind
-      return 'Для этого запроса нужен поиск фото.' if kind == :gif && photo_lookup_requested?
-
-      query = input['query'].strip
-      if proof_followup?
-        return 'Для проверки утверждения нужен текстовый поиск.' unless kind == :web
-
-        query = proof_subject
-        return PROOF_CLARIFICATION unless query
-      end
-      key = kind == :web ? :web : :media
-      previous = @queued_search_inputs.dup
-      previous_seen = @queued_search_tool_seen
-      @queued_search_inputs[key] ||= [kind, query]
-      @queued_search_tool_seen = true
-      decision = search_authorization(queued_search_arguments)
-      unless decision.allowed
-        @search_denial_fallback = @denied_tools.include?('google_search') ? 'Уточни, что хочешь сделать.' : 'Что именно нужно найти?'
-        @search_denial_fallback = ToolAuthorization::TIMEOUT_REPLY if decision.denial_reason == :timeout
-        @queued_search_inputs = previous
-        @queued_search_tool_seen = previous_seen
-        @route_rejected = true
-        return ToolAuthorization::TIMEOUT_REPLY if decision.denial_reason == :timeout
-        return ToolAuthorization::DENIAL
-      end
-      yield if block_given?
-      'Запрос принят для постановки в очередь.'
+      parent = proof_reply
+      return unless parent
+      passage = (parent['quote'].presence || parent['msg']).to_s.strip
+      passage if URI::DEFAULT_PARSER.extract(passage, %w[http https]) == [passage]
     end
 
-    def queued_search_kind(input)
-      return unless input.is_a?(Hash) && input['query'].is_a?(String) && valid_search_query?(input['query'].strip)
-
-      SEARCH_KIND_BY_MEDIA[input['media_type']]
+    def referenced_urls
+      parent = proof_reply
+      text = [@text, parent && (parent['quote'].presence || parent['msg'])].compact.join("\n")
+      URI::DEFAULT_PARSER.extract(text, %w[http https])
     end
 
     def valid_search_query?(query)
       query.present? && query.length <= 600 && query.split.size <= 75
-    end
-
-    def queued_search_available?
-      !local_search_only? && !personal_event_context? && search_tool_available?
-    end
-
-    def search_tool_available?
-      return false unless queued_search_enabled? && @user_initiated && @tools_enabled
-      return false if @excluded_tools.include?('google_search')
-
-      search = ToolRegistry.find('google_search')
-      search && (!search.admin_only || @user.role == 'admin')
-    end
-
-    def queue_explicit_search
-      return unless queued_search_available?
-      dependency_query = search_dependency_query
-      return if status_only_request? || supplied_text_for_explanation? ||
-                (image_request_unanswered? && !dependency_query)
-
-      if existing_photo_lookup?
-        return unless @text.to_s.match?(PHOTO_LOOKUP_PREFIX)
-
-        subject = canonical_photo_search_query
-        return unless subject
-
-        collect_queued_search('query' => subject, 'media_type' => 'photo')
-      elsif dependency_query || @text.to_s.match?(EXPLICIT_RESEARCH) || proof_followup? ||
-            explicit_fact_lookup? ||
-            factual_clauses_for_evidence.any? { |clause| current_external_question?(clause) }
-        return if @photo_clarification
-
-        query = if proof_followup?
-          proof_subject
-        else
-          dependency_query || unverified_web_query.presence || @text.to_s.strip
-        end
-        return PROOF_CLARIFICATION if query.blank?
-
-        collect_queued_search('query' => query, 'media_type' => 'text')
-      end
-      finish_queued_search if @queued_search_inputs.any?
-    end
-
-    def explicit_fact_lookup?
-      request = @text.to_s
-      request.match?(FACT_LOOKUP_PREFIX) && !request.match?(LOCAL_LOOKUP_SUBJECT) &&
-        !search_evidence_complete? && factual_search_required?
     end
 
     def proof_subject
@@ -1429,177 +1382,8 @@ module Agent
       @proof_reply = nil
     end
 
-    def search_dependency_query
-      return unless @user_initiated && !@local_chat_lookup
-
-      original = @text.to_s
-      prose = search_request_prose
-      search = prose.match(EXPLICIT_WEB_SEARCH)
-      search ||= prose.match(SEARCH_REQUEST) if @queued_search_tool_seen || photo_lookup_requested?
-      return unless search
-
-      tail = prose[search.end(0)..]
-      followup = [
-        tail.match(/(?:[,;.!?]\s*|\s+)(?<start>(?:(?:и\s+|а\s+)?(?:потом|затем|после\s+этого)|(?:and\s+)?then|after\s+that))\s+#{SEARCH_FOLLOWUP_ACTION}/i),
-        tail.match(/(?:[,;.!?]\s*|\s+)(?<start>(?:(?:и|and)\s+)?#{SEARCH_FOLLOWUP_ACTION})[^.!?;]{0,80}#{SEARCH_FOLLOWUP_REFERENCE}/i),
-        tail.match(/(?:[,;.!?]\s*|\s+)(?<start>(?:(?:и|and)\s+)?#{SEARCH_RESULT_REFERENCE})[^.!?;]{0,80}#{SEARCH_FOLLOWUP_ACTION}/i)
-      ].compact.min_by { |match| match.begin(:start) }
-      return unless followup
-
-      original[search.begin(0)...(search.end(0) + followup.begin(:start))].strip.sub(/[,;]\z/, '').strip
-    end
-
-    def separate_search_action_requested?
-      search_request_prose.match?(/(?:[,;.!?\n]\s*(?:#{SEARCH_ACTION_CONNECTOR}\s+)?|\s+#{SEARCH_ACTION_CONNECTOR}\s+)#{SEARCH_SEPARATE_ACTION}/i)
-    end
-
-    def search_request_prose
-      routing_text.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"|“[^”]*”|^\s*>[^\n]*/m) { |quoted| ' ' * quoted.length }
-    end
-
-    def record_search_companion(name, result, output)
-      action = result.is_a?(Agent::ToolResult) && result.action?
-      return unless action || search_companion_tool?(name)
-
-      entry = if action
-        result.action_payload
-      elsif name == 'radio_request'
-        "Заказ на радио — #{output}"
-      elsif name == 'radio_remove'
-        "Удаление из очереди радио — #{output}"
-      else
-        output
-      end
-      @search_companion_outputs << entry
-      @search_companion_outputs.shift if @search_companion_outputs.size > SEARCH_COMPANION_LIMIT
-    end
-
-    def search_companion_tool?(name)
-      SEARCH_COMPANION_OUTPUT_TOOLS.include?(name) || SEARCH_COMPANION_ACTION_TOOLS.include?(name)
-    end
-
-    def search_companion_replies
-      @search_companion_outputs.filter_map do |entry|
-        if entry.is_a?(Hash)
-          message = action_outcome_message(JSON.generate(entry))
-          task_id = entry[:task_id]
-          if message && task_id && !message.match?(/#\s*#{task_id}\b/)
-            message = "#{message} (задача ##{task_id})"
-          end
-        else
-          message = entry
-        end
-        text = Agent::ErrorReporter.sanitize(message).strip
-        text = text[0, SEARCH_COMPANION_MAX_CHARS] + '…' if text.length > SEARCH_COMPANION_MAX_CHARS
-        text unless integrity_violation?(text)
-      end.uniq
-    end
-
-    def unverified_web_query
-      (evidence_needs - @text_search_covered).join(' ').strip
-    end
-
-    def canonical_photo_search_query
-      subject = photo_lookup_subject_text
-      return unless valid_search_query?(subject)
-
-      subject if photo_subject_tokens(subject).any? { |token| !token.match?(PHOTO_SUBJECT_PRONOUN) }
-    end
-
     def public_nickname_web?
       @public_nickname_search&.fetch(:kind) == :web
-    end
-
-    def collect_public_nickname_search
-      @queued_search_inputs[:web] ||= [:web, @public_nickname_search.fetch(:query)]
-    end
-
-    def finish_public_nickname_search(reply)
-      return reply unless @user_initiated && @tools_enabled && !private_proof_followup? && !@excluded_tools.include?('google_search')
-      reply = 'Не удалось подготовить ответ по фактам чата.' if reply.blank? || reply == SAFE_FAILURE_REPLY
-      unless public_nickname_web?
-        return [reply, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'].join("\n\n")
-      end
-      return [reply, 'Веб-поиск сейчас недоступен.'].reject(&:blank?).join("\n\n") unless search_tool_available?
-
-      collect_public_nickname_search
-      finish_queued_search(local_reply: reply)
-    end
-
-    def queued_search_arguments(refinement: false)
-      media = @queued_search_inputs[:media]
-      web_query = @queued_search_inputs[:web]&.last
-      if !media && photo_lookup_requested?
-        subject = canonical_photo_search_query
-        media = [:photo, subject] if subject
-      end
-      if media && web_query.nil? && factual_search_required?
-        fallback_query = unverified_web_query
-        web_query = fallback_query if valid_search_query?(fallback_query)
-      end
-      kind, query = media || [:web, web_query]
-      dependency_query = search_dependency_query
-      web_question = dependency_query || unverified_web_query.presence || web_query if media && web_query
-      search_question = if refinement
-        @text
-      elsif @public_nickname_search
-        "Какие открытые источники упоминают «#{query}» именно как имя или никнейм человека? Исключи совпадения по общим словам."
-      elsif proof_followup?
-        "Проверь по источникам: #{proof_subject || query}"
-      else
-        dependency_query || @text
-      end
-      { query: query, kind: kind, web_query: web_query, question: search_question, web_question: web_question }.compact
-    end
-
-    def search_authorization(arguments)
-      authorize_call('google_search', arguments, description: 'Queue an external web or media search and deliver its result.')
-    end
-
-    def finish_queued_search(local_reply: nil, refinement: false)
-      return local_reply.presence || 'Веб-поиск сейчас недоступен.' unless search_tool_available?
-      args = queued_search_arguments(refinement: refinement)
-      dependency_query = search_dependency_query
-      web_query = args[:web_query]
-      decision = search_authorization(args)
-      unless decision.allowed
-        @route_rejected = true
-        return local_reply.presence || ToolAuthorization::TIMEOUT_REPLY if decision.denial_reason == :timeout
-        return local_reply.presence || 'Что именно нужно найти?'
-      end
-      @search_task = with_tool_progress('queue_web_search', queueing: true) do
-        ::WebSearch.enqueue(
-          chat_id: @chat_id, user_uid: @user.uid, message_id: @message_id,
-          forum_thread_id: @tool_ctx[:forum_thread_id], query: args[:query], kind: args[:kind],
-          question: args[:kind] != :web && !@public_nickname_search ? @text : args[:question],
-          web_query: args[:kind] != :web ? web_query : nil, web_question: args[:web_question],
-          reply_to_message_id: @tool_ctx[:reply_to_message_id],
-          forum_chat: @tool_ctx[:forum_chat]
-        )
-      end
-      notice = if @search_task
-        label = @public_nickname_search ? 'Поиск по открытым источникам' : 'Поиск'
-        "#{label} поставлен в очередь (задача ##{@search_task.id})."
-      else
-        'Очередь поиска занята. Попробуй ещё раз.'
-      end
-      if @search_task && compound_photo_search_edit?
-        notice += "\nКогда фото придёт, ответь на выбранное изображение с просьбой о правке."
-      elsif dependency_query
-        notice += "\nДействия, которым нужны результаты поиска, ещё не выполнялись."
-        notice += ' Чтобы продолжить, укажи найденный результат или ссылку и нужное действие.' if @search_task
-      end
-      if @search_companion_deferred
-        notice += "\nЧасть других действий не запускалась вместе с поиском. Их можно запросить отдельно."
-      end
-      companions = search_companion_replies
-      if companions.empty?
-        companions = [deterministic_action_fallback(include_unverified: !@search_task || web_query.nil?)].compact
-      end
-      [local_reply, notice, *companions].reject(&:blank?).join(local_reply.present? ? "\n\n" : "\n")
-    rescue StandardError => e
-      alog :error, "search queue error: #{e.class}: #{Agent::ErrorReporter.sanitize(e.message)}"
-      [local_reply, 'Не удалось поставить поиск в очередь.', *search_companion_replies].reject(&:blank?).join("\n")
     end
 
     def image_source_overflow?(input)
@@ -1771,6 +1555,7 @@ module Agent
     # real user turn one bounded rewrite attempt, but never execute tool calls
     # from that attempt. Synthetic agent_event/cron turns stay silent.
     def finalize_output(text, messages:, system_prompt:, tools:, iteration:, raw: nil, correction_allowed: true)
+      return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page && !@text_search_evidence
       text = sanitize_telegram_identity_links(text.to_s)
       if private_proof_followup? && proof_reply&.fetch('quote', nil).present? &&
          !recognizes_private_quote?(text)
@@ -1893,7 +1678,7 @@ module Agent
 
     def deterministic_action_fallback(include_unverified: true)
       if @last_action_tool == 'generate_image' && @last_action_payload&.fetch(:status, nil) == 'failed' &&
-         @queued_search_inputs.empty? && !factual_search_required?
+         !factual_search_required?
         return @last_action_payload.fetch(:message)
       end
       acknowledgement = trusted_simple_acknowledgement
@@ -2174,7 +1959,18 @@ module Agent
       prose.match?(/\?|(?:как|какие|какой|сколько|проверь|расскажи|объясни|симптом|диагноз|дозиров|how|what|symptom|diagnos)/i)
     end
 
-    def record_text_search(query, results)
+    def record_search_discovery(query, results)
+      Array(results).each { |row| @search_queries_by_url[row[:link]] = query if row[:link] }
+      record_text_search(query, results, discovery: true)
+    end
+
+    def record_page(url, excerpt)
+      query = @search_queries_by_url.fetch(url, @text)
+      record_text_search(query, [{ title: '', snippet: excerpt, link: url }])
+    end
+
+    def record_text_search(query, results, discovery: false)
+      @search_result_urls |= Array(results).filter_map { |row| row[:link] }
       # Provenance establishes that the tool returned real content matching
       # the submitted query; it does not certify the truth of any claim.
       stopwords = %w[
@@ -2194,6 +1990,7 @@ module Agent
       tokens = normalize.call(query)
       matches = ->(a, b) { entity_token_match?(a, b) }
       evidence_needs.each do |clause|
+        next if discovery && current_external_question?(clause)
         request_tokens = normalize.call(clause)
         subject = request_tokens.select { |token| tokens.any? { |q| matches.call(token, q) } }
         broad_news = request_tokens.empty? && clause.match?(/новост|news/i) && query.to_s.match?(/новост|news/i)
@@ -2347,6 +2144,7 @@ module Agent
     end
 
     def compound_photo_search_reply
+      return @action_timeout_reply if @action_timeout_reply
       return @search_denial_fallback || 'Пришли фото или уточни, какое изображение искать.' unless @photo_search_attempted
       outcome = @photo_search_outcome.to_s
       if outcome.match?(/\[media_delivery\s+status=(?:sent|partial)\b[^\]]*\baccepted_count=[1-9]\d*/i)
@@ -2377,9 +2175,7 @@ module Agent
       subject = photo_subject_fragment(source)
       tokens = photo_subject_tokens(subject)
       if tokens.empty? && @tool_ctx[:reply_to_message_id]
-        rows = @context.is_a?(String) ? JSON.parse(@context) : @context
-        row = Array(rows).find { |r| r.is_a?(Hash) && (r['id'] || r[:id]) == @tool_ctx[:reply_to_message_id] }
-        reply = row && (row['msg'] || row[:msg]).to_s
+        reply = proof_reply&.fetch('msg', nil)
         subject = photo_subject_fragment(reply.to_s)
         tokens = photo_subject_tokens(subject)
       end
@@ -2468,7 +2264,6 @@ module Agent
     end
 
     def classify_turn_status(result)
-      return 'search_queued' if @search_task
       return 'silence' if result.to_s.empty?
       return 'fallback' if result == SAFE_FAILURE_REPLY
       return 'unknown_status' if result == UNKNOWN_STATUS_REPLY
@@ -2500,8 +2295,6 @@ module Agent
     end
 
     def search_outcome
-      return 'chat_lookup_and_web' if @search_task && @public_nickname_search
-      return 'queued' if @search_task
       return 'chat_lookup' if @local_chat_lookup
       return 'not_required' unless factual_search_required?
       search_evidence_complete? ? 'evidence' : 'unverified'

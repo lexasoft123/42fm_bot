@@ -550,6 +550,10 @@ class GptMaster
     return unless @debug_dump
     return unless defined?(GPT_LOGGER) && GPT_LOGGER
     return if Settings.chat_gpt.key?('debug_log') && !Settings.chat_gpt['debug_log']
+    if @purpose == 'agent' && response.is_a?(Hash)
+      calls = Array(response['content']) + Array(response.dig('choices', 0, 'message', 'tool_calls'))
+      return if calls.any? { |call| call.is_a?(Hash) && %w[google_search fetch_page].include?(call['name'] || call.dig('function', 'name')) }
+    end
     usage = extract_usage(response) || {}
     GPT_LOGGER.info JSON.dump(
       ts:      Time.now.utc.iso8601,

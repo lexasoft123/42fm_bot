@@ -97,7 +97,7 @@ class ViFakeGptMaster
   end
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true)
+                 report_errors: true, debug_dump: true)
     @system_prompt = system_prompt
     @messages = messages
     @setting  = setting

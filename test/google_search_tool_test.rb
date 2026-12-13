@@ -115,6 +115,35 @@ class GoogleSearchToolTest < BotTest
     assert_equal %w[photo-0 photo-1 photo-2], rows.map(&:attachment_photo_file_id)
   end
 
+  def test_brave_gif_uses_a_shared_deadline_and_only_sends_validated_gifs
+    deadlines = []
+    mime_types = ['image/jpeg', 'image/gif']
+    paths = []
+    discovery = Object.new
+    discovery.define_singleton_method(:search_results) { |limit:, deadline:|
+      deadlines << deadline
+      [{ link: 'https://example.org/image' }, { link: 'https://example.org/gif' }]
+    }
+    fetcher = Object.new
+    fetcher.define_singleton_method(:image) { |url, deadline:|
+      deadlines << deadline
+      file = Tempfile.new('bounded_gif')
+      paths << file.path
+      { tmp: file, link: url, mime: mime_types.shift }
+    }
+    WebSearch.stub(:enabled?, true) do
+      Gogolmogol.stub(:new, discovery) do
+        WebSearch::PublicFetch.stub(:new, fetcher) do
+          @tool.handler.call({ 'query' => 'паром', 'media_type' => 'gif' }, make_ctx)
+        end
+      end
+    end
+    assert_equal 1, @api.send_animation.size
+    assert_equal 3, deadlines.size
+    assert_equal 1, deadlines.uniq.size
+    assert paths.none? { |path| File.exist?(path) }
+  end
+
   def test_gif_media_type_sends_each_as_separate_animation
     downloads = 2.times.map { |i| { tmp: make_tmp(suffix: '.gif'), mime: 'image/gif', link: "http://example.com/#{i}.gif" } }
     out = stub_gogolmogol(download: downloads) do

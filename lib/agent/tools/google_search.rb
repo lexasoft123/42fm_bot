@@ -1,4 +1,7 @@
 require 'uri'
+require_relative '../../web_search'
+require_relative '../../web_search/provider'
+require_relative '../../web_search/public_fetch'
 require_relative '../error_reporter'
 
 module Agent; module Tools; end; end
@@ -286,7 +289,7 @@ end
 
 Agent::ToolRegistry.register(
   name: 'google_search', effect: :external_read,
-  description: 'Ищет в Google. Для текстовых запросов возвращает несколько результатов с заголовком, сниппетом и ссылкой. Для изображений — находит и отправляет их прямо в чат. Используй для поиска существующих изображений, мемов и фото. При поиске фото сохраняй все имена и отличительные признаки объекта на языке запроса пользователя, без перевода и подмены.',
+  description: 'Ищет в интернете. Для текстовых запросов возвращает несколько результатов с заголовком, сниппетом и ссылкой. Для изображений — находит и отправляет их прямо в чат. Используй для поиска существующих изображений, мемов и фото. При поиске фото сохраняй все имена и отличительные признаки объекта на языке запроса пользователя, без перевода и подмены.',
   parameters: {
     'query'      => { type: 'string', description: 'Поисковый запрос (без слов "найди", "картинка" — пиши только суть)' },
     'media_type' => { type: 'string', enum: %w[text photo gif],
@@ -298,17 +301,48 @@ Agent::ToolRegistry.register(
 
     case media_type
     when 'text'
-      results = Gogolmogol.new(query, media_type: 'text').search_results(limit: 3)
+      results = if WebSearch.enabled?
+        provider = WebSearch::Provider.new(api_key: WebSearch.api_key)
+        response = provider.search(query, kind: :web, deadline: WebSearch.now + WebSearch::Provider::MAX_SECONDS)
+        next 'Веб-поиск сейчас недоступен.' unless %i[ok empty].include?(response.status)
+        response.sources.map { |r| { title: r[:title], snippet: r[:excerpt], link: r[:url] } }
+      else
+        Gogolmogol.new(query, media_type: 'text').search_results(limit: 3)
+      end
       next 'Ничего не найдено' if results.empty?
       if ctx[:record_text_search]
         ctx[:record_text_search].call(query, results)
       end
       Agent::Tools::GoogleSearch.format_text_results(results)
     when 'photo'
-      downloads = Gogolmogol.new(query, media_type: 'photo').download_results(limit: 4)
+      if WebSearch.enabled?
+        deadline = WebSearch.now + WebSearch::Provider::MAX_SECONDS
+        result = WebSearch::Provider.new(api_key: WebSearch.api_key).search(query, kind: :photo, deadline: deadline)
+        next 'Поиск фото сейчас недоступен.' unless %i[ok empty].include?(result.status)
+        fetcher = WebSearch::PublicFetch.new
+        downloads = result.sources.first(4).filter_map { |row| fetcher.image(row[:url], deadline: deadline) }
+        ctx = ctx.merge(single_photo: true, persist_search_url: false)
+      else
+        downloads = Gogolmogol.new(query, media_type: 'photo').download_results(limit: 4)
+      end
       Agent::Tools::GoogleSearch.send_media(downloads, kind: :photo, ctx: ctx)
     when 'gif'
-      downloads = Gogolmogol.new(query, media_type: 'gif').download_results(limit: 4)
+      if WebSearch.enabled?
+        deadline = WebSearch.now + 16
+        sources = Gogolmogol.new(query, media_type: 'gif').search_results(limit: 4, deadline: deadline)
+        fetcher = WebSearch::PublicFetch.new
+        downloads = sources.filter_map do |source|
+          next if WebSearch.now >= deadline
+          image = fetcher.image(source[:link], deadline: deadline)
+          next unless image
+          next image if image[:mime] == 'image/gif'
+          Agent::Tools::GoogleSearch.cleanup_downloads([image])
+          nil
+        end
+        ctx = ctx.merge(persist_search_url: false)
+      else
+        downloads = Gogolmogol.new(query, media_type: 'gif').download_results(limit: 4)
+      end
       Agent::Tools::GoogleSearch.send_media(downloads, kind: :gif, ctx: ctx)
     else
       "Ошибка: неизвестный media_type=#{media_type.inspect}, допустимы text|photo|gif"

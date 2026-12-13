@@ -1,4 +1,5 @@
 module WebSearch
+  PAGE_UNAVAILABLE = 'Не удалось прочитать страницу по указанной ссылке.'.freeze
   TASK_TYPE = 'web_search'.freeze
   KINDS = %i[web photo gif].freeze
   MAX_PENDING_PER_CHAT = 2
@@ -92,16 +93,11 @@ module WebSearch
   end
   private_class_method :research_refinement?, :delivered_search
 
-  def self.refinement_query(question, chat_id:, thread_id:, reply_id:, forum_chat:)
+  def self.refinement_context(question, chat_id:, thread_id:, reply_id:, forum_chat:)
     return unless reply_id && research_refinement?(question)
+
     prior = delivered_search(chat_id, thread_id, reply_id, forum_chat)
-    return unless prior && prior['query'].present?
-    words = question.downcase
-    if words.match?(/источник|sources/i)
-      [prior['query'].first(400), question.first(180)].join(' ')
-    else
-      prior['query']
-    end
+    prior.slice('question', 'query') if prior && prior['query'].present?
   end
 
   def self.now

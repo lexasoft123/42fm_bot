@@ -1,28 +1,18 @@
-require 'nokogiri'
-require 'rest-client'
+require 'json'
+require_relative '../../web_search'
+require_relative '../../web_search/public_fetch'
 
 Agent::ToolRegistry.register(
   name: 'fetch_page', effect: :external_read,
-  description: 'Загружает страницу по URL и возвращает её текстовое содержимое. Используй для чтения конкретной страницы из результатов google_search.',
-  parameters: {
-    'url' => { type: 'string', description: 'URL страницы для загрузки' }
-  },
+  description: 'Читает страницу по точному URL из запроса, реплики-ссылки или поиска. Открывай, если ответ требует содержимого страницы. Для обработки самого адреса как текста или при запрете открывать ссылку чтение не требуется.',
+  parameters: { 'url' => { type: 'string', description: 'Точный URL страницы' } },
   handler: ->(args, ctx) {
-    begin
-      response = RestClient.get(args['url'], {
-        'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        max_redirects: 5
-      })
-      doc = Nokogiri::HTML(response.body)
-      doc.search('script, style, nav, header, footer, aside, [class*="cookie"], [class*="banner"]').remove
-      text = doc.text
-        .gsub(/[ \t]+/, ' ')        # collapse horizontal whitespace
-        .gsub(/^[ \t]*\n/, '')      # drop whitespace-only lines
-        .gsub(/\n{3,}/, "\n\n")     # cap consecutive newlines at 2
-        .strip
-      text[0..1900]
-    rescue => e
-      "Не удалось загрузить страницу: #{e.message}"
-    end
+    url = args['url']
+    page = WebSearch::PublicFetch.new.page(url, deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 6)
+    next WebSearch::PAGE_UNAVAILABLE if page.to_s.empty?
+
+    excerpt = page.slice(0, 15_000)
+    ctx[:record_page]&.call(url, excerpt)
+    JSON.generate(url: url, page_text: excerpt)
   }
 )

@@ -631,6 +631,16 @@ class GptMasterTextOutcomeTest < BotTest
 end
 
 class GptMasterBodyBuildingTest < BotTest
+  def test_agent_web_tool_proposals_are_excluded_from_payload_dumps
+    gpt = GptMaster.new([], setting: 'openai', purpose: 'agent')
+    GPT_LOGGER.messages.clear
+    [{ 'content' => [{ 'name' => 'fetch_page', 'input' => { 'url' => 'https://example.org/private' } }] },
+     { 'choices' => [{ 'message' => { 'tool_calls' => [{ 'function' => { 'name' => 'google_search' } }] } }] }].each do |response|
+      gpt.send(:dump_gpt, method: 'call_raw', body: {messages: []}, response: response, stop: 'tool_calls', took_ms: 10)
+    end
+    assert_empty GPT_LOGGER.messages
+  end
+
   def test_structured_dump_keeps_per_call_latency
     GPT_LOGGER.messages.clear
     HTTParty.define_singleton_method(:post) do |_url, _opts|
