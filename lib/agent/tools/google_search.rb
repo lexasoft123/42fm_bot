@@ -293,6 +293,7 @@ Agent::ToolRegistry.register(
   description: 'Ищет в интернете. Для текстовых запросов возвращает несколько результатов с заголовком, сниппетом и ссылкой. Для изображений — находит и отправляет их прямо в чат. Используй для поиска существующих изображений, мемов и фото. При поиске фото сохраняй все имена и отличительные признаки объекта на языке запроса пользователя, без перевода и подмены.',
   parameters: {
     'query'      => { type: 'string', description: 'Поисковый запрос (без слов "найди", "картинка" — пиши только суть)' },
+    'news' => { type: 'boolean', optional: true, description: 'Для текущих событий укажи true: искать отдельные статьи в новостном индексе.' },
     'freshness' => { type: 'string', optional: true, enum: %w[pd pw pm py], description: 'Для актуальных текстовых запросов ограничь возраст страниц: день pd, неделя pw, месяц pm, год py.' },
     'media_type' => { type: 'string', enum: %w[text photo gif],
                       description: 'text: текстовые результаты со ссылками. photo: найти и отправить картинки/мемы/фото в чат. gif: найти и отправить гифки/анимации в чат.' }
@@ -306,7 +307,12 @@ Agent::ToolRegistry.register(
       results = if WebSearch.enabled?
         provider = WebSearch::Provider.new(api_key: WebSearch.api_key)
         options = args['freshness'] ? { freshness: args['freshness'] } : {}
-        response = provider.search(query, kind: :web, deadline: WebSearch.now + WebSearch::Provider::MAX_SECONDS, **options)
+        deadline = WebSearch.now + WebSearch::Provider::MAX_SECONDS
+        kind = args['news'] == true ? :news : :web
+        response = provider.search(query, kind: kind, deadline: deadline, **options)
+        if kind == :news && %i[invalid empty].include?(response.status)
+          response = provider.search(query, kind: :web, deadline: deadline, **options)
+        end
         next 'Веб-поиск сейчас недоступен.' unless %i[ok empty].include?(response.status)
         response.sources.map { |r| { title: r[:title], snippet: r[:excerpt], link: r[:url] } }
       else

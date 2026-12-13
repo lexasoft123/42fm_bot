@@ -23,7 +23,7 @@ module WebSearch
       limit = [deadline - started, MAX_SECONDS].min
       return result(:timeout) unless limit.positive?
       return result(:unavailable) if @api_key.empty?
-      return result(:invalid) unless %i[web photo].include?(kind) && valid_query?(query, kind)
+      return result(:invalid) unless %i[web news photo].include?(kind) && valid_query?(query, kind)
 
       query = query.strip
       Timeout.timeout(limit) do
@@ -46,7 +46,7 @@ module WebSearch
       if defined?(LOGGER)
         elapsed = ((monotonic - started) * 1_000).round
         detail = reason ? " reason=#{reason}" : ''
-        LOGGER.debug "WebSearch::Provider kind=#{kind == :photo ? 'photo' : 'web'} http_status=#{code || 'none'} took=#{elapsed}ms#{detail}"
+        LOGGER.debug "WebSearch::Provider kind=#{kind} http_status=#{code || 'none'} took=#{elapsed}ms#{detail}"
       end
     end
 
@@ -65,10 +65,8 @@ module WebSearch
         count: kind == :photo ? PHOTO_LIMIT : WEB_LIMIT, spellcheck: false, safesearch: 'off'
       }
       params.merge!(result_filter: 'web', text_decorations: false) if kind == :web
-      if kind == :web && %w[pd pw pm py].include?(freshness)
-        params.merge!(freshness: freshness, result_filter: 'news,web')
-      end
-      path = "/res/v1/#{kind == :photo ? 'images' : 'web'}/search?#{URI.encode_www_form(params)}"
+      params[:freshness] = freshness if kind != :photo && %w[pd pw pm py].include?(freshness)
+      path = "/res/v1/#{kind == :photo ? 'images' : kind.to_s}/search?#{URI.encode_www_form(params)}"
       request = Net::HTTP::Get.new(path, {
         'X-Subscription-Token' => @api_key, 'Accept' => 'application/json', 'Accept-Encoding' => 'identity'
       })
@@ -92,12 +90,12 @@ module WebSearch
     end
 
     def normalize(payload, kind)
-      unless payload.is_a?(Hash) && payload['type'] == (kind == :photo ? 'images' : 'search')
+      unless payload.is_a?(Hash) && payload['type'] == { photo: 'images', web: 'search', news: 'news' }.fetch(kind)
         raise JSON::ParserError, 'Unexpected Brave response'
       end
 
       group = payload['web']
-      rows = if kind == :photo
+      rows = if kind != :web
         payload['results']
       elsif group.nil?
         []
@@ -106,8 +104,6 @@ module WebSearch
       end
       raise JSON::ParserError, 'Invalid Brave search results' unless rows.is_a?(Array)
 
-      news = payload.dig('news', 'results') if kind == :web && payload['news'].is_a?(Hash)
-      rows = news + rows if news.is_a?(Array)
       rows.grep(Hash).filter_map do |row|
         if kind == :photo
           url = row['properties']['url'] if row['properties'].is_a?(Hash)

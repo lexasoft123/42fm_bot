@@ -50,6 +50,18 @@ class WebSearchProviderTest < Minitest::Test
     assert_equal 'dummy-key', http.last_request['X-Subscription-Token']
   end
 
+  def test_news_queries_return_dated_article_links
+    article = { 'url' => 'https://example.org/report', 'description' => 'Competition results' }
+    http = FakeHTTP.new(response: json_response({ 'type' => 'news', 'results' => [article] }))
+    Net::HTTP.stub(:new, http) do
+      result = provider.search('world news', kind: :news, deadline: deadline, freshness: 'pw')
+      assert_equal :ok, result.status
+      assert_equal 'https://example.org/report', result.sources.first[:url]
+    end
+    assert_match(%r{\A/res/v1/news/search\?}, http.last_request.path)
+    assert_includes http.last_request.path, 'freshness=pw'
+  end
+
   def test_brave_photo_separates_original_image_url_from_page_url
     response = json_response({
       'type' => 'images',
