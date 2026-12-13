@@ -1966,6 +1966,62 @@ class RunnerTest < BotTest
     assert warnings.any? { |msg| msg.include?('Tool authorization timed out: publish_card') }
   end
 
+  def test_read_authorization_timeout_does_not_repeat_for_a_rephrased_target
+    checks = []
+    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; raise Timeout::Error }
+    Agent::ToolRegistry.register(name: 'view_image', description: 'view', effect: :external_read,
+                                 handler: ->(*) { flunk 'unauthorized download' })
+    FakeGptMaster.enqueue(anthropic_tool_call('view_image', {'message_id' => 51}),
+                          anthropic_tool_call('view_image', {'message_id' => 52}))
+    runner = build_runner(text: 'Посмотри изображение.', user: @user)
+    assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.run
+    assert_equal 1, checks.size
+    assert_equal 2, runner.last_turn_metrics[:iterations]
+    assert_equal 'authorization_timeout', runner.last_turn_metrics[:status]
+  end
+
+  def test_photo_in_reply_chain_is_a_scoped_read
+    seen = []
+    FakeGptMaster.tool_decision = ->(_) { flunk 'supplied photo needs no model authorization' }
+    Agent::ToolRegistry.register(name: 'view_image', description: 'view', effect: :external_read,
+                                 handler: ->(args, _) { seen << args['message_id']; 'read' })
+    Message.create!(chat_id: 100, message_id: 40, message_thread_id: 7, role: 'bot',
+                    attachment_photo_file_id: 'photo')
+    runner = build_runner(text: 'Посмотри изображение.', user: @user, reply_to_message_id: 40,
+                          forum_chat: true, forum_thread_id: 7)
+    assert_equal 'read', runner.send(:execute_tool, 'view_image', {'message_id' => 40})
+    assert_equal [40], seen
+  end
+
+  def test_two_image_denials_stop_the_remaining_calls_in_the_same_batch
+    checks = []
+    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; { allow: false, denial_scope: 'proposal' } }
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid,
+                                 handler: ->(*) { flunk 'unauthorized edit' })
+    calls = (1..3).map { |id| { id: "image_#{id}", name: 'generate_image', input: { 'prompt' => "edit #{id}" } } }
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls))
+    runner = build_runner(text: 'Исправь фото.', user: @user)
+    assert_equal Agent::Runner::IMAGE_AUTHORIZATION_DENIED, runner.run
+    assert_equal 2, checks.size
+    assert_equal 'authorization_denied', runner.last_turn_metrics[:status]
+  end
+
+  def test_adopted_image_edit_keeps_its_original_photo
+    Message.create!(chat_id: 100, message_id: 40, role: 'bot', attachment_photo_file_id: 'photo')
+    Message.create!(chat_id: 100, message_id: 41, role: 'user', user_uid: @user.uid,
+                    reply_to_message_id: 40, body: 'Измени цвет фона.')
+    Message.create!(chat_id: 100, message_id: 42, role: 'bot', reply_to_message_id: 41, body: 'Не запущено.')
+    FakeGptMaster.tool_decision = ->(_) { { allow: true, source: 41, prerequisite: 'none', omit_flags: [] } }
+    started = []
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid,
+                                 handler: ->(args, ctx) { started << [args['source_message_ids'], ctx[:request_text]]; 'queued' })
+    runner = build_runner(text: 'Попробуй ещё раз.', user: @user, reply_to_message_id: 42)
+    assert_includes runner.send(:execute_tool, 'generate_image', {'source_message_ids' => [39]}), '#40'
+    assert_empty started
+    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', {'prompt' => 'Измени цвет фона.'})
+    assert_equal [[[40], "Измени цвет фона.\nПопробуй ещё раз."]], started
+  end
+
   def test_compound_photo_search_reports_authorization_timeout_in_final_reply
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'searched' })

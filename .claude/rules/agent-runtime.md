@@ -55,4 +55,6 @@ Trap knowledge for the agent loop, tools, scratchpad, event loop, and cron. Refe
 
 - In a mixed web/Recall turn, authorize the public subject before submitting search. The enrolled socket worker owns memory inference, while the bot revalidates cited facts. Keep receipt delivery and paid retries out of this inline path.
 
+- The agent can inspect a photo supplied by the request or its same-topic reply chain without a second model authorization. An edit of supplied material still requires authorization for the paid effect. An authorization timeout retires that image tool for the turn. Turn metrics distinguish authorization timeouts, missing prerequisites and rejected routes from successful actions.
+
 - A dependent action needs turn-local evidence in its actual arguments. Discovery links, queue receipts and authorization alone do not establish readiness. Validate before invoking the handler.

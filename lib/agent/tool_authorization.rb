@@ -26,6 +26,11 @@ module Agent
       its configured identity, role and freely chosen design are already available to it ("none").
       Use "read" if the request depends on chat history or internal records to recover an existing design,
       a past conversation, a saved fact or a chat member's identity. External factual research remains "web". A reference to the assistant alone requires no retrieval.
+      To edit a supplied photo, use "none" when the requested changes and source are already
+      specified by the current request or its linked reply chain. A photo in that chain is
+      supplied material. Looking at its pixels is optional unless the user asks for visual analysis.
+      On a retry of an edit, identify the linked user instruction as source, not a bot failure notice.
+      Keep "read" for additional facts the edit needs beyond the supplied material.
       If the prerequisite is missing, still classify the authorized action: the runtime checks evidence.
       For a fresh request use source=null. single_result is true only for exactly one requested output
       including research performed solely to produce that output. Set multiple_instances=true only if the speaker requests multiple distinct
@@ -57,7 +62,7 @@ module Agent
     def decide(ctx, text, proposal)
       rows = linked_replies(ctx)
       payload = { request: text, replies: rows, user: ctx[:user]&.uid, user_initiated: ctx[:user_initiated],
-                  proposed_call: proposal, audio: ctx[:audio]&.slice(:source, :message_id, :title) }
+                  proposed_call: proposal, attached_photo_id: ctx[:photo_source_message_id], audio: ctx[:audio]&.slice(:source, :message_id, :title) }
       value = JSON.parse(yield(payload.to_json).to_s)
       return TOOL_DENIED if value.is_a?(Hash) && value['allow'] == false && value['denial_scope'] == 'tool'
       return DENIED unless value.is_a?(Hash) && value['allow'] == true && value.key?('source')
@@ -106,9 +111,9 @@ module Agent
           m = scope.first
           break unless m
           row = { 'id' => id, 'role' => m.role, 'who' => { 'uid' => m.user_uid }, 'msg' => m.body,
-                  'reply_to' => m.reply_to_message_id, 'fwd' => m.forwarded }
+                  'reply_to' => m.reply_to_message_id, 'fwd' => m.forwarded, 'photo' => m.attachment_photo_file_id.present? }
         end
-        chain << row.slice('id', 'role', 'who', 'msg', 'reply_to', 'quote', 'fwd')
+        chain << row.slice('id', 'role', 'who', 'msg', 'reply_to', 'quote', 'fwd', 'photo')
         parent = row['reply_to']
         break unless parent.is_a?(Integer) && parent < id
         id = parent

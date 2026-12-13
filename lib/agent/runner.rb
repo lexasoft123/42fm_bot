@@ -19,6 +19,8 @@ require_relative 'song_revision'
 module Agent
   class Runner
     OPTIONAL_REVIEW_SECONDS = 3
+    IMAGE_AUTHORIZATION_SECONDS = 12
+    IMAGE_AUTHORIZATION_DENIED = 'Не удалось согласовать правку изображения. Задача не запущена.'.freeze
     MAX_ITERATIONS = 5
     MAX_HISTORY_RESULT_LENGTH = 16_000
     MAX_TOOL_RESULT_LENGTH = 2000
@@ -92,6 +94,8 @@ module Agent
       @requester_uid = requester_uid
       @tools_enabled = tools_enabled
       @denied_tools = []
+      @timed_out_tools = Set.new
+      @image_authorization_denials = 0
       @excluded_tools = Array(excluded_tools).map(&:to_s)
       prose = status_request_prose(text)
       @direct_answer_requested = user_initiated && prose.match?(/(?:без (?:веб[- ]?)?поиска|не (?:гугли|ищи в интернете)|(?:сам(?:а)? (?:отвечай|ответь)|(?:отвечай|ответь) сам(?:а)?)(?=[.!?,\s]|\z)|without (?:web )?search|don.t search the web)/i)
@@ -283,6 +287,11 @@ module Agent
         append_user_nudge(messages, "Пользователь уточняет предыдущий поиск. Исходный вопрос и поисковый запрос: #{prior_search.to_json}")
       end
 
+      if @user_initiated && @tools_enabled && !@photo_source_present &&
+         (photo = ToolAuthorization.linked_replies(@tool_ctx).find { |row| row['photo'] })
+        append_user_nudge(messages, "В цепочке ответа доступно исходное фото ##{photo.fetch('id')}. Для правки передай этот id в source_message_ids. Просмотр пикселей нужен только если без него нельзя выполнить запрос.")
+      end
+
       if image_content_question?
         # GptChat may know the reply target even if its first download failed.
         id = @tool_ctx[:photo_source_message_id]
@@ -304,7 +313,10 @@ module Agent
         break if i >= MAX_ITERATIONS && @pending_prerequisites.empty?
         @turn_iterations = i + 1
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        tools = tools.reject { |t| @denied_tools.include?(t[:name] || t.dig(:function, :name)) } unless @denied_tools.empty?
+        tools = tools.reject do |definition|
+          name = definition[:name] || definition.dig(:function, :name)
+          @denied_tools.include?(name) || @timed_out_tools.include?(name)
+        end
         raw = request_model(messages, system_prompt, tools, live_answer: true)
         unless raw
           return '' unless @user_initiated
@@ -569,6 +581,16 @@ module Agent
         end
 
         return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
+        if @timed_out_tools.include?('generate_image') && image_only_request?
+          return deterministic_action_fallback || ToolAuthorization::TIMEOUT_REPLY
+        end
+        if @image_authorization_denials >= 2 && image_only_request?
+          return deterministic_action_fallback || IMAGE_AUTHORIZATION_DENIED
+        end
+        if tool_calls.all? { |call| @timed_out_tools.include?(call[:name]) } &&
+           tool_calls.none? { |call| tool_offered?(tools, call[:name]) }
+          return deterministic_action_fallback || ToolAuthorization::TIMEOUT_REPLY
+        end
 
         if tool_calls.one? && tool_calls.first[:name] == 'compose_song' && @last_action_tool == 'compose_song' && @single_song
           return @last_action_payload.fetch(:message) if @last_action_payload[:status] == 'failed'
@@ -1105,6 +1127,10 @@ module Agent
       end
     end
 
+    def tool_offered?(definitions, name)
+      definitions.any? { |definition| (definition[:name] || definition.dig(:function, :name)) == name }
+    end
+
     def execute_tool(name, input)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       @web_tool_seen = true if %w[fetch_page google_search].include?(name)
@@ -1115,6 +1141,8 @@ module Agent
                              message: 'tools are disabled for this turn')
       end
 
+      return ToolAuthorization::TIMEOUT_REPLY if @timed_out_tools.include?(name)
+      return IMAGE_AUTHORIZATION_DENIED if name == 'generate_image' && @image_authorization_denials >= 2 && image_only_request?
       return ToolAuthorization::DENIAL if @denied_tools.include?(name.to_s)
       if name == 'hindsight_recall'
         return @inline_recall_reply if @inline_recall_reply
@@ -1269,14 +1297,22 @@ module Agent
         input = tool.resolve_target.call(input, effective_ctx)
         return materialize_result(input) if input.is_a?(Agent::ToolResult)
       end
+      if name == 'view_image' && input.is_a?(Hash) && @pixel_source_ids.include?(input['message_id'].to_i)
+        return 'Это изображение уже передано модели. Используй его без повторной загрузки.'
+      end
       decision = authorize_call(tool.name, input, description: tool.description, effect: tool.effect, uses_audio: tool.uses_audio)
       unless decision.allowed
         @route_rejected = true
         if decision.denial_reason == :timeout
-          @timed_out_proposal = [name, input]
+          if %w[generate_image view_image].include?(name)
+            @timed_out_tools << name
+          else
+            @timed_out_proposal = [name, input]
+          end
           @action_timeout_reply = ToolAuthorization::TIMEOUT_REPLY
           return @action_timeout_reply
         end
+        @image_authorization_denials += 1 if name == 'generate_image'
         @search_denial_fallback = 'Что именно нужно найти?' if name == 'google_search'
         @offer_song_revision ||= name == 'compose_song' && SongRevision.lookup(@tool_ctx, @text, offer_only: true)
         return ToolAuthorization::DENIAL
@@ -1319,6 +1355,22 @@ module Agent
         effective_ctx = effective_ctx.merge(song_revision: revision, request_text: source ? source.fetch('msg') : @text,
           song_brief_id: (source&.fetch('id') || @message_id unless decision.multiple_instances))
         @single_song = decision.single_result
+      end
+
+      if name == 'generate_image' && (source = decision.source) &&
+         source['role'] == 'user' && source.dig('who', 'uid') == @user.uid && source['msg'].present? &&
+         (input['edit_source'] == true || Array(input['source_message_ids']).any? || ImageGen::EditIntent.requested?(source['msg']))
+        original_photo = ToolAuthorization.linked_replies(@tool_ctx).find do |row|
+          row['id'] == source['reply_to'] && row['photo'] == true
+        end
+        if original_photo && !@photo_source_present && @explicit_photo_ids.empty?
+          unless Array(input['source_message_ids']).all? { |id| id == original_photo['id'] }
+            @route_rejected = true
+            return "Для повторной правки используй исходное фото ##{original_photo.fetch('id')}."
+          end
+          input = input.merge('source_message_ids' => [original_photo['id']], 'edit_source' => true)
+          effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}")
+        end
       end
 
       cache_key = image_effective_cache_key(input, effective_ctx) if name.to_s == 'generate_image'
@@ -1900,6 +1952,11 @@ module Agent
     def authorize_call(name, args, description:, effect: :external_read, uses_audio: false)
       return ToolAuthorization::TOOL_DENIED if @denied_tools.include?(name)
       return ToolAuthorization::LOCAL_READ if effect == :read
+      if name == 'view_image' && @user_initiated && args.is_a?(Hash) && args['message_id'].is_a?(Integer)
+        id = args['message_id']
+        supplied = ToolAuthorization.linked_replies(@tool_ctx).any? { |row| row['id'] == id && row['photo'] }
+        return ToolAuthorization::LOCAL_READ if supplied || id == @tool_ctx[:photo_source_message_id] || @explicit_photo_ids.include?(id)
+      end
       @tool_decisions ||= {}
       flags = ToolRegistry.find(name)&.parameters.to_h.select do |key, spec|
         spec.is_a?(Hash) && spec[:separate_consent] && args.is_a?(Hash) && args[key] == true
@@ -1915,7 +1972,10 @@ module Agent
           # A mixed-read decision also extracts a verbatim public subject. The
           # reasoning provider can need longer for this structured decision.
           seconds = proposal[:check_dependency] || (name == 'google_search' && args['media_type'] == 'text') || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
-          Timeout.timeout(seconds) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
+          image_tool = %w[generate_image view_image].include?(name)
+          seconds = IMAGE_AUTHORIZATION_SECONDS if image_tool
+          options = image_tool ? { extended_thinking: false } : {}
+          Timeout.timeout(seconds) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT, **options).call }
         rescue Timeout::Error
           alog :warn, "Tool authorization timed out: #{name}"
           raise
@@ -2464,10 +2524,18 @@ module Agent
     end
 
     def classify_turn_status(result)
+      if @last_action_tool == 'generate_image' && @last_action_payload&.fetch(:status, nil) == 'queued'
+        return 'queued'
+      end
       return 'silence' if result.to_s.empty?
       return 'fallback' if result == SAFE_FAILURE_REPLY
+      return 'dependency_unavailable' if result.to_s.include?(ReadDependencies::UNAVAILABLE)
+      return 'authorization_timeout' if result == ToolAuthorization::TIMEOUT_REPLY
+      return 'authorization_denied' if result == IMAGE_AUTHORIZATION_DENIED
+      return 'action_failed' if @last_action_payload&.fetch(:status, nil) == 'failed' || (result == @historical_edit_error && @historical_edit_error)
       return 'unknown_status' if result == UNKNOWN_STATUS_REPLY
       return 'search_unverified' if result.to_s.start_with?('Не удалось найти подходящие текстовые источники')
+      return 'route_rejected' if @route_rejected && !trusted_simple_acknowledgement
       'ok'
     end
 
