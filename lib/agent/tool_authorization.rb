@@ -26,13 +26,18 @@ module Agent
       "tool" only when no use of this tool was requested or delegated anywhere in this turn.
       Example: discussing possible poster concepts without asking for an image → deny the whole image
       tool. Requesting an image of the sea but proposing mountains → deny only that proposal.
-      When allowing, return only JSON: {"allow":true,"source":null,"single_result":true,"multiple_instances":false,"omit_flags":[]}.
+      When allowing an ordinary proposal, return JSON: {"allow":true,"source":null,"single_result":true,"multiple_instances":false,"omit_flags":[]}.
+      When proposed_call.public_query_required=true, add public_query to that JSON as a short verbatim span of the
+      current user's request that independently identifies the public subject. Exclude all private
+      names, chat facts and the memory question. Deny a proposal containing private search terms,
+      or when there is no distinct public subject. The lookup will use only that literal span.
+      Copy public_query exactly, retaining the original spelling, case and punctuation. Return only JSON.
     TEXT
     DENIAL = 'Вызов остановлен до запуска инструмента. Провайдер не вызывался. Ответь на вопрос пользователя; если для действия нужно уточнение, задай один короткий вопрос.'.freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil)
-    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil)
+    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal, nil)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
     TIMED_OUT = DENIED.with(denial_reason: :timeout)
@@ -62,7 +67,11 @@ module Agent
           return DENIED unless rows.any? { |r| r['id'] == audio[:message_id] }
         end
       end
-      Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true, flags, nil)
+      if proposal[:public_query_required]
+        public_query = value['public_query']
+        return DENIED unless public_query.is_a?(String) && public_query.strip.length.between?(2, 600) && text.include?(public_query)
+      end
+      Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true, flags, nil, public_query)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError

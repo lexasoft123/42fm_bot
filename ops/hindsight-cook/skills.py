@@ -7,6 +7,10 @@ import math
 import json
 import os
 import re
+import signal
+import multiprocessing
+from contextlib import closing
+import socketserver
 import sqlite3
 import time
 from pathlib import Path
@@ -516,6 +520,50 @@ def cycle(db, api, chat, name, directory):
             path.unlink(missing_ok=True)
 
 
+class InlineDeadline(BaseException):
+    pass
+
+
+def expire_inline_request(*_):
+    raise InlineDeadline()
+
+
+class InlineRecall(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(4)
+        chat = self.server.chat
+        try:
+            request = json.loads(self.rfile.readline(16385))
+            if request.get("chat_id") != chat or request.get("mode") != "recall":
+                raise ValueError("Invalid enrollment or mode")
+            remaining = min(60, request.get("expires", 0) - time.time())
+            if not math.isfinite(remaining) or remaining <= 0:
+                raise ValueError("Expired request")
+            signal.setitimer(signal.ITIMER_REAL, remaining)
+            with closing(sqlite3.connect("file:/source/bot.db?mode=ro", uri=True, timeout=3)) as db:
+                db.row_factory = sqlite3.Row
+                result = lookup(db, API(8888), chat, self.server.bank, request)
+        except grounded_recall.ProviderBalanceError:
+            (EXCHANGE / f".provider-402-{chat}").touch()
+            result = {"status": "unavailable", "chat_id": chat}
+        except (InlineDeadline, Exception):
+            result = {"status": "unavailable", "chat_id": chat}
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        try:
+            self.wfile.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
+        except OSError:
+            pass
+
+
+def serve_inline(chat, name, path):
+    signal.signal(signal.SIGALRM, expire_inline_request)
+    path.unlink(missing_ok=True)
+    with socketserver.UnixStreamServer(str(path), InlineRecall) as server:
+        server.chat, server.bank = chat, name
+        server.serve_forever()
+
+
 def main():
     conf = json.loads(Path(__file__).with_name("enrollment.json").read_text())
     chat, name = int(conf["chat_id"]), conf["bank"]
@@ -527,7 +575,12 @@ def main():
     api = API(8888)
     with (EXCHANGE/".worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        inline = None
         while True:
+            if inline is None or not inline.is_alive():
+                inline = multiprocessing.get_context("spawn").Process(
+                    target=serve_inline, args=(chat, name, EXCHANGE / "recall.sock"), daemon=True)
+                inline.start()
             cycle(db, api, chat, name, EXCHANGE)
             time.sleep(2)
 

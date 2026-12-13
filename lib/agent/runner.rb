@@ -128,6 +128,7 @@ module Agent
       @pending_image_source_ids = []
       @pages_attempted = Set.new
       @parallel_evidence = {}
+      @inline_recall_results = []
       @search_result_urls = []
       @search_queries_by_url = {}
       @media_search_results = {}
@@ -208,6 +209,7 @@ module Agent
       if @public_nickname_search && !public_nickname_web?
         result = [result, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'].join("\n\n")
       end
+      return HindsightMemory::MISS if @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
       with_search_fallback_links(result)
     rescue GptMaster::RefusalError
       @turn_status = 'provider_refusal'
@@ -514,6 +516,11 @@ module Agent
         messages << build_assistant_message(raw)
 
         memory_reads_only &&= tool_calls.all? { |tc| %w[load_messages knowledge_search hindsight_recall hindsight_reflect].include?(tc[:name]) }
+        if @user_initiated && Settings.chat_gpt&.fetch('parallel_reads', true) &&
+           tool_calls.any? { |call| call[:name] == 'hindsight_recall' } &&
+           tool_calls.any? { |call| call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text' }
+          @compound_recall = true
+        end
         if parallel_read_batch?(tool_calls)
           append_parallel_reads(messages, tool_calls)
           next
@@ -823,7 +830,7 @@ module Agent
     end
 
     def live_answer_allowed?
-      @user_initiated && !incomplete_parallel_reads? && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
+      @user_initiated && @inline_recall_results.empty? && !incomplete_parallel_reads? && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
         !factual_search_required? && !medical_factual_request? && !exact_quote_request? &&
         !attribution_request?(@text) && !proof_followup? && !private_proof_followup? &&
         !task_status_request_args && !operational_followup_request? && !image_request_unanswered? &&
@@ -862,6 +869,10 @@ module Agent
         if target['role'] == 'user'
           content += " Когда пользователь просит характеристику «этого человека» без имени или другого уточнения, имеется в виду отправитель этой реплики (reply_author_profile). Если просит о том, кого упомянули в реплике, предметом запроса является упомянутый человек."
         end
+      end
+      if @user_initiated && @tools_enabled && Settings.chat_gpt&.fetch('parallel_reads', true) &&
+         !local_search_only? && HindsightMemory.inline_available?(@chat_id)
+        content += "\n[Для ответа по памяти с проверкой источников доступен hindsight_recall. Если одна часть вопроса о прошлом чата, а другая о независимом публичном источнике, предпочитай hindsight_recall и текстовый google_search в одном ходе: результаты обоих придут сюда. knowledge_search подходит для просмотра отдельных строк базы. В публичный поиск передавай только публичный предмет запроса.]"
       end
       content += "\n\n#{audio_hint}" if @audio
       if exact_quote_request?
@@ -999,6 +1010,10 @@ module Agent
       ids = calls.map { |call| call[:id] }
       return false if ids.any? { |id| !id.is_a?(String) || id.empty? } || ids.uniq.size != ids.size
       keys = calls.map do |call|
+        if call[:name] == 'hindsight_recall'
+          return false unless ToolRegistry.find(call[:name]) && call[:input].is_a?(Hash) && HindsightMemory.available_for_lookup?(@chat_id)
+          next ['hindsight_recall', @chat_id]
+        end
         key = ToolRegistry.find(call[:name])&.parallel_key
         return false unless key && call[:input].is_a?(Hash) && (subject = key.call(call[:input]))
         [call[:name], subject]
@@ -1009,10 +1024,23 @@ module Agent
     def append_parallel_reads(messages, calls)
       jobs = []
       outputs = {}
+      recall_requests = {}
+      @compound_recall ||= calls.any? { |call| call[:name] == 'hindsight_recall' }
       calls.each do |call|
-        outputs[call[:id]] = execute_tool(call[:name], call[:input]) do |tool, input|
+        outputs[call[:id]] = execute_tool(call[:name], call[:input]) do |tool, input, context|
           args = JSON.parse(JSON.generate(input), freeze: true)
-          jobs << ParallelReads::Job.new(call[:id], tool.name, args, tool.handler)
+          handler = tool.handler
+          if tool.name == 'hindsight_recall'
+            request = HindsightMemory.inline_request(context, args)
+            unless request
+              @inline_recall_reply = HindsightMemory::OFFLINE
+              @parallel_evidence[[tool.name, args]] = ParallelReads::Outcome.new(@inline_recall_reply, nil, true)
+              next @inline_recall_reply
+            end
+            recall_requests[call[:id]] = request
+            handler = ->(*) { HindsightMemory.inline_read(request) }
+          end
+          jobs << ParallelReads::Job.new(call[:id], tool.name, args, handler)
           nil
         end
       end
@@ -1021,17 +1049,28 @@ module Agent
         outputs[job.id] = ToolAuthorization::DENIAL
         true
       end
-      outcomes = ParallelReads.run(jobs, progress: @progress)
+      outcomes = ParallelReads.run(jobs, progress: @progress, seconds: recall_requests.empty? ? ParallelReads::BATCH_SECONDS : HindsightMemory::INLINE_SECONDS)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       jobs.each do |job|
         result = outcomes.fetch(job.id)
+        if (request = recall_requests[job.id]) && !result.failed
+          raw = JSON.parse(result.text) rescue nil
+          rendered = HindsightMemory.render(request, raw)
+          @inline_recall_results << [request, raw, rendered]
+          result = result.with(text: rendered, failed: rendered == HindsightMemory::OFFLINE || raw['sources'].blank? || rendered == HindsightMemory::MISS)
+        end
         text = result.text
+        @inline_recall_reply = text if job.name == 'hindsight_recall'
         @parallel_evidence[[job.name, job.args]] = result
-        if job.name == 'fetch_page'
+        if job.name == 'google_search'
+          @web_read_executed = true
+          record_search_discovery(*result.evidence) if result.evidence
+          outputs[job.id] = truncate(text)
+        elsif job.name == 'fetch_page'
           url = job.args.fetch('url')
           @pages_attempted << url
           @web_read_executed = true
-          record_page(*result.page) if result.page
+          record_page(*result.evidence) if result.evidence
           @failed_direct_page = result.failed || text == WebSearch::PAGE_UNAVAILABLE if url == preferred_page_url
           outputs[job.id] = text.first(16_000)
         else
@@ -1058,6 +1097,10 @@ module Agent
       end
 
       return ToolAuthorization::DENIAL if @denied_tools.include?(name.to_s)
+      if name == 'hindsight_recall'
+        return @inline_recall_reply if @inline_recall_reply
+        return HindsightMemory::OFFLINE if @compound_recall && !block_given?
+      end
 
       if %w[google_search fetch_page].include?(name.to_s) && personal_event_context?
         return 'Это вопрос о прошлом событии в чате. Проверь локальные факты или историю.'
@@ -1219,6 +1262,7 @@ module Agent
       end
       if name == 'google_search'
         return 'Поисковый запрос пуст или слишком длинный.' unless input.is_a?(Hash) && valid_search_query?(input['query'])
+        input = input.merge('query' => decision.public_query) if decision.public_query
         @search_denial_fallback = nil
         @action_timeout_reply = nil
       end
@@ -1241,7 +1285,7 @@ module Agent
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
-      return yield(tool, input) if block_given?
+      return yield(tool, input, effective_ctx) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
       @web_read_executed = true if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
       result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
@@ -1340,12 +1384,16 @@ module Agent
       @parallel_evidence.map do |(name, args), result|
         if name == 'weather'
           result.failed ? "Не удалось получить погоду для #{args['city']}." : result.text
+        elsif name == 'google_search'
+          result.failed ? 'Веб-поиск не дал результатов.' : result.text.truncate(1000)
+        elsif name == 'hindsight_recall'
+          result.failed ? 'В памяти нет подтверждённого ответа.' : result.text
         else
           url = args.fetch('url')
           if result.failed
             "Не удалось прочитать #{url}."
           else
-            excerpt = result.page&.last || (JSON.parse(result.text)['page_text'] rescue nil)
+            excerpt = result.evidence&.last || (JSON.parse(result.text)['page_text'] rescue nil)
             "#{url} — «#{excerpt.to_s.squish.truncate(300)}»"
           end
         end
@@ -1809,9 +1857,13 @@ module Agent
       proposal = { name: name, effect: effect, description: description, arguments: args,
                    optional_flags: flags,
                    uses_audio: uses_audio }
+      proposal[:public_query_required] = true if @compound_recall && name == 'google_search'
       decision = @tool_decisions[JSON.generate(proposal)] ||= ToolAuthorization.decide(@tool_ctx, @text, proposal) do |payload|
         begin
-          Timeout.timeout(10) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
+          # A mixed-read decision also extracts a verbatim public subject. The
+          # reasoning provider can need longer for this structured decision.
+          seconds = @compound_recall && %w[google_search hindsight_recall].include?(name) ? 20 : 10
+          Timeout.timeout(seconds) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
         rescue Timeout::Error
           alog :warn, "Tool authorization timed out: #{name}"
           raise

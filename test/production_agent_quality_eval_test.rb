@@ -5,6 +5,105 @@ when 'agent'
   require_relative 'agent_test'
 
   class RunnerTest
+    # Set PARALLEL_READ_MODEL_CONFIG to a local settings file to exercise the
+    # configured provider. Tool definitions and choice remain unrestricted.
+    def test_parallel_web_and_recall_answer_together
+      require_relative '../lib/message_responder'
+      require 'tmpdir'
+      live = ENV['PARALLEL_READ_MODEL_CONFIG']
+      if live
+        Agent::Runner.prepend(Module.new do
+          def authorize_call(name, args, **opts)
+            super.tap { |d| puts JSON.generate(proposal: name, allowed: d.allowed, reason: d.denial_reason, public_query: d.public_query) }
+          end
+        end)
+        Object.send(:remove_const, :GptMaster)
+        Object.const_set(:GptMaster, @original_gpt_master)
+        overrides = YAML.load_file(live).fetch('chat_gpt')
+        config = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__))
+        config['chat_gpt']['providers'].each { |name, provider| provider.merge!(overrides.fetch('providers', {}).fetch(name, {})) }
+        agent = config['chat_gpt']['settings']['agent']
+        agent.merge!(overrides.dig('settings', 'agent') || {})
+        agent.merge!('provider' => ENV.fetch('PARALLEL_READ_PROVIDER', agent['provider']), 'model' => ENV.fetch('PARALLEL_READ_MODEL', agent['model']))
+        agent['thinking'] = { 'type' => ENV['PARALLEL_READ_THINKING'] } if ENV['PARALLEL_READ_THINKING']
+        config['chat_gpt']['settings'].delete('embedder')
+        Settings.instance_variable_set(:@_settings, OpenStruct.new(config))
+      end
+      Settings._settings.knowledge = { 'hindsight_chat_id' => 100 }
+      Settings._settings.web_search = { 'enabled' => true, 'api_key' => 'fixture' }
+      Settings._settings.telegram = { 'token' => '123:fixture' }
+      Dir[File.expand_path('../lib/agent/tools/*.rb', __dir__)].sort.each { |file| load file } if Agent::ToolRegistry.tools.empty?
+      # Keep the entire tool catalog visible. Fail a live canary that chooses a
+      # different action before it can touch another service.
+      allowed = %w[google_search hindsight_recall]
+      Agent::ToolRegistry.tools.each do |tool|
+        next if allowed.include?(tool.name)
+        tool.handler = ->(*) { flunk "unexpected tool: #{tool.name}" }
+      end
+      text = 'Бот, какой талисман мы выбрали для ночного эфира и как называется зал фестиваля «Ледяная Комета» по публичной афише?'
+      fact = Knowledge.create!(chat_id: 100, topic: 'ночной эфир', content: 'Талисман — янтарный барсук.', source: 'manual')
+      digest = Digest::SHA256.hexdigest(fact.topic + "\0" + fact.content)
+      calls = [{ id: 'public', name: 'google_search', input: { 'media_type' => 'text', 'query' => 'Ледяная Комета афиша зал' } },
+               { id: 'memory', name: 'hindsight_recall', input: { 'target' => 'question_subject' } }]
+      FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], public_query: 'фестиваля «Ледяная Комета»' } unless live
+      FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('hindsight_recall', { 'target' => 'question_subject' }), anthropic_text('Талисман — янтарный барсук. Зал — Медная Сфера.')) unless live
+      web_started = Queue.new
+      memory_started = Queue.new
+      events = Queue.new
+      provider = Object.new
+      provider.define_singleton_method(:search) do |query, kind:, deadline:|
+        raise 'private subject in public search' if query.match?(/талисман|барсук|эфир/i) || kind != :web
+        events << :web
+        web_started << true
+        raise 'missing concurrent memory read' unless memory_started.pop(timeout: 3)
+        WebSearch::Provider::Result.new(status: :ok, sources: [{ title: 'Афиша фестиваля Ледяная Комета',
+          excerpt: 'Фестиваль проходит в зале Медная Сфера.', url: 'https://example.org/program' }])
+      end
+      api = Object.new
+      sent = []
+      api.define_singleton_method(:sendMessage) { |params| sent << params; { 'message_id' => 508 } }
+      bot = OpenStruct.new(api: api)
+      msg = OpenStruct.new(message_id: 507, message_thread_id: 40, text: text, date: Time.now.to_i,
+        chat: OpenStruct.new(id: 100, type: 'supergroup', is_forum: true, title: 'Test'),
+        from: OpenStruct.new(id: @user.uid, username: @user.name))
+      responder = MessageResponder.new(bot: bot, message: msg, retrying: true)
+      Dir.mktmpdir do |dir|
+        Dir.chdir(dir) do
+          FileUtils.mkdir_p(HindsightMemory::DIRECTORY)
+          UNIXServer.open(File.join(HindsightMemory::DIRECTORY, 'recall.sock')) do |server|
+            reader = Thread.new do
+              server.accept.tap do |socket|
+                request = JSON.parse(socket.gets)
+                raise 'wrong chat or topic' unless request.values_at('chat_id','forum_thread_id','origin') == [100,40,507]
+                events << :memory
+                memory_started << true
+                raise 'missing concurrent web search' unless web_started.pop(timeout: 3)
+                socket.puts(JSON.generate(status: 'ok', chat_id: 100, sources: [[fact.id, digest]], answer: fact.content))
+              ensure
+                socket&.close
+              end
+            end
+            WebSearch::Provider.stub(:new, provider) do
+              result = Commands::GptChat.new(build_ctx(cmd: text.downcase, user: @user, message: msg, bot: bot)).execute
+              responder.send(:deliver_response, result)
+            end
+            assert_equal 2, events.size, "observed #{events.size} reads; reply: #{sent.first&.fetch(:text, nil)}"
+            reader.value
+          ensure
+            reader&.kill
+            reader&.join
+          end
+        end
+      end
+      assert_equal [[507, 40]], sent.map { |r| r.values_at(:reply_to_message_id, :message_thread_id) }
+      reply = sent.first.fetch(:text)
+      assert_match(/янтарн.+барсук/i, reply)
+      assert_match(/медн.+сфер/i, reply)
+      assert_equal [508], Message.where(chat_id: 100, role: 'bot').pluck(:message_id)
+      assert_empty BackgroundTask.where(chat_id: 100)
+      puts JSON.generate(model: GptMaster.resolve_setting('agent')[:model], reads: 2, replies: sent.size, answer: reply) if live
+    end
+
     def test_parallel_page_reads_overlap_and_deliver_one_telegram_reply
       require_relative '../lib/message_responder'
       load File.expand_path('../lib/agent/tools/fetch_page.rb', __dir__) unless Agent::ToolRegistry.find('fetch_page')
@@ -359,6 +458,7 @@ else
         hidden_original_author: %w[gpt_chat quality_hidden_forward_preserves_sender_without_claiming_original_author gpt_chat]
       },
       search_and_evidence: {
+        parallel_web_memory: %w[agent parallel_web_and_recall_answer_together agent],
         parallel_pages: %w[agent parallel_page_reads_overlap_and_deliver_one_telegram_reply agent],
         historical_price: %w[web_search_research historical_price_keeps_its_date_even_if_the_model_omits_it],
         readable_source: %w[web_search_handler quality_cited_search_runs_in_the_worker_from_query_to_topic_receipt web_search_handler],

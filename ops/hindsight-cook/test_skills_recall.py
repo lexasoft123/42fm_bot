@@ -1,5 +1,10 @@
 """Regression for the worker's first-pass source shortlist."""
+import json
+import multiprocessing
+import socket
 import sqlite3
+import tempfile
+import time
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +15,39 @@ import skills
 
 
 class RecallShortlistTest(unittest.TestCase):
+    def test_inline_worker_enrollment_deadline_and_recovery(self):
+        def fixture_lookup(db, api, chat, bank, request):
+            if request["question"] == "slow":
+                time.sleep(5)
+            return {"status": "ok", "chat_id": chat, "answer": bank, "sources": []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recall.sock"
+            with patch.object(skills.sqlite3, "connect", return_value=Mock()), \
+                    patch.object(skills, "lookup", side_effect=fixture_lookup):
+                worker = multiprocessing.get_context("fork").Process(target=skills.serve_inline, args=(20, "test-bank", path))
+                worker.start()
+                try:
+                    deadline = time.monotonic() + 2
+                    while not path.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+
+                    def read(chat=20, question="ordinary", seconds=1):
+                        with socket.socket(socket.AF_UNIX) as client:
+                            client.settimeout(2)
+                            client.connect(str(path))
+                            request = dict(mode="recall", question=question, chat_id=chat, expires=time.time()+seconds)
+                            client.sendall(json.dumps(request).encode() + b"\n")
+                            return json.loads(client.makefile("rb").readline())
+
+                    self.assertEqual("unavailable", read(chat=21)["status"])
+                    self.assertEqual("unavailable", read(seconds=-1)["status"])
+                    self.assertEqual("unavailable", read(question="slow", seconds=0.1)["status"])
+                    self.assertEqual("test-bank", read()["answer"])
+                finally:
+                    worker.terminate()
+                    worker.join(2)
+
     def test_author_lookup_uses_verified_reply_edge_and_live_subject_links(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)

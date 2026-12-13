@@ -1,3 +1,4 @@
+require 'socket'
 require 'digest'
 require 'securerandom'
 
@@ -56,6 +57,38 @@ module HindsightMemory
     end.uniq
   rescue JSON::ParserError
     []
+  end
+
+  INLINE_SECONDS = 60
+  InlineRequest = Data.define(:chat_id, :params_hash)
+
+  def self.inline_available?(chat)
+    available_for_lookup?(chat) && File.socket?(File.join(DIRECTORY, 'recall.sock'))
+  end
+
+  def self.inline_request(ctx, args)
+    question = (ctx[:memory_question] || ctx[:original_request_text]).to_s.strip
+    return unless ctx[:user_initiated] && inline_available?(ctx[:chat_id]) &&
+      ctx[:message_id].to_i.positive? && question.length.between?(1, 1200)
+    target = args['target']
+    author = %w[reply_author reply_author_profile].include?(target)
+    return if author && !ctx[:reply_to_message_id].is_a?(Integer)
+    params = { 'mode' => 'recall', 'chat_id' => ctx[:chat_id], 'question' => question, 'origin' => ctx[:message_id],
+      'context_refs' => context_refs(ctx[:image_prompt_knowledge], ctx[:chat_id]), 'forum_thread_id' => ctx[:forum_thread_id],
+      'recall_subject' => ctx[:recall_subject], 'named_profile' => target == 'named_profile',
+      'profile_candidate_reply_id' => (ctx[:reply_to_message_id] if %w[question_subject named_profile].include?(target)),
+      'reply_author_message_id' => (ctx[:reply_to_message_id] if author), 'reply_author_profile' => target == 'reply_author_profile',
+      'reply_author_question' => ((args['reply_author_question'].presence || question)[0,1200] if author) }.compact
+    InlineRequest.new(ctx[:chat_id], params.freeze)
+  end
+
+  def self.inline_read(request)
+    UNIXSocket.open(File.join(DIRECTORY, 'recall.sock')) do |socket|
+      socket.puts(JSON.generate(request.params_hash.merge('expires' => Time.now.to_f + INLINE_SECONDS)))
+      line = socket.gets(32_769)
+      raise IOError, 'Incomplete memory response' unless line&.end_with?("\n") && line.bytesize <= 32_768
+      line
+    end
   end
 
   def self.enqueue(mode, ctx, reply_author_question: nil, profile: false, profile_candidate: false, named_profile: false)

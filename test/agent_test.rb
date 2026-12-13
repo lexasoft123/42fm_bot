@@ -1143,6 +1143,49 @@ class RunnerTest < BotTest
     refute_includes FakeGptMaster.calls.last[:messages].inspect, '9 утра'
   end
 
+  def test_compound_recall_without_worker_never_queues_and_rejects_unscoped_public_query
+    directory = Dir.mktmpdir
+    Dir.chdir(directory) do
+      FileUtils.mkdir_p(HindsightMemory::DIRECTORY)
+      Settings._settings.knowledge = { 'hindsight_chat_id' => 100 }
+      Agent::ToolRegistry.register(name: 'hindsight_recall', effect: :paid, description: 'memory',
+                                   handler: ->(*) { flunk 'queued a separate Recall reply' })
+      Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
+                                   parallel_key: ->(args) { args['query'] }, handler: ->(*) { flunk 'sent private query' })
+      FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], public_query: 'private archived name' }
+      calls = [{ id: 'm', name: 'hindsight_recall', input: { 'target' => 'question_subject' } },
+               { id: 'w', name: 'google_search', input: { 'query' => 'private archived name festival', 'media_type' => 'text' } }]
+      FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('hindsight_recall', { 'target' => 'question_subject' }),
+                            anthropic_text('unverified answer'))
+      runner = build_runner(text: 'Which mascot did we choose, and where is the public festival?', user: @user, message_id: 51)
+      assert_includes runner.run, 'памяти'
+      assert_empty BackgroundTask.where(chat_id: 100)
+    end
+  ensure
+    FileUtils.remove_entry(directory)
+  end
+
+  def test_public_query_after_parallel_memory_and_weather_cannot_export_a_recalled_name
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100 }
+    Agent::ToolRegistry.register(name: 'hindsight_recall', effect: :paid, description: 'memory', handler: ->(*) { flunk 'async' })
+    Agent::ToolRegistry.register(name: 'weather', effect: :external_read, description: 'weather',
+                                 parallel_key: ->(args) { args['city'] }, handler: ->(*) { 'Paris: 2°C' })
+    Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
+                                 handler: ->(*) { flunk 'exported private name' })
+    text = 'Which nickname did we choose, and how warm is Paris?'
+    runner = build_runner(text: text, user: @user, message_id: 51)
+    request = HindsightMemory::InlineRequest.new(100, { 'mode' => 'recall', 'question' => text })
+    fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Private Mascot', source: 'manual')
+    raw = JSON.generate(chat_id: 100, status: 'ok', sources: [[fact.id, Digest::SHA256.hexdigest("name\0Private Mascot")]], answer: fact.content)
+    calls = [{ id: 'm', name: 'hindsight_recall', input: { 'target' => 'question_subject' } },
+             { id: 'w', name: 'weather', input: { 'city' => 'Paris' } }]
+    HindsightMemory.stub(:inline_request, request) do
+      HindsightMemory.stub(:inline_read, raw) { runner.send(:append_parallel_reads, [], calls) }
+    end
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], public_query: fact.content }
+    assert_equal Agent::ToolAuthorization::DENIAL, runner.send(:execute_tool, 'google_search', { 'query' => fact.content, 'media_type' => 'text' })
+  end
+
   def test_parallel_reads_use_openai_ids_and_isolate_one_failed_handler
     parent_thread = Thread.current
     ran = Queue.new

@@ -52,3 +52,5 @@ Trap knowledge for the agent loop, tools, scratchpad, event loop, and cron. Refe
   - **Same resolution reused for edit sourcing:** `generate_image`'s `source_message_ids` lets the agent pick history photos as *edit inputs* (combine), resolved the same way (`message_id` → `attachment_photo_file_id` → `TelegramFile.download_image`) — but the download happens in `ImageGenTaskHandler` (TaskRunner), NOT the tool, because the tool runs in the bot's listen loop (no blocking I/O). See `.claude/rules/image-gen.md`.
 
 - Parallel reads require a registry operation key, a bounded transport, and an isolated handler that returns text. Keep authorization, evidence application, provider result ordering, and Telegram delivery on the owning turn. Keep tools with side effects on the serial path.
+
+- In a mixed web/Recall turn, authorize the public subject before submitting search. The enrolled socket worker owns memory inference, while the bot revalidates cited facts. Keep receipt delivery and paid retries out of this inline path.

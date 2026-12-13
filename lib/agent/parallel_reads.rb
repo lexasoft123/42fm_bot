@@ -10,16 +10,17 @@ module Agent
     POOL = Concurrent::ThreadPoolExecutor.new(
       min_threads: 0, max_threads: 4, max_queue: 0, synchronous: true, fallback_policy: :abort
     )
-    Outcome = Data.define(:text, :page, :failed)
+    Outcome = Data.define(:text, :evidence, :failed)
     Job = Data.define(:id, :name, :args, :handler) do
       def perform(deadline)
-        page = nil
-        context = { record_page: ->(url, text) { page = [url, text] } }.freeze
+        evidence = nil
+        context = { record_text_search: ->(query, rows) { evidence = [query, rows] }, record_page: ->(url, text) { evidence = [url, text] } }.freeze
         remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        remaining = [remaining, BATCH_SECONDS].min unless name == 'hindsight_recall'
         raise Timeout::Error, 'read deadline exceeded' unless remaining.positive?
         text = Timeout.timeout(remaining) { handler.call(args, context) }
         raise TypeError, 'parallel read must return text' unless text.is_a?(String)
-        Outcome.new(text, page, ParallelReads.failed?(name, text))
+        Outcome.new(text, evidence, ParallelReads.failed?(name, text))
       rescue StandardError => e
         Outcome.new(ErrorReporter.tool_result(source: "tool.#{name}", error: e), nil, true)
       end
@@ -28,7 +29,8 @@ module Agent
     module_function
 
     def failed?(name, text)
-      (name == 'fetch_page' && text == WebSearch::PAGE_UNAVAILABLE) || ErrorReporter.tool_error_result?(text)
+      (name == 'google_search' && ['Ничего не найдено', 'Веб-поиск сейчас недоступен.'].include?(text)) ||
+        (name == 'fetch_page' && text == WebSearch::PAGE_UNAVAILABLE) || ErrorReporter.tool_error_result?(text)
     end
 
     # Admission is nonblocking. Under contention the turn admits fewer reads,
