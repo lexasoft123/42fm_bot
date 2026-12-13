@@ -192,6 +192,13 @@ class GenerateImageToolTest < BotTest
     assert_equal [44], last_params['source_message_ids']
   end
 
+  def test_visual_brief_survives_queue_alongside_original_request
+    ctx = { chat_id: CHAT, user: @user, user_initiated: true, request_text: 'нарисуй свой герб' }
+    @tool.handler.call({ 'prompt' => ctx[:request_text], 'visual_brief' => 'Герб радиобота 42FM с антенной' }, ctx)
+    assert_equal ctx[:request_text], last_params['request']
+    assert_equal 'Герб радиобота 42FM с антенной', last_params['visual_brief']
+  end
+
   def test_snapshot_keeps_complete_rows_and_prioritizes_reply
     rows = [{ id: 3, msg: 'target' }, { id: 4, msg: 'x' * 9000 }, { id: 5, msg: 'recent' }]
     snapshot = ImageGen::EnqueueSnapshot.capture(rows.to_json, limit: 100, reply_to: 3)

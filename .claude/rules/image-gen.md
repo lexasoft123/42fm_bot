@@ -8,6 +8,8 @@ paths:
   - "lib/agent/tools/award.rb"
 ---
 
+For a context-dependent drawing, the agent can supply a visual brief that identifies the subject and describes the design. The worker combines it with the original directive before composition and submission. A verified research brief takes precedence. A precise design without an agent brief keeps the literal directive.
+
 # Image generation gotchas
 
 Trap knowledge for the image-gen adapter layer (FLUX / Atlas Cloud / CloseRouter Nano Banana Pro). Reference: `docs/architecture.md` § Image generation.

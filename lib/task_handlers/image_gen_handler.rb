@@ -262,8 +262,13 @@ class ImageGenTaskHandler
     else
       get_relevant_knowledge(request, task.chat_id)
     end
+    visual_brief = params['visual_brief'].to_s.strip
+    if !visual_brief.empty? && !editing && !contextual_draw && params['verified_brief'].blank?
+      combined = with_original_directive(visual_brief, request, params)
+      agent_prompt = combined unless unsafe_composed_prompt?(combined, request, params)
+    end
     template = adapter.prompt_template(mode) % {
-      request: request, context: context, knowledge: knowledge, model_name: model_key || 'AI image generator'
+      request: agent_prompt || request, context: context, knowledge: knowledge, model_name: model_key || 'AI image generator'
     }
     outcome = compose_image_prompt(task, params, template, images)
     candidate = outcome&.text.to_s.strip
@@ -293,6 +298,10 @@ class ImageGenTaskHandler
       [request, 'verified_brief']
     elsif exact_edit
       ["#{request.strip}\nЗамени только запрошенную надпись на приложенном исходнике. Сохрани остальной текст, композицию и оформление без изменений.", 'literal']
+    elsif agent_prompt && status == :ok
+      [agent_prompt, 'agent_brief']
+    elsif agent_prompt
+      [nil, 'unavailable']
     elsif literal_design
       [request.strip, 'literal']
     elsif status == :ok

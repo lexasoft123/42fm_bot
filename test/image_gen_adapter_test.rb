@@ -2405,6 +2405,19 @@ class HandlerAdapterIntegrationTest < BotTest
     assert_equal 'edit_sources_unavailable', BackgroundTask.find(task.id).result_hash['failure_reason']
   end
 
+  def test_contextual_design_passes_resolved_visual_subject_to_renderer
+    request = 'нарисуй свой логотип с надписью «Эфир»'
+    subject = 'Знак радиобота 42FM: микрофон с антенной.'
+    task = fresh_task(request: request, prompt_context: '[]')
+    task.update!(params: task.params_hash.merge('visual_brief' => subject).to_json)
+    FakeGptMaster.response = subject + ' Надпись «Эфир».'
+    assert_equal :pending, ImageGenTaskHandler.new.call(BackgroundTask.find(task.id), @bot)
+    assert_includes gpt_text(FakeGptMaster.captured.last), subject
+    assert_includes @fake_adapter.submit_calls.first[:prompt], '«Эфир»'
+    assert_includes @fake_adapter.submit_calls.first[:prompt], subject
+    assert_equal 'agent_brief', BackgroundTask.find(task.id).params_hash.dig('composer', 'prompt_usage')
+  end
+
   def test_plain_logo_preserves_the_literal_brief
     request = 'Нарисуй минималистичный логотип с двумя профилями, без текста'
     task = fresh_task(request: request, prompt_context: '[]')
