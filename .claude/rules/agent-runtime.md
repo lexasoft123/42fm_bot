@@ -54,3 +54,5 @@ Trap knowledge for the agent loop, tools, scratchpad, event loop, and cron. Refe
 - Parallel reads require a registry operation key, a bounded transport, and an isolated handler that returns text. Keep authorization, evidence application, provider result ordering, and Telegram delivery on the owning turn. Keep tools with side effects on the serial path.
 
 - In a mixed web/Recall turn, authorize the public subject before submitting search. The enrolled socket worker owns memory inference, while the bot revalidates cited facts. Keep receipt delivery and paid retries out of this inline path.
+
+- A dependent action needs turn-local evidence in its actual arguments. Discovery links, queue receipts and authorization alone do not establish readiness. Validate before invoking the handler.

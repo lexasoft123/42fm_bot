@@ -237,7 +237,7 @@ class ImageGenTaskHandler
   COUNT_PATTERN = /(?<![[:alnum:]])(\d{1,2}|#{COUNT_VALUES.keys.join('|')})\s+([[:alpha:]]{3,})/i
 
   def prepare_prompt(task, api, params, adapter, model_key, images)
-    request = params['request'].to_s
+    request = (params['verified_brief'] || params['request']).to_s
     editing = images.any?
     exact_edit = editing && ImageGen::EditIntent.exact_text_change?(request)
     contextual_draw = !editing && BARE_DRAW_REQUEST.match?(request)
@@ -289,7 +289,9 @@ class ImageGenTaskHandler
       return false
     end
 
-    prompt, usage = if exact_edit
+    prompt, usage = if params['verified_brief'].present?
+      [request, 'verified_brief']
+    elsif exact_edit
       ["#{request.strip}\nЗамени только запрошенную надпись на приложенном исходнике. Сохрани остальной текст, композицию и оформление без изменений.", 'literal']
     elsif literal_design
       [request.strip, 'literal']

@@ -86,7 +86,7 @@ end
 
 Agent::ToolRegistry.register(
   name: 'compose_song', effect: :paid,
-  description: 'Генерирует песню через Suno AI. Заполни тему и передай точные музыкальные требования отдельным полем. Композитор напишет текст. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
+  description: 'Генерирует песню через Suno AI. Заполни тему и передай точные музыкальные требования отдельным полем. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Отдельный припев передавай через chorus.' },
@@ -149,6 +149,7 @@ Agent::ToolRegistry.register(
       # resubmits use the same model.
       model: model,
     }
+    brief[:verified_sources] = ctx[:verified_sources] if ctx[:verified_sources]
     if !revision_key && (source_id = ctx[:song_brief_id])
       original = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_generate')
                                .where('song_request_key LIKE ?', "#{Integer(source_id)}:%").order(:id).last

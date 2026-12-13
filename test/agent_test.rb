@@ -85,7 +85,7 @@ class FakeGptMaster
     if @system_prompt == Agent::ToolAuthorization::PROMPT
       proposed = JSON.parse(@messages.first[:content]).fetch('proposed_call')
       decision = self.class.tool_decision || { allow: true, source: nil, single_result: false, omit_flags: [] }
-      return (decision.respond_to?(:call) ? decision.call(proposed) : decision).to_json
+      return { prerequisite: 'none' }.merge(decision.respond_to?(:call) ? decision.call(proposed) : decision).to_json
     end
     @@calls << { messages: @messages.dup, setting: @setting,
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
@@ -942,6 +942,28 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 
+  def test_direct_page_timeout_can_recover_in_watchdog
+    url = 'https://example.org/program'
+    question = "Прочитай #{url} и скажи, во сколько эфир."
+    attempts = 0
+    opens = []
+    FakeGptMaster.tool_decision = lambda do |_|
+      attempts += 1
+      raise Timeout::Error if attempts == 1
+      { allow: true, source: nil, omit_flags: [] }
+    end
+    Agent::ToolRegistry.register(name: 'fetch_page', description: 'open page', effect: :external_read, handler: ->(args, ctx) {
+      opens << args['url']
+      ctx[:record_page].call(args['url'], 'Эфир в 17 часов.')
+      'Эфир в 17 часов.'
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('fetch_page', { 'url' => url }), anthropic_text('Сейчас открою.'), anthropic_text('Эфир в 17 часов.'))
+    reply = build_runner(text: question, user: @user).run
+    assert_includes reply, '17'
+    assert_equal [url], opens
+    assert_equal 2, attempts
+  end
+
   def test_denied_or_timed_out_search_returns_a_chat_reply
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk })
@@ -1184,6 +1206,94 @@ class RunnerTest < BotTest
     end
     FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], public_query: fact.content }
     assert_equal Agent::ToolAuthorization::DENIAL, runner.send(:execute_tool, 'google_search', { 'query' => fact.content, 'media_type' => 'text' })
+  end
+
+  def test_dependent_write_waits_for_matching_tool_evidence
+    calls = []
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', parameters: { 'text' => { type: 'string' } },
+                                 handler: ->(args, ctx) { calls << [args, ctx[:verified_sources]]; 'published' })
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'web' }
+    runner = build_runner(text: 'Read the release announcement and publish its launch date', user: @user)
+    url = 'https://example.org/release'
+    args = { 'text' => 'The launch was on Friday.' }
+    runner.send(:record_search_discovery, 'release', [{ link: url, title: 'Release', snippet: 'The launch was on Friday.' }])
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'none' }
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => 'Launch: Friday.' })
+    runner.send(:record_page, url, 'Release notes: The launch was on Friday.')
+    FakeGptMaster.enqueue(JSON.generate(ready: true, citations: [{ source: url, quote: 'It launched on Monday.' }]))
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
+    assert_empty calls
+    refs = [{ 'source' => url, 'quote' => 'The launch was on Friday.' }]
+    FakeGptMaster.enqueue(JSON.generate(ready: true, citations: refs))
+    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', args)
+    assert_equal [[args, refs]], calls
+  end
+
+  def test_sequential_recall_supplies_a_dependent_action_inside_the_turn
+    calls = []
+    Agent::ToolRegistry.register(name: 'hindsight_recall', effect: :paid, description: 'memory', handler: ->(*) { flunk 'queued async recall' })
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', parameters: { 'text' => { type: 'string' } },
+                                 handler: ->(args, ctx) { calls << ctx[:verified_sources]; 'published' })
+    question = 'Look up our mascot and use it in the brief.'
+    args = { 'target' => 'question_subject' }
+    fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Amber Badger', source: 'manual')
+    request = HindsightMemory::InlineRequest.new(100, { 'mode' => 'recall', 'question' => question })
+    raw = JSON.generate(chat_id: 100, status: 'ok', sources: [[fact.id, Digest::SHA256.hexdigest("name\0Amber Badger")]], answer: fact.content)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
+    refs = [{ 'source' => "hindsight_recall #{args.to_json}", 'quote' => fact.content }]
+    FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', args), anthropic_tool_call('publish_brief', { 'text' => fact.content }),
+                          JSON.generate(ready: true, citations: refs), anthropic_text('Published.'))
+    HindsightMemory.stub(:available_for_lookup?, true) do
+      HindsightMemory.stub(:inline_available?, true) do
+        HindsightMemory.stub(:inline_request, request) do
+          HindsightMemory.stub(:inline_read, raw) { build_runner(text: question, user: @user, message_id: 51).run }
+        end
+      end
+    end
+    assert_equal [refs], calls
+    assert_empty BackgroundTask.where(chat_id: 100)
+  end
+
+  def test_grounded_single_artifact_uses_the_receipt
+    runner = build_runner(text: 'Research the news and draw the result', user: @user)
+    runner.instance_variable_set(:@grounded_single_artifact, true)
+    runner.instance_variable_set(:@last_action_tool, 'generate_image')
+    runner.instance_variable_set(:@last_action_payload, { status: 'queued', task_id: 17 })
+    assert_equal 'Задача #17 поставлена в очередь.', runner.send(:finalize_output, 'Done',
+      messages: [], system_prompt: '', tools: [], iteration: 2)
+  end
+
+  def test_deletion_during_argument_verification_blocks_the_action
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish',
+      parameters: { 'text' => { type: 'string' } }, handler: ->(*) { flunk 'dispatched stale fact' })
+    runner = build_runner(text: 'Read the fact and publish it', user: @user)
+    fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Amber Badger', source: 'manual')
+    request = HindsightMemory::InlineRequest.new(100, { 'mode' => 'recall', 'question' => 'name' })
+    raw = JSON.generate(chat_id: 100, status: 'ok', sources: [[fact.id, Digest::SHA256.hexdigest("name\0Amber Badger")]], answer: fact.content)
+    raw = JSON.parse(raw)
+    original = HindsightMemory.render(request, raw)
+    assert_includes original, fact.content
+    runner.instance_variable_get(:@inline_recall_results) << [request, raw, original]
+    ledger = runner.instance_variable_get(:@read_dependencies)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
+    ledger.stub(:verify, ->(*) { fact.soft_delete!('admin'); [{ 'source' => 'memory', 'quote' => fact.content }] }) do
+      assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => fact.content })
+    end
+  end
+
+  def test_distinct_parallel_read_results_survive_until_the_action
+    Agent::ToolRegistry.register(name: 'weather', effect: :external_read, description: 'weather',
+                                 parallel_key: ->(args) { args['city'] }, handler: ->(args, _) { "Cold in #{args['city']}" })
+    calls = %w[Paris Oslo].map { |city| { id: city, name: 'weather', input: { 'city' => city } } }
+    runner = build_runner(text: 'Compare the two forecasts', user: @user)
+    runner.send(:append_parallel_reads, [], calls)
+    verified = runner.instance_variable_get(:@read_dependencies).verify('read', 'compare', 'publish', {}) do |payload|
+      sources = JSON.parse(payload).fetch('sources')
+      assert_equal ['Cold in Paris', 'Cold in Oslo'], sources.values
+      JSON.generate(ready: true, citations: sources.map { |key, value| { source: key, quote: value } })
+    end
+    assert_equal 2, verified.size
   end
 
   def test_parallel_reads_use_openai_ids_and_isolate_one_failed_handler

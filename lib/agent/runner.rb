@@ -6,6 +6,7 @@ require 'set'
 require 'digest'
 require_relative 'scratchpad'
 require_relative 'parallel_reads'
+require_relative 'read_dependencies'
 require_relative 'tool_result'
 require_relative 'error_reporter'
 require_relative '../image_gen/catalog'
@@ -136,6 +137,8 @@ module Agent
       @text_search_evidence = false
       @text_search_covered = []
       @text_search_sources = []
+      @read_dependencies = ReadDependencies.new
+      @pending_prerequisites = {}
       @loaded_quote_rows = []
       @search_fallback_links = []
       @weather_city_coverage = Hash.new { |hash, key| hash[key] = [] }
@@ -205,6 +208,7 @@ module Agent
         status = sanitize_telegram_identity_links(@last_status_display)
         result = "#{status}\n#{result}" unless result.include?(status)
       end
+      result = [deterministic_action_fallback, ReadDependencies::UNAVAILABLE].compact.join("\n") if @pending_prerequisites.any?
       @turn_status = classify_turn_status(result)
       if @public_nickname_search && !public_nickname_web?
         result = [result, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'].join("\n\n")
@@ -294,7 +298,10 @@ module Agent
         append_user_nudge(messages, 'Ответь коротко о содержимом именно этого изображения. Если детали не видно, так и скажи.')
       end
 
-      MAX_ITERATIONS.times do |i|
+      (MAX_ITERATIONS + 2).times do |i|
+        # If a late prerequisite check asked for sources, allow a bounded read
+        # and a fresh action proposal before the no-tool finalizer.
+        break if i >= MAX_ITERATIONS && @pending_prerequisites.empty?
         @turn_iterations = i + 1
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         tools = tools.reject { |t| @denied_tools.include?(t[:name] || t.dig(:function, :name)) } unless @denied_tools.empty?
@@ -331,7 +338,7 @@ module Agent
             @direct_page_checked = true
             args = { 'url' => url }
             result = execute_tool('fetch_page', args)
-            return @action_timeout_reply if @action_timeout_reply
+            return result if result == ToolAuthorization::TIMEOUT_REPLY
             if @pages_attempted.include?(url)
               return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page
               messages << build_watchdog_call('fetch_page', "read_link_#{i}", args)
@@ -521,7 +528,7 @@ module Agent
            tool_calls.any? { |call| call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text' }
           @compound_recall = true
         end
-        if parallel_read_batch?(tool_calls)
+        if parallel_read_batch?(tool_calls) || (tool_calls.one? && inline_recall_call?(tool_calls.first))
           append_parallel_reads(messages, tool_calls)
           next
         end
@@ -536,12 +543,17 @@ module Agent
         # Resolve web reads before a same-batch action. A rejected search has
         # no evidence to wait for and must not suppress a separately authorized action.
         reads, others = ordered_calls.partition do |call|
-          call[:name] == 'fetch_page' || (call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text')
+          inline_recall_call?(call) || call[:name] == 'fetch_page' || (call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text')
         end
         @web_read_executed = false
         (reads + others).each do |tc|
           if @web_read_executed && !reads.include?(tc) && !%i[read external_read].include?(ToolRegistry.find(tc[:name])&.effect)
             messages << build_tool_result_message(tc[:id], 'Действие ещё не выполнено. Прочитай результаты поиска и затем вызови его отдельно, если требуется.')
+            next
+          end
+          if inline_recall_call?(tc)
+            append_parallel_reads(messages, [tc])
+            @web_read_executed = true
             next
           end
           generate_image_called = true if tc[:name] == 'generate_image'
@@ -587,7 +599,7 @@ module Agent
         alog :warn, "forced-final produced empty reply even with explicit instruction — falling back to stub"
         text = SAFE_FAILURE_REPLY
       end
-      alog :info, "DONE (#{MAX_ITERATIONS} iterations, forced final)"
+      alog :info, "DONE (#{@turn_iterations} iterations, forced final)"
       finalize_output(text, messages: messages, system_prompt: system_prompt,
                       tools: tools, iteration: MAX_ITERATIONS)
     end
@@ -830,7 +842,7 @@ module Agent
     end
 
     def live_answer_allowed?
-      @user_initiated && @inline_recall_results.empty? && !incomplete_parallel_reads? && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
+      @user_initiated && @pending_prerequisites.empty? && @inline_recall_results.empty? && !incomplete_parallel_reads? && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
         !factual_search_required? && !medical_factual_request? && !exact_quote_request? &&
         !attribution_request?(@text) && !proof_followup? && !private_proof_followup? &&
         !task_status_request_args && !operational_followup_request? && !image_request_unanswered? &&
@@ -860,6 +872,7 @@ module Agent
         .gsub('{CONTEXT}')    { @context.to_s }
         .gsub('{KNOWLEDGE}')  { @knowledge.to_s }
         .gsub('{SCRATCHPAD}') { scratchpad }
+      content += "\nСегодня #{Date.today.iso8601}. Относительные даты в запросе отсчитывай от этой даты." if @user_initiated
       if @user_initiated && @requester_uid.is_a?(Integer) && @requester_uid.positive? && @requester_uid == @user&.uid
         content += "\nАвтор текущего запроса: who.uid=#{@requester_uid}. В истории who.uid обозначает аккаунт, id — сообщение."
       end
@@ -1005,6 +1018,11 @@ module Agent
       end
     end
 
+    def inline_recall_call?(call)
+      call[:name] == 'hindsight_recall' && @user_initiated && Settings.chat_gpt&.fetch('parallel_reads', true) &&
+        HindsightMemory.inline_available?(@chat_id)
+    end
+
     def parallel_read_batch?(calls)
       return false unless @user_initiated && calls.size >= 2 && Settings.chat_gpt&.fetch('parallel_reads', true)
       ids = calls.map { |call| call[:id] }
@@ -1062,6 +1080,7 @@ module Agent
         text = result.text
         @inline_recall_reply = text if job.name == 'hindsight_recall'
         @parallel_evidence[[job.name, job.args]] = result
+        @read_dependencies.record(:read, "#{job.name} #{job.args.to_json}", text) if %w[weather hindsight_recall].include?(job.name) && !result.failed
         if job.name == 'google_search'
           @web_read_executed = true
           record_search_discovery(*result.evidence) if result.evidence
@@ -1230,7 +1249,8 @@ module Agent
 
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && factual_search_required?
         query = input['query'].to_s.strip.downcase.gsub(/\s+/, ' ')
-        if query.empty? || @text_search_queries.size >= 2 || @text_search_queries.include?(query)
+        limit = @pending_prerequisites.value?('web') ? 3 : 2
+        if query.empty? || @text_search_queries.size >= limit || @text_search_queries.include?(query)
           return 'Поисковый лимит исчерпан или запрос повторяется; сообщи, что проверить не удалось.'
         end
       end
@@ -1253,12 +1273,31 @@ module Agent
       unless decision.allowed
         @route_rejected = true
         if decision.denial_reason == :timeout
+          @timed_out_proposal = [name, input]
           @action_timeout_reply = ToolAuthorization::TIMEOUT_REPLY
           return @action_timeout_reply
         end
         @search_denial_fallback = 'Что именно нужно найти?' if name == 'google_search'
         @offer_song_revision ||= name == 'compose_song' && SongRevision.lookup(@tool_ctx, @text, offer_only: true)
         return ToolAuthorization::DENIAL
+      end
+      if @timed_out_proposal == [name, input]
+        @timed_out_proposal = nil
+        @action_timeout_reply = nil
+      end
+      prerequisite = @pending_prerequisites[name] || decision.prerequisite
+      if %w[web read].include?(prerequisite)
+        @pending_prerequisites[name] = prerequisite
+        consumed = name == 'generate_image' ? input.slice('prompt') : input.slice(*tool.parameters.keys.map(&:to_s))
+        citations = @read_dependencies.verify(prerequisite, @text, tool.name, consumed) do |payload|
+          Timeout.timeout(25) { new_gpt([{ role: 'user', content: payload }], ReadDependencies::VERIFY).call }
+        end
+        unless citations
+          return ReadDependencies::RETRY
+        end
+        return ReadDependencies::RETRY if prerequisite == 'read' && @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
+        effective_ctx = effective_ctx.merge(verified_sources: citations)
+        @pending_prerequisites.delete(name)
       end
       if name == 'google_search'
         return 'Поисковый запрос пуст или слишком длинный.' unless input.is_a?(Hash) && valid_search_query?(input['query'])
@@ -1289,6 +1328,9 @@ module Agent
       @pages_attempted << input['url'] if name == 'fetch_page'
       @web_read_executed = true if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
       result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
+      @read_dependencies.record(:read, "#{name} #{input.to_json}", result) if %i[read external_read].include?(tool.effect) &&
+        !%w[google_search fetch_page].include?(name) && result.is_a?(String) &&
+        (name != 'load_messages' || result.start_with?('[{')) && !ParallelReads.failed?(name, result)
       key = [name, input]
       if @parallel_evidence.key?(key)
         @parallel_evidence[key] = ParallelReads::Outcome.new(result, nil, ParallelReads.failed?(name, result))
@@ -1307,7 +1349,10 @@ module Agent
       when 'radio_search', 'radio_request' then /(?:трек|песн|музык|библиотек|track|song|music|library)/i
       end
       @local_radio_resolved = true if local_intent && @text.to_s.match?(local_intent)
-      @last_action_tool = name if result.is_a?(Agent::ToolResult) && result.action?
+      if result.is_a?(Agent::ToolResult) && result.action?
+        @last_action_tool = name
+        @grounded_single_artifact = decision.single_result && citations.present? && result.action_status == 'queued' && %w[compose_song generate_image].include?(name)
+      end
       if name == 'task_status' && result.is_a?(Agent::ToolResult) && result.action?
         expected = task_status_request_args
         @last_status_display = expected && expected['task_id'] == input['task_id'] ? result.display_text : nil
@@ -1700,6 +1745,10 @@ module Agent
       # A confirmed image-only action needs the queue receipt that the
       # responder can fold into the live job status. The draw watchdog only
       # recognizes requests it can safely dispatch without a model tool call.
+      if @grounded_single_artifact
+        acknowledgement = trusted_simple_acknowledgement
+        return acknowledgement if acknowledgement
+      end
       if @user_initiated && @last_action_tool == 'generate_image' && @latest_evidence.one? && image_only_request?
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement if acknowledgement
@@ -1857,18 +1906,21 @@ module Agent
       proposal = { name: name, effect: effect, description: description, arguments: args,
                    optional_flags: flags,
                    uses_audio: uses_audio }
+      proposal[:check_dependency] = true if @user_initiated && !%i[read external_read].include?(effect) && !HindsightMemory::TOOLS.include?(name)
       proposal[:public_query_required] = true if @compound_recall && name == 'google_search'
-      decision = @tool_decisions[JSON.generate(proposal)] ||= ToolAuthorization.decide(@tool_ctx, @text, proposal) do |payload|
+      cache_key = JSON.generate(proposal)
+      decision = @tool_decisions[cache_key] ||= ToolAuthorization.decide(@tool_ctx, @text, proposal) do |payload|
         begin
           # A mixed-read decision also extracts a verbatim public subject. The
           # reasoning provider can need longer for this structured decision.
-          seconds = @compound_recall && %w[google_search hindsight_recall].include?(name) ? 20 : 10
+          seconds = proposal[:check_dependency] || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
           Timeout.timeout(seconds) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
         rescue Timeout::Error
           alog :warn, "Tool authorization timed out: #{name}"
           raise
         end
       end
+      @tool_decisions.delete(cache_key) if decision.denial_reason == :timeout
       @denied_tools << name if decision.denial_reason == :tool
       decision
     end
@@ -2111,6 +2163,7 @@ module Agent
     end
 
     def record_page(url, excerpt)
+      @read_dependencies.record(:web, url, excerpt)
       query = @search_queries_by_url.fetch(url, @text)
       record_text_search(query, [{ title: '', snippet: excerpt, link: url }])
     end

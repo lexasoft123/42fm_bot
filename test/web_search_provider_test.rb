@@ -32,7 +32,7 @@ class WebSearchProviderTest < Minitest::Test
       assert_equal ['api.search.brave.com', 443, nil], [host, port, proxy]
       http
     }) do
-      result = provider.search('Александр Пушкин', kind: :web, deadline: deadline)
+      result = provider.search('Александр Пушкин', kind: :web, deadline: deadline, freshness: 'pw')
       assert_equal :ok, result.status
       assert_equal [{ url: 'https://example.org/article', title: 'Я & Пушкин', excerpt: 'Открылся музей.' }],
                    result.sources
@@ -44,6 +44,7 @@ class WebSearchProviderTest < Minitest::Test
     assert_equal '/res/v1/web/search', path
     parameters = URI.decode_www_form(query).to_h
     assert_equal 'Александр Пушкин', parameters.fetch('q')
+    assert_equal 'pw', parameters.fetch('freshness')
     assert_equal 'false', parameters.fetch('spellcheck')
     assert_equal 'ru', parameters.fetch('search_lang')
     assert_equal 'dummy-key', http.last_request['X-Subscription-Token']

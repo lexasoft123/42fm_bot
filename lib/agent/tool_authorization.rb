@@ -17,8 +17,14 @@ module Agent
       do not invent new user consent. Read-only inspection is appropriate when relevant.
       If the user adopts an earlier concrete brief or accepts a specific offer, return its linked
       message ID in source. Replies are ordered newest first. Only the current speaker grants intent.
+      For proposed_call.check_dependency=true include prerequisite: "web", "read" or "none".
+      Classify from the USER'S request, independently of whether the arguments sound complete or a lookup has run.
+      "web" means the action's content or target must come from external factual research (including current events).
+      "read" covers chat knowledge, information about chat members, saved facts, prior messages, radio library, or another internal lookup. A request to use existing knowledge about a person calls for "read". Use "web" only when public Internet research is called for. An independent lookup plus a separately
+      requested action is "none". Already supplied user material, ordinary creative choices and attachment handling
+      are "none". If the prerequisite is missing, still classify the authorized action: the runtime checks evidence.
       For a fresh request use source=null. single_result is true only for exactly one requested output
-      and no other work. Set multiple_instances=true only if the speaker requests multiple distinct
+      including research performed solely to produce that output. Set multiple_instances=true only if the speaker requests multiple distinct
       instances of this tool action. A song plus an explanation is one song. Optional paid add-ons need independent intent: identify unrequested optional
       flags under omit_flags; deny if omitting them cannot fully resolve the mismatch.
       When denying, return {"allow":false,"denial_scope":"proposal"} if corrected arguments,
@@ -35,9 +41,9 @@ module Agent
     TEXT
     DENIAL = 'Вызов остановлен до запуска инструмента. Провайдер не вызывался. Ответь на вопрос пользователя; если для действия нужно уточнение, задай один короткий вопрос.'.freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil)
-    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal, nil)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil)
+    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal, nil, nil)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
     TIMED_OUT = DENIED.with(denial_reason: :timeout)
@@ -71,7 +77,9 @@ module Agent
         public_query = value['public_query']
         return DENIED unless public_query.is_a?(String) && public_query.strip.length.between?(2, 600) && text.include?(public_query)
       end
-      Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true, flags, nil, public_query)
+      prerequisite = value['prerequisite'] if proposal[:check_dependency]
+      return DENIED if proposal[:check_dependency] && !%w[none web read].include?(prerequisite)
+      Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true, flags, nil, public_query, prerequisite)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError

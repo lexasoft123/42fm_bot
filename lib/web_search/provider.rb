@@ -16,7 +16,7 @@ module WebSearch
       @api_key = api_key.to_s.strip
     end
 
-    def search(query, kind:, deadline:)
+    def search(query, kind:, deadline:, freshness: nil)
       started = monotonic
       code = nil
       reason = nil
@@ -27,7 +27,7 @@ module WebSearch
 
       query = query.strip
       Timeout.timeout(limit) do
-        code, body = request(query, kind, limit)
+        code, body = request(query, kind, limit, freshness)
         if code == 200
           sources = normalize(JSON.parse(body), kind)
           result(sources.empty? ? :empty : :ok, sources)
@@ -59,12 +59,15 @@ module WebSearch
       query.length <= chars && !query.strip.empty? && query.split.size <= words
     end
 
-    def request(query, kind, limit)
+    def request(query, kind, limit, freshness)
       params = {
         q: query, country: 'ALL', search_lang: query.match?(/\p{Cyrillic}/) ? 'ru' : 'en',
         count: kind == :photo ? PHOTO_LIMIT : WEB_LIMIT, spellcheck: false, safesearch: 'off'
       }
       params.merge!(result_filter: 'web', text_decorations: false) if kind == :web
+      if kind == :web && %w[pd pw pm py].include?(freshness)
+        params.merge!(freshness: freshness, result_filter: 'news,web')
+      end
       path = "/res/v1/#{kind == :photo ? 'images' : 'web'}/search?#{URI.encode_www_form(params)}"
       request = Net::HTTP::Get.new(path, {
         'X-Subscription-Token' => @api_key, 'Accept' => 'application/json', 'Accept-Encoding' => 'identity'
@@ -103,6 +106,8 @@ module WebSearch
       end
       raise JSON::ParserError, 'Invalid Brave search results' unless rows.is_a?(Array)
 
+      news = payload.dig('news', 'results') if kind == :web && payload['news'].is_a?(Hash)
+      rows = news + rows if news.is_a?(Array)
       rows.grep(Hash).filter_map do |row|
         if kind == :photo
           url = row['properties']['url'] if row['properties'].is_a?(Hash)

@@ -1,3 +1,4 @@
+require_relative '../agent/read_dependencies'
 require_relative 'agent_event_emitter'
 require_relative 'suno_delivery'
 require_relative '../media_download'
@@ -238,6 +239,19 @@ class SunoTaskHandler
     raise 'Song lyrics exceed Suno length limit' if lyrics.to_s.length > MAX_LYRICS_LENGTH
     if !instrumental && p['chorus'].present? && !includes_chorus?(lyrics, p['chorus'])
       raise 'Song lyrics omitted requested chorus'
+    end
+
+    if p['verified_sources'].present?
+      verifier = Agent::ReadDependencies.new
+      p.fetch('verified_sources').group_by { |ref| ref.fetch('source') }.each do |source, refs|
+        verifier.record(:read, source, refs.map { |ref| ref.fetch('quote') }.join("\n"))
+      end
+      payload = { title: title, lyrics: lyrics, tags: tags, instrumental: instrumental }
+      grounded = verifier.verify('read', p.fetch('request'), 'submit_song', payload) do |body|
+        GptMaster.new([{ role: 'user', content: body }], setting: 'agent', chat_id: task.chat_id,
+                      purpose: 'suno_verify', system_prompt: Agent::ReadDependencies::VERIFY, debug_dump: false, timeout: 25).call
+      end
+      raise 'Prepared song lacks source support' unless grounded
     end
 
     # Checkpoint the exact submission before the provider call. Both submit

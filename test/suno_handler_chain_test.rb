@@ -55,6 +55,39 @@ class SunoHandlerChainTest < BotTest
     )
   end
 
+  def test_grounded_song_checks_composed_lyrics_before_submission_and_reuses_checkpoint
+    task = make_song_task(with_cover_art: false, external_id: nil)
+    refs = [{ 'source' => 'chat', 'quote' => 'restores tape decks' }]
+    task.update!(params: task.params_hash.merge('verified_sources' => refs, 'request' => 'Sing about our host',
+      'genre' => 'rock', 'model' => 'V5').to_json)
+    task = BackgroundTask.find(task.id)
+    songs = [['is an astronaut', 'rock'], ['restores tape decks', 'rock']]
+    submissions = []
+    client = Object.new
+    client.define_singleton_method(:submit) do |**payload|
+      submissions << payload
+      raise IOError, 'temporary failure' if submissions.one?
+      'accepted'
+    end
+    verdict = lambda do |messages, **_|
+      args = JSON.parse(messages.first.fetch(:content)).fetch('arguments')
+      answer = args['lyrics'] == 'restores tape decks' ? { ready: true, citations: refs } : { ready: false }
+      Struct.new(:call).new(answer.to_json)
+    end
+    @handler.stub(:compose_lyrics_and_tags, ->(*) { songs.shift || flunk('recomposed on retry') }) do
+      GptMaster.stub(:new, verdict) do
+        SunoClient.stub(:new, client) do
+          assert_raises(RuntimeError) { @handler.send(:compose_and_submit_generate, task, nil) }
+          assert_empty submissions
+          assert_raises(IOError) { @handler.send(:compose_and_submit_generate, BackgroundTask.find(task.id), nil) }
+          assert_equal :pending, @handler.send(:compose_and_submit_generate, BackgroundTask.find(task.id), nil)
+        end
+      end
+    end
+    assert_equal ['Тестовая', 'restores tape decks', 'rock'], submissions.first.values_at(:title, :lyrics, :tags)
+    assert_equal submissions.first, submissions.last
+  end
+
   def test_chain_creates_cover_art_task_when_flag_true
     task = make_song_task(with_cover_art: true)
     @handler.send(:maybe_chain_cover_art, task, task.params_hash, 'Тестовая')
