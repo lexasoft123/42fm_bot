@@ -57,7 +57,7 @@ class SunoHandlerChainTest < BotTest
 
   def test_grounded_song_checks_composed_lyrics_before_submission_and_reuses_checkpoint
     task = make_song_task(with_cover_art: false, external_id: nil)
-    refs = [{ 'source' => 'chat', 'quote' => 'restores tape decks' }]
+    refs = %w[https://radio.example/bio https://magazine.example/profile].map { |url| { 'source' => url, 'quote' => 'restores tape decks' } }
     task.update!(params: task.params_hash.merge('verified_sources' => refs, 'request' => 'Sing about our host',
       'genre' => 'rock', 'model' => 'V5').to_json)
     task = BackgroundTask.find(task.id)
@@ -69,9 +69,13 @@ class SunoHandlerChainTest < BotTest
       raise IOError, 'temporary failure' if submissions.one?
       'accepted'
     end
-    verdict = lambda do |messages, **_|
+    verdict = lambda do |messages, system_prompt:, **_|
       args = JSON.parse(messages.first.fetch(:content)).fetch('arguments')
-      answer = args['lyrics'] == 'restores tape decks' ? { ready: true, citations: refs } : { ready: false }
+      answer = if system_prompt == Agent::ReadDependencies::WEB_AUDIT
+        { supported: args['lyrics'] == 'restores tape decks', checks: [{ claim: 1, references: [1, 2] }] }
+      else
+        { ready: true, claims: [args['lyrics']], citations: refs }
+      end
       Struct.new(:call).new(answer.to_json)
     end
     @handler.stub(:compose_lyrics_and_tags, ->(*) { songs.shift || flunk('recomposed on retry') }) do

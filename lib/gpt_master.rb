@@ -25,7 +25,7 @@ class GptMaster
   }.freeze
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true, record_usage: true, timeout: nil, debug_dump: true)
+                 report_errors: true, record_usage: true, timeout: nil, debug_dump: true, extended_thinking: true)
     cfg      = self.class.resolve_setting(setting)
     @api_key  = cfg[:api_key]
     @api_url  = cfg[:api_url]
@@ -36,6 +36,10 @@ class GptMaster
     @reasoning_effort = cfg[:reasoning_effort]
     @thinking_budget = cfg[:thinking_budget]
     @thinking        = cfg[:thinking]
+    if !extended_thinking && @api_type == 'openai' && @thinking&.dig('type') == 'enabled'
+      @thinking = { 'type' => 'disabled' }
+      @reasoning_effort = nil
+    end
     @output_config   = cfg[:output_config]
     @messages        = messages
     @chat_id         = chat_id

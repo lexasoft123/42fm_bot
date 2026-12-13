@@ -819,12 +819,12 @@ module Agent
       LOGGER.send(level, "[chat=#{@chat_id}] [AGENT] #{msg}")
     end
 
-    def new_gpt(messages, system_prompt)
+    def new_gpt(messages, system_prompt, **options)
       @turn_llm_calls += 1 if @turn_metrics_active
       GptMaster.new(messages, setting: @setting,
                     chat_id: @chat_id, user_uid: @user&.uid, purpose: 'agent',
                     system_prompt: system_prompt, report_errors: @report_errors,
-                    debug_dump: !@web_tool_seen && referenced_urls.empty?)
+                    debug_dump: !@web_tool_seen && referenced_urls.empty?, **options)
     end
 
     def request_model(messages, system_prompt, tools, live_answer: false)
@@ -1289,15 +1289,15 @@ module Agent
       if %w[web read].include?(prerequisite)
         @pending_prerequisites[name] = prerequisite
         consumed = name == 'generate_image' ? input.slice('prompt') : input.slice(*tool.parameters.keys.map(&:to_s))
-        citations = @read_dependencies.verify(prerequisite, @text, tool.name, consumed) do |payload|
+        citations = @read_dependencies.verify(prerequisite, @text, tool.name, consumed) do |payload, instruction|
           seconds = prerequisite == 'web' ? 50 : 25
-          Timeout.timeout(seconds) { new_gpt([{ role: 'user', content: payload }], ReadDependencies::VERIFY).call }
+          Timeout.timeout(seconds) { new_gpt([{ role: 'user', content: payload }], instruction, extended_thinking: instruction != ReadDependencies::WEB_VERIFY).call }
         end
         unless citations
           return [ReadDependencies::RETRY, @read_dependencies.missing].compact.join("\n")
         end
         return ReadDependencies::RETRY if prerequisite == 'read' && @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
-        effective_ctx = effective_ctx.merge(verified_sources: citations)
+        effective_ctx = effective_ctx.merge(verified_sources: citations, verified_kind: prerequisite)
         @pending_prerequisites.delete(name)
       end
       if name == 'google_search'
@@ -1914,7 +1914,7 @@ module Agent
         begin
           # A mixed-read decision also extracts a verbatim public subject. The
           # reasoning provider can need longer for this structured decision.
-          seconds = proposal[:check_dependency] || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
+          seconds = proposal[:check_dependency] || (name == 'google_search' && args['media_type'] == 'text') || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
           Timeout.timeout(seconds) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT).call }
         rescue Timeout::Error
           alog :warn, "Tool authorization timed out: #{name}"

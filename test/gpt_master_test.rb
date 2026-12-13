@@ -816,6 +816,14 @@ class GptMasterBodyBuildingTest < BotTest
       'DeepSeek thinking shape is bare {type: enabled}, no Anthropic-style budget_tokens'
   end
 
+  def test_extraction_can_disable_extended_thinking_per_request
+    messages = [{ role: 'user', content: 'extract' }]
+    extract = GptMaster.new(messages, setting: 'deepseek_thinking', extended_thinking: false)
+    audit = GptMaster.new(messages, setting: 'deepseek_thinking')
+    assert_equal 'disabled', extract.send(:build_body)[:thinking][:type]
+    assert_equal 'enabled', audit.send(:build_body)[:thinking][:type]
+  end
+
   # max_tokens used to be sent only to Anthropic; OpenAI-compatible providers
   # fell back to their default (DeepSeek thinking: 65,536 incl. reasoning).
   def test_openai_branch_sends_the_configured_token_limit

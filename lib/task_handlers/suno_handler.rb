@@ -243,13 +243,15 @@ class SunoTaskHandler
 
     if p['verified_sources'].present?
       verifier = Agent::ReadDependencies.new
-      p.fetch('verified_sources').group_by { |ref| ref.fetch('source') }.each do |source, refs|
-        verifier.record(:read, source, refs.map { |ref| ref.fetch('quote') }.join("\n"))
+      sources = p.fetch('verified_sources')
+      kind = p['verified_kind'] || (sources.all? { |ref| ref.fetch('source').start_with?('https://', 'http://') } ? 'web' : 'read')
+      sources.group_by { |ref| ref.fetch('source') }.each do |source, refs|
+        verifier.record(kind.to_sym, source, refs.map { |ref| ref.fetch('quote') }.join("\n"))
       end
       payload = { title: title, lyrics: lyrics, tags: tags, instrumental: instrumental }
-      grounded = verifier.verify('read', p.fetch('request'), 'submit_song', payload) do |body|
+      grounded = verifier.verify(kind, p.fetch('request'), 'submit_song', payload) do |body, instruction|
         GptMaster.new([{ role: 'user', content: body }], setting: 'agent', chat_id: task.chat_id,
-                      purpose: 'suno_verify', system_prompt: Agent::ReadDependencies::VERIFY, debug_dump: false, timeout: 25).call
+                      purpose: 'suno_verify', system_prompt: instruction, extended_thinking: instruction != Agent::ReadDependencies::WEB_VERIFY, debug_dump: false, timeout: (kind == 'web' ? 50 : 25)).call
       end
       raise 'Prepared song lacks source support' unless grounded
     end

@@ -61,7 +61,7 @@ class FakeGptMaster
   end
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true, debug_dump: true)
+                 report_errors: true, debug_dump: true, extended_thinking: true)
     @messages      = messages
     @setting       = setting
     @chat_id       = chat_id
@@ -1227,9 +1227,32 @@ class RunnerTest < BotTest
     assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
     assert_empty calls
     refs = [{ 'source' => url, 'quote' => 'The launch was on Friday.' }]
-    FakeGptMaster.enqueue(JSON.generate(ready: true, citations: refs))
-    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', args)
-    assert_equal [[args, refs]], calls
+    retrieved = JSON.generate(ready: true, citations: refs, claims: [args['text']])
+    FakeGptMaster.enqueue(retrieved, JSON.generate(supported: false, missing: 'Only a rehearsal was completed.'))
+    assert_includes runner.send(:execute_tool, 'publish_brief', args), 'Only a rehearsal'
+    FakeGptMaster.enqueue(retrieved, JSON.generate(supported: true, checks: [{ claim: 1, references: [2] }]))
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
+    FakeGptMaster.enqueue(JSON.generate(ready: true, citations: refs, claims: ['launch', 'Friday']),
+                          JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
+    assert_empty calls
+    FakeGptMaster.enqueue(retrieved, JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
+    assert_includes runner.send(:execute_tool, 'publish_brief', args), 'независимый источник'
+    mirror_url = 'https://news.example.org/copy'
+    runner.send(:record_page, mirror_url, 'The launch was on Friday.')
+    duplicates = refs + [refs.first.merge('source' => mirror_url)]
+    FakeGptMaster.enqueue(JSON.generate(ready: true, claims: [args['text']], citations: duplicates),
+                          JSON.generate(supported: true, checks: [{ claim: 1, references: [1, 2] }]))
+    assert_includes runner.send(:execute_tool, 'publish_brief', args), 'независимый источник'
+    incidental = { 'text' => 'The example.org team launched on Friday.' }
+    FakeGptMaster.enqueue(JSON.generate(ready: true, claims: [incidental['text']], citations: refs),
+                          JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
+    assert_includes runner.send(:execute_tool, 'publish_brief', incidental), 'независимый источник'
+    attributed = { 'text' => 'According to example.org, the launch was on Friday.' }
+    FakeGptMaster.enqueue(JSON.generate(ready: true, claims: [attributed['text']], citations: refs),
+                          JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
+    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', attributed)
+    assert_equal [[attributed, refs]], calls
   end
 
   def test_sequential_recall_supplies_a_dependent_action_inside_the_turn

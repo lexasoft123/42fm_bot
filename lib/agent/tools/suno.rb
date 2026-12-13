@@ -149,7 +149,10 @@ Agent::ToolRegistry.register(
       # resubmits use the same model.
       model: model,
     }
-    brief[:verified_sources] = ctx[:verified_sources] if ctx[:verified_sources]
+    if ctx[:verified_sources]
+      brief[:verified_sources] = ctx[:verified_sources]
+      brief[:verified_kind] = ctx[:verified_kind]
+    end
     if !revision_key && (source_id = ctx[:song_brief_id])
       original = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_generate')
                                .where('song_request_key LIKE ?', "#{Integer(source_id)}:%").order(:id).last
