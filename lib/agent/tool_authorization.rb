@@ -22,7 +22,11 @@ module Agent
       "web" means the action's content or target must come from external factual research (including current events).
       "read" covers chat knowledge, information about chat members, saved facts, prior messages, radio library, or another internal lookup. A request to use existing knowledge about a person calls for "read". Use "web" only when public Internet research is called for. An independent lookup plus a separately
       requested action is "none". Already supplied user material, ordinary creative choices and attachment handling
-      are "none". If the prerequisite is missing, still classify the authorized action: the runtime checks evidence.
+      are "none". The speaker is addressing the assistant. For an original creation about the assistant itself,
+      its configured identity, role and freely chosen design are already available to it ("none").
+      Use "read" if the request depends on chat history or internal records to recover an existing design,
+      a past conversation, a saved fact or a chat member's identity. External factual research remains "web". A reference to the assistant alone requires no retrieval.
+      If the prerequisite is missing, still classify the authorized action: the runtime checks evidence.
       For a fresh request use source=null. single_result is true only for exactly one requested output
       including research performed solely to produce that output. Set multiple_instances=true only if the speaker requests multiple distinct
       instances of this tool action. A song plus an explanation is one song. Optional paid add-ons need independent intent: identify unrequested optional

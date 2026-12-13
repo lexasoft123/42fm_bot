@@ -638,7 +638,7 @@ All six Suno producer tools—`compose_song`, `add_vocals`, `cover_audio`, `cove
 
 ### Image generation — `lib/image_gen/` + `lib/model_provider_client.rb`
 
-For a context-dependent drawing, the agent can supply a visual brief that identifies the subject and describes the design. The worker combines it with the original directive before composition and submission. A verified research brief takes precedence. A precise design without an agent brief keeps the literal directive.
+An original design based on the assistant’s configured identity needs no chat-memory lookup. Reproducing a previously discussed design can require one. For a context-dependent drawing, the agent can supply a visual brief that identifies the subject and describes the design. The worker combines it with the original directive before composition and submission. A verified research brief takes precedence. A precise design without an agent brief keeps the literal directive.
 
 An attached-photo request to set a specific adult age is an edit of that image. A short age-change request without an explicit adult target asks for clarification. Rate-limited image requests ask the user to repeat the request, in reply to the source for edits. Cron retires the legacy image retry intentions to avoid a second paid generation after a manual retry.
 Service-adapter layer. The `ImageGenTaskHandler` is provider-agnostic; concrete backends live as `ImageGen::Adapter` subclasses. The active backend is chosen per-request from an agent-selectable **model catalog**, falling back to `Settings.image_gen['provider']` for legacy/no-model tasks.
