@@ -102,10 +102,11 @@ class ViFakeGptMaster
     @messages = messages
     @setting  = setting
     @report_errors = report_errors
+    @extended_thinking = extended_thinking
   end
 
   def call_raw(tools: [])
-    @@calls << { messages: @messages.map(&:dup), setting: @setting, method: :call_raw }
+    @@calls << { messages: @messages.map(&:dup), setting: @setting, method: :call_raw, tools: tools, extended_thinking: @extended_thinking }
     @@responses.shift
   end
 
@@ -465,6 +466,44 @@ class RunnerImageInjectionTest < BotTest
     end
     assert_equal [[45, 100, 11]], inspected
     assert_equal 'agent_vision', ViFakeGptMaster.calls.first[:setting]
+  end
+
+  def test_empty_vision_budget_gets_one_tool_free_retry_without_reasoning
+    Agent::ToolRegistry.register(name: 'view_image', description: 'view',
+                                 handler: ->(*_args) { flunk 'a recovery must not load another image' })
+    exhausted = openai_text('')
+    exhausted.fetch('choices').first['finish_reason'] = 'length'
+    ViFakeGptMaster.enqueue(exhausted, openai_text('На фото нарисован сверчок.'))
+
+    runner = build_runner(text: 'Кто на фото?', user: @user, image: IMG,
+                          photo_source_message_id: 45, reply_to_message_id: 45)
+    assert_equal 'На фото нарисован сверчок.', runner.run
+    assert_equal 2, ViFakeGptMaster.calls.size
+    assert_equal true, ViFakeGptMaster.calls.first.fetch(:extended_thinking)
+    assert_equal false, ViFakeGptMaster.calls.last.fetch(:extended_thinking)
+    assert_empty ViFakeGptMaster.calls.last.fetch(:tools)
+  end
+
+  def test_linked_photo_can_recover_after_a_successful_scoped_view
+    viewed = []
+    Agent::ToolRegistry.register(name: 'view_image', description: 'view', effect: :external_read,
+                                 handler: ->(args, _) {
+                                   viewed << args.fetch('message_id')
+                                   Agent::ToolResult.image(user_text: 'ok', image: IMG)
+                                 })
+    exhausted = openai_text('')
+    exhausted.fetch('choices').first['finish_reason'] = 'length'
+    ViFakeGptMaster.enqueue(
+      openai_tool_calls([{ id: 'photo', name: 'view_image', input: { 'message_id' => 41 } }]),
+      exhausted, openai_text('Это изображение сверчка.')
+    )
+    context = JSON.generate([{ 'id' => 43, 'role' => 'bot', 'msg' => 'Изображение', 'linked_photo_id' => 41 }])
+    runner = build_runner(text: 'А что это за насекомое?', user: @user, context: context, reply_to_message_id: 43)
+
+    assert_equal 'Это изображение сверчка.', runner.run
+    assert_equal [41], viewed
+    assert_equal [true, true, false], ViFakeGptMaster.calls.map { |call| call.fetch(:extended_thinking) }
+    assert_empty ViFakeGptMaster.calls.last.fetch(:tools)
   end
 
   def test_inspection_without_pixels_reports_the_problem_without_guessing

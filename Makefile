@@ -8,6 +8,7 @@ BACKUP_KEEP ?= 5
 TEST_FILES := \
 	test/song_search_test.rb \
 	test/agent_test.rb \
+	test/agent_factual_grounding_test.rb \
 	test/bot_state_tool_test.rb \
 	test/task_status_tool_test.rb \
 	test/image_job_status_test.rb \

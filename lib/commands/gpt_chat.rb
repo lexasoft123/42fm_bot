@@ -11,7 +11,8 @@ module Commands
   class GptChat < Base
     include GptHelpers
 
-    PATTERN = /\A(?:бот[,]?\s+|[.]\s+|(?:балаболь|жпт)\s+)(?<text>.+)/im
+    PATTERN = /\A[[:blank:]]*(?:!?бот(?:[,:]\s*|\s+)|[.]\s+|(?:балаболь|жпт)\s+)(?<text>\S.*)/im
+    SUMMON = /\A[[:blank:]]*!?бот[[:blank:]]*[?!….,:]*[[:blank:]]*\z/i
 
     # Is this message addressed to the bot (prefix, DM, or reply to a bot
     # message)? Same rules as #match?, usable without a CommandContext —
@@ -24,7 +25,7 @@ module Commands
     # Single source of the addressing rule — #match? calls it with the
     # context's cmd, addressed? with one derived from the message.
     def self.addressed_cmd?(message, cmd)
-      (cmd && cmd.match?(PATTERN)) || private_no_prefix?(message, cmd) || reply_to_bot?(message, cmd)
+      (cmd && (cmd.match?(PATTERN) || cmd.match?(SUMMON))) || private_no_prefix?(message, cmd) || reply_to_bot?(message, cmd)
     end
 
     # In a 1-on-1 chat every plain text is addressed to the bot — no prefix
@@ -50,14 +51,18 @@ module Commands
     end
 
     def execute(turn: nil)
+      # Any new request cancels a pending "send the audio next" follow-up —
+      # a track shared after "бот погода" must not replay an old cover request.
+      PendingAudioRequest.clear(chat_id, user.uid) if user
+
+      if cmd&.match?(SUMMON)
+        return CommandResult.text('Я здесь. Чем помочь?', reply_to_message_id: message.message_id)
+      end
+
       m = cmd&.match(PATTERN)
       original = message.text || message.caption || cmd
       original_match = original&.match(PATTERN)
       text = original_match ? original_match[:text] : original
-
-      # Any new request cancels a pending "send the audio next" follow-up —
-      # a track shared after "бот погода" must not replay an old cover request.
-      PendingAudioRequest.clear(chat_id, user.uid) if user
 
       # Phrase harvesting stays gated on explicit addressing (prefix or
       # reply-to-bot) — bare DM small talk («ты молодец») must not feed
@@ -75,6 +80,7 @@ module Commands
       audio = attached_audio
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
       history = context_with_live_reply(get_chat_context, reply_source)
+      history = context_with_linked_photo(history, reply_source, thread_id, forum_chat: forum_chat) unless photo_message
       local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
       if local_lookup&.clarify
         return CommandResult.text('Раздели запрос на то, что искать в истории и фактах чата, и отдельный запрос для интернета.',
@@ -166,6 +172,37 @@ module Commands
       JSON.generate(rows)
     rescue JSON::ParserError
       JSON.generate([reply_source])
+    end
+
+    # Telegram's embedded reply may omit its own parent. Reconstruct the
+    # actual chain from persisted links so a correction can still refer to
+    # the original image, even after several text-only replies.
+    def context_with_linked_photo(context, reply_source, thread_id, forum_chat:)
+      return context unless reply_source&.fetch('role') == 'bot'
+
+      rows = JSON.parse(context)
+      scope = Message.where(chat_id: chat_id)
+      scope = scope.where(message_thread_id: thread_id) if forum_chat
+      scope = scope.left_outer_joins(:user).select(ChatContext::SELECT_COLS)
+      id = reply_source.fetch('id')
+      ancestors = []
+      6.times do
+        record = scope.find_by(message_id: id)
+        break unless record
+        if id != reply_source.fetch('id')
+          ancestors << ChatContext.serialize_msg(record)
+          if record.attachment_photo_file_id.present?
+            reply = rows.find { |row| row.is_a?(Hash) && row['id'] == reply_source.fetch('id') }
+            reply['linked_photo_id'] = id
+            missing = ancestors.reject { |ancestor| rows.any? { |row| row.is_a?(Hash) && row['id'] == ancestor[:id] } }
+            return JSON.generate(missing.reverse + rows)
+          end
+        end
+        parent = record.reply_to_message_id
+        break unless parent.is_a?(Integer) && parent.positive? && parent < id
+        id = parent
+      end
+      context
     end
 
     def knowledge_query(text, reply_source)

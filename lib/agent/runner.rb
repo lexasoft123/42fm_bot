@@ -20,6 +20,7 @@ module Agent
   class Runner
     OPTIONAL_REVIEW_SECONDS = 3
     IMAGE_AUTHORIZATION_SECONDS = 12
+    IMAGE_ANSWER_RECOVERY_SECONDS = 15
     IMAGE_AUTHORIZATION_DENIED = 'Не удалось согласовать правку изображения. Задача не запущена.'.freeze
     MAX_ITERATIONS = 5
     MAX_HISTORY_RESULT_LENGTH = 16_000
@@ -410,6 +411,17 @@ module Agent
                                      tools: tools, iteration: i + 1) unless Agent::ErrorReporter.tool_error_result?(direct_result)
               append_user_nudge(messages, direct_image_error_nudge(direct_result))
               next
+            end
+            linked_photo_id = proof_reply&.fetch('linked_photo_id', nil)
+            scoped_visual_answer = i.zero? || (linked_photo_id && @pixel_source_ids.include?(linked_photo_id))
+            if scoped_visual_answer && @pixels_available && OUTPUT_BUDGET_STOPS.include?(stop.to_s) &&
+               @pending_prerequisites.empty? && !@last_action_payload && !image_request_unanswered? &&
+               !ImageGen::EditIntent.requested?(@text) && !factual_search_required? && !task_status_request_args
+              recovered = recover_visible_image_answer(messages, system_prompt)
+              if recovered
+                return finalize_output(recovered, messages: messages, system_prompt: system_prompt,
+                                       tools: [], iteration: i + 1, correction_allowed: false)
+              end
             end
             if OUTPUT_BUDGET_STOPS.include?(stop.to_s) || blank_retried
               alog :warn, "empty reply (iteration #{i + 1}, stop=#{stop}#{blank_retried ? ', after retry' : ''}) — returning stub"
@@ -863,6 +875,22 @@ module Agent
       end
     end
 
+    def recover_visible_image_answer(messages, system_prompt)
+      @progress&.call(:thinking)
+      retry_messages = messages.dup
+      append_user_nudge(retry_messages, 'Коротко ответь по видимым деталям исходного фото. Если текст мелкий или знак неразборчив, скажи об этом и не угадывай точное чтение.')
+      answer = Timeout.timeout(IMAGE_ANSWER_RECOVERY_SECONDS) do
+        new_gpt(retry_messages, system_prompt, extended_thinking: false).call_raw(tools: [])
+      end
+      return unless answer && extract_tool_calls(answer).empty?
+      return if OUTPUT_BUDGET_STOPS.include?(extract_stop_reason(answer).to_s)
+
+      extract_text(answer).to_s.strip.presence
+    rescue Timeout::Error
+      alog :warn, 'visual answer recovery timed out'
+      nil
+    end
+
     def live_answer_allowed?
       @user_initiated && @pending_prerequisites.empty? && @inline_recall_results.empty? && !incomplete_parallel_reads? && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
         !factual_search_required? && !medical_factual_request? && !exact_quote_request? &&
@@ -939,6 +967,13 @@ module Agent
       end
       if @photo_source_present && !@pixels_available
         content += "\n\n[Фото присутствовало, но его пиксели недоступны модели. Не утверждай, что видишь его содержимое.]"
+      end
+      linked_photo_id = proof_reply&.fetch('linked_photo_id', nil)
+      if @user_initiated && (linked_photo_id || @photo_source_present)
+        if linked_photo_id.is_a?(Integer) && linked_photo_id.positive?
+          content += "\nИсходное фото в цепочке текущего ответа — сообщение ##{linked_photo_id}. Если вопрос о содержимом фото и нужны пиксели, вызови view_image для этого сообщения."
+        end
+        content += "\nЕсли пользователь уточняет смысл надписи на фото, сначала выдели исходные знаки. Отличай чтение по форме букв, буквальный смысл видимых знаков и перевод уже расшифрованной фразы. Выбери то, что спрашивает пользователь сейчас. Если направление перевода двусмысленно, кратко ответь на обе трактовки или уточни."
       end
       GptMaster.split_cache_break(content)
     end
@@ -1382,7 +1417,7 @@ module Agent
       @web_read_executed = true if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
       result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
       @read_dependencies.record(:read, "#{name} #{input.to_json}", result) if %i[read external_read].include?(tool.effect) &&
-        !%w[google_search fetch_page].include?(name) && result.is_a?(String) &&
+        !%w[google_search fetch_page calculate].include?(name) && result.is_a?(String) &&
         (name != 'load_messages' || result.start_with?('[{')) && !ParallelReads.failed?(name, result)
       key = [name, input]
       if @parallel_evidence.key?(key)
@@ -1954,7 +1989,8 @@ module Agent
       return ToolAuthorization::LOCAL_READ if effect == :read
       if name == 'view_image' && @user_initiated && args.is_a?(Hash) && args['message_id'].is_a?(Integer)
         id = args['message_id']
-        supplied = ToolAuthorization.linked_replies(@tool_ctx).any? { |row| row['id'] == id && row['photo'] }
+        supplied = proof_reply&.fetch('linked_photo_id', nil) == id ||
+          ToolAuthorization.linked_replies(@tool_ctx).any? { |row| row['id'] == id && row['photo'] }
         return ToolAuthorization::LOCAL_READ if supplied || id == @tool_ctx[:photo_source_message_id] || @explicit_photo_ids.include?(id)
       end
       @tool_decisions ||= {}

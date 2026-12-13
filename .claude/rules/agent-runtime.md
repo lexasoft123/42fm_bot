@@ -57,4 +57,5 @@ Trap knowledge for the agent loop, tools, scratchpad, event loop, and cron. Refe
 
 - The agent can inspect a photo supplied by the request or its same-topic reply chain without a second model authorization. An edit of supplied material still requires authorization for the paid effect. An authorization timeout retires that image tool for the turn. Turn metrics distinguish authorization timeouts, missing prerequisites and rejected routes from successful actions.
 
+- A brief about a real person can assert a fact through the depicted image alone. Ground each depicted trait in a source about that person or in a detail the current user supplied. Neutral staging and clearly fictional scenes remain available.
 - A dependent action needs turn-local evidence in its actual arguments. Discovery links, queue receipts and authorization alone do not establish readiness. Validate before invoking the handler.

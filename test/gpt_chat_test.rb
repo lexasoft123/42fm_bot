@@ -107,6 +107,20 @@ class GptChatMatchTest < BotTest
     assert_equal Commands::GptChat, winner(ctx_for('Бот ебашь', reply_to: target))
   end
 
+  def test_explicit_summons_and_prefixed_followups_dispatch_to_gpt_chat
+    ['Бот?', '!бот?', '!бот, а подробнее?', 'Бот:подскажи'].each do |text|
+      ctx = ctx_for(text)
+      assert_equal Commands::GptChat, winner(ctx), text
+      assert Commands::GptChat.addressed?(ctx.message), text
+    end
+  end
+
+  def test_bot_word_in_ordinary_chatter_does_not_address_the_bot
+    ['в чате какой-то бот?', 'боты опять шумят', 'ботаник'].each do |text|
+      assert_equal Commands::FallbackReply, winner(ctx_for(text)), text
+    end
+  end
+
   def test_bare_private_text_dispatches_to_gpt_chat
     assert_equal Commands::GptChat, winner(ctx_for('как дела', type: 'private'))
   end
@@ -160,6 +174,22 @@ class GptChatExecuteTest < BotTest
     c.define_singleton_method(:get_relevant_knowledge) { |_q| nil }
     c.define_singleton_method(:attached_audio) { nil }
     c
+  end
+
+  def test_summon_gets_a_reply_without_starting_an_agent_turn
+    PendingAudioRequest.register(chat_id: -100123, uid: @user.uid, text: 'сделай кавер', message_id: 1, tool: 'cover_audio')
+    result = command('!Бот?!', type: 'supergroup').execute
+    assert_nil PendingAudioRequest.take(-100123, @user.uid)
+
+    assert_equal 'Я здесь. Чем помочь?', result.payload
+    assert_equal 100, result.meta[:reply_to_message_id]
+    assert_nil Agent::Runner.last_kwargs
+  end
+
+  def test_punctuated_bot_prefix_preserves_the_original_followup
+    assert_equal 'ok', command('!Бот, А что с Эфиром?', type: 'supergroup').execute.payload
+    assert_equal 'А что с Эфиром?', Agent::Runner.last_kwargs[:text]
+    assert_equal '!Бот, А что с Эфиром?', Agent::Runner.last_kwargs[:original_request_text]
   end
 
   def test_wordplay_questions_deliver_the_agent_answer
@@ -364,6 +394,50 @@ class GptChatExecuteTest < BotTest
     source = JSON.parse(Agent::Runner.last_kwargs[:context]).find { |row| row['id'] == 77 }
     assert_equal body, source['msg']
     refute source.key?('quote')
+  end
+
+  def test_text_followup_preserves_original_photo_without_preloading_pixels
+    chat_id = -100123
+    Message.create!(chat_id: chat_id, role: 'user', message_id: 71, attachment_photo_file_id: 'photo')
+    Message.create!(chat_id: chat_id, role: 'user', message_id: 72, reply_to_message_id: 71, body: 'Что здесь написано?')
+    Message.create!(chat_id: chat_id, role: 'bot', message_id: 73, reply_to_message_id: 72, body: 'Это каламбур.')
+    Message.create!(chat_id: chat_id, role: 'user', message_id: 74, reply_to_message_id: 73, body: 'А в оригинале?')
+    Message.create!(chat_id: chat_id, role: 'bot', message_id: 75, reply_to_message_id: 74, body: 'Вот перевод фразы.')
+    c = command('А сами знаки что значат?', type: 'supergroup')
+    bot_id = Settings.telegram['token'].split(':').first.to_i
+    c.send(:message).reply_to_message = OpenStruct.new(message_id: 75, from: OpenStruct.new(id: bot_id),
+      text: 'Вот перевод фразы.')
+    c.define_singleton_method(:download_photo) { |*| raise 'should only load pixels on demand' }
+
+    c.execute
+
+    kwargs = Agent::Runner.last_kwargs
+    rows = JSON.parse(kwargs.fetch(:context))
+    assert_equal 'А сами знаки что значат?', kwargs.fetch(:text)
+    assert_equal 71, rows.find { |row| row['id'] == 75 }.fetch('linked_photo_id')
+    assert_equal [71, 72, 73, 74, 75], rows.map { |row| row.fetch('id') }
+    assert_equal true, rows.first.fetch('photo')
+    refute_includes kwargs.fetch(:context), 'attachment_photo_file_id'
+    assert_nil kwargs.fetch(:image)
+  end
+
+  def test_linked_photo_lookup_cannot_cross_forum_topics
+    chat_id = -100123
+    Message.create!(chat_id: chat_id, role: 'user', message_id: 71, message_thread_id: 2,
+      attachment_photo_file_id: 'unrelated-photo')
+    Message.create!(chat_id: chat_id, role: 'bot', message_id: 75, message_thread_id: 3, reply_to_message_id: 71)
+    c = command('А сами знаки?', type: 'supergroup')
+    bot_id = Settings.telegram['token'].split(':').first.to_i
+    message = c.send(:message)
+    message.chat.is_forum = true
+    message.message_thread_id = 3
+    message.reply_to_message = OpenStruct.new(message_id: 75, message_thread_id: 3, from: OpenStruct.new(id: bot_id))
+
+    c.execute
+
+    rows = JSON.parse(Agent::Runner.last_kwargs.fetch(:context))
+    assert_equal [75], rows.map { |row| row.fetch('id') }
+    refute rows.first.key?('linked_photo_id')
   end
 
   def test_photo_download_failure_retains_source_identity
