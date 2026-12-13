@@ -298,8 +298,8 @@ module Agent
         append_user_nudge(messages, 'Ответь коротко о содержимом именно этого изображения. Если детали не видно, так и скажи.')
       end
 
-      (MAX_ITERATIONS + 2).times do |i|
-        # If a late prerequisite check asked for sources, allow a bounded read
+      (MAX_ITERATIONS + 3).times do |i|
+        # If a late prerequisite check asked for sources, allow discovery, opening a page
         # and a fresh action proposal before the no-tool finalizer.
         break if i >= MAX_ITERATIONS && @pending_prerequisites.empty?
         @turn_iterations = i + 1
@@ -1290,10 +1290,11 @@ module Agent
         @pending_prerequisites[name] = prerequisite
         consumed = name == 'generate_image' ? input.slice('prompt') : input.slice(*tool.parameters.keys.map(&:to_s))
         citations = @read_dependencies.verify(prerequisite, @text, tool.name, consumed) do |payload|
-          Timeout.timeout(25) { new_gpt([{ role: 'user', content: payload }], ReadDependencies::VERIFY).call }
+          seconds = prerequisite == 'web' ? 50 : 25
+          Timeout.timeout(seconds) { new_gpt([{ role: 'user', content: payload }], ReadDependencies::VERIFY).call }
         end
         unless citations
-          return ReadDependencies::RETRY
+          return [ReadDependencies::RETRY, @read_dependencies.missing].compact.join("\n")
         end
         return ReadDependencies::RETRY if prerequisite == 'read' && @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
         effective_ctx = effective_ctx.merge(verified_sources: citations)

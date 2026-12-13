@@ -1221,6 +1221,8 @@ class RunnerTest < BotTest
     FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'none' }
     assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => 'Launch: Friday.' })
     runner.send(:record_page, url, 'Release notes: The launch was on Friday.')
+    FakeGptMaster.enqueue(JSON.generate(ready: false, missing: 'Verify the launch date.'))
+    assert_includes runner.send(:execute_tool, 'publish_brief', args), 'Verify the launch date.'
     FakeGptMaster.enqueue(JSON.generate(ready: true, citations: [{ source: url, quote: 'It launched on Monday.' }]))
     assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
     assert_empty calls
