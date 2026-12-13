@@ -67,7 +67,6 @@ class MessageSender
       end
 
       @rich_client = live.rich_client
-      @final_edit_markup = { reply_markup: TelegramReplyControls::CLEAR_MARKUP } if live.stop_button?
       @delivered_text = live.displayed_text
       return finalize_preview(live.message_id, progress, frames, live: live)
     end
@@ -184,7 +183,7 @@ class MessageSender
   end
 
   def edit_reply(message_id, markdown)
-    rich_client.edit_rich(chat_id: chat.id, message_id: message_id, markdown: markdown, **(@final_edit_markup || {}))
+    rich_client.edit_rich(chat_id: chat.id, message_id: message_id, markdown: markdown)
   end
 
   def reveal_intermediate_frames(message_id, progress, frames)
@@ -224,7 +223,7 @@ class MessageSender
       edit_reply(message_id, text)
     end
   rescue TelegramRichClient::FormattingRejected
-    rich_client.edit_literal(chat_id: chat.id, message_id: message_id, text: text, **(@final_edit_markup || {}))
+    rich_client.edit_literal(chat_id: chat.id, message_id: message_id, text: text)
   rescue TelegramRichClient::Ambiguous => uncertain
     # Only a confirmed identical edit resolves the first uncertain result.
     begin

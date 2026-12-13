@@ -27,7 +27,7 @@ begin
   # the options hash is threaded through Client#initialize into getUpdates;
   # passing it to bot.listen would be a no-op.
   ALLOWED_UPDATES = %w[message edited_message channel_post callback_query
-                       message_reaction message_reaction_count stopped_message_generation].freeze
+                       message_reaction message_reaction_count].freeze
 
   supervisor = ListenSupervisor.new(token, logger: logger, client_options: { allowed_updates: ALLOWED_UPDATES })
   supervisor.run do |bot|

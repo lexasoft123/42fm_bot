@@ -49,7 +49,7 @@ module Commands
       self.class.addressed_cmd?(message, cmd)
     end
 
-    def execute(turn: nil, retrying: false)
+    def execute(turn: nil)
       m = cmd&.match(PATTERN)
       original = message.text || message.caption || cmd
       original_match = original&.match(PATTERN)
@@ -57,13 +57,13 @@ module Commands
 
       # Any new request cancels a pending "send the audio next" follow-up —
       # a track shared after "бот погода" must not replay an old cover request.
-      PendingAudioRequest.clear(chat_id, user.uid) if user && !retrying
+      PendingAudioRequest.clear(chat_id, user.uid) if user
 
       # Phrase harvesting stays gated on explicit addressing (prefix or
       # reply-to-bot) — bare DM small talk («ты молодец») must not feed
       # the Phrase collection.
       explicitly_addressed = !m.nil? || reply_to_bot?
-      phrase = explicitly_addressed && !retrying ? maybe_save_phrase(text) : nil
+      phrase = explicitly_addressed ? maybe_save_phrase(text) : nil
       forum_chat = AudioAttachment.forum?(message)
       thread_id = message.message_thread_id if forum_chat
       archived = ChatHistoryWindow.answer(text: text, chat_id: chat_id, origin: message.message_id,
@@ -74,8 +74,7 @@ module Commands
       replied_image = download_photo(file_id) if file_id
       audio = attached_audio
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
-      history = retrying ? get_chat_context(through_id: message.message_id) : get_chat_context
-      history = context_with_live_reply(history, reply_source)
+      history = context_with_live_reply(get_chat_context, reply_source)
       local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
       if local_lookup&.clarify
         return CommandResult.text('Раздели запрос на то, что искать в истории и фактах чата, и отдельный запрос для интернета.',
@@ -95,7 +94,7 @@ module Commands
           reply_to_message_id: message.reply_to_message&.message_id,
           message_id: message.message_id,
           forum_thread_id: thread_id, forum_chat: forum_chat,
-          private_chat: message.chat&.type == 'private', progress: progress, tools_enabled: !retrying
+          private_chat: message.chat&.type == 'private', progress: progress
         )
         reply = runner.run
         return CommandResult.none if runner.deferred_recall_receipt && reply == runner.deferred_recall_receipt

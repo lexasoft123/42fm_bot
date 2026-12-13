@@ -9,14 +9,13 @@ module ChatContext
                 'messages.attachment_photo_file_id, ' \
                 'users.uid, users.name, users.first_name, users.last_name'.freeze
 
-  def get_chat_context(chat_id, thread_id: nil, forum_chat: false, through_id: nil)
+  def get_chat_context(chat_id, thread_id: nil, forum_chat: false)
     scope = Message.left_outer_joins(:user).select(ChatContext::SELECT_COLS).where(chat_id: chat_id)
     # Callers pass thread_id only after confirming that the live Telegram chat
     # is a forum. A nil value preserves the full-chat behavior needed by normal
     # groups, where Telegram may use message_thread_id for reply roots rather
     # than forum topics. The General topic can also use nil.
     scope = scope.where(message_thread_id: thread_id) if forum_chat || !thread_id.nil?
-    scope = scope.where('messages.message_id <= ?', through_id) if through_id
 
     rows = scope
       .order('messages.created_at DESC')

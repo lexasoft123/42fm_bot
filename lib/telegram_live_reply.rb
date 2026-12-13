@@ -113,10 +113,6 @@ class TelegramLiveReply
     @last_text.to_s.empty? ? @last_status : "#{@last_text}#{GROUP_CURSOR}"
   end
 
-  def stop_button?
-    !!@turn
-  end
-
   def edit_cooldown
     @rate_limit_until ? [@rate_limit_until - @clock.call, 0].max : 0
   end
@@ -135,11 +131,10 @@ class TelegramLiveReply
   def write_group_preview(snapshot, status:)
     text = snapshot.empty? ? status : "#{snapshot}#{GROUP_CURSOR}"
     @rich_client ||= TelegramRichClient.new(token: Settings.telegram['token'], persistent: true)
-    options = @turn ? { reply_markup: TelegramReplyControls.markup(:stop, @turn) } : {}
     if @message_id
-      @rich_client.edit_preview(chat_id: @target.fetch(:chat_id), message_id: @message_id, text: text, **options)
+      @rich_client.edit_preview(chat_id: @target.fetch(:chat_id), message_id: @message_id, text: text)
     else
-      response = @rich_client.send_preview(**@target, reply_to_message_id: @origin, text: text, **options)
+      response = @rich_client.send_preview(**@target, reply_to_message_id: @origin, text: text)
       id = response['message_id'] if response.is_a?(Hash)
       raise TelegramRichClient::Ambiguous, 'Live Telegram preview has no message ID' unless id.is_a?(Integer) && id.positive?
 

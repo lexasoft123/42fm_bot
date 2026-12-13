@@ -10,6 +10,7 @@ unless Settings.respond_to?(:auth)
 end
 
 require 'telegram/bot'
+require_relative '../lib/admin_menu'
 require_relative '../lib/bot_dispatcher'
 require_relative '../lib/access_request'
 require_relative '../lib/message_responder'
@@ -80,58 +81,21 @@ class BotDispatcherReplyControlsTest < BotTest
     )
   end
 
-  def test_retry_uses_the_original_message_and_only_accepts_its_owner_and_topic
-    source = telegram_message(id: 5)
-    original = TelegramReplyControls::Turn.new(source)
-
+  def test_old_answer_buttons_are_acknowledged_and_never_dispatch_an_action
     acknowledgements = []
-    edits = []
     api = Object.new
-    api.define_singleton_method(:answer_callback_query) { |**params| acknowledgements << params.fetch(:text) }
-    api.define_singleton_method(:edit_message_reply_markup) { |**params| edits << params }
-    TelegramReplyControls.attach_retry(api, original, 9)
-    assert_equal [-1001, 9], edits.first.values_at(:chat_id, :message_id)
-    callback_data = edits.first.dig(:reply_markup, :inline_keyboard, 0, 0, :callback_data)
+    api.define_singleton_method(:answer_callback_query) { |**params| acknowledgements << params }
     bot = OpenStruct.new(api: api)
-    calls = []
-    responder = Object.new
-    responder.define_singleton_method(:retry_answer) { |turn| calls << turn }
-    constructor = ->(**options) {
-      assert options.fetch(:retrying)
-      assert_same source, options.fetch(:message)
-      responder
-    }
 
-    Settings.stub(:telegram, Settings.telegram.merge('reply_streaming' => true)) do
-      BotDispatcher.stub(:authorized?, true) do
-        MessageResponder.stub(:new, constructor) do
-          TelegramReplyControls::POOL.stub(:post, ->(&work) { work.call; true }) do
-            query = ->(uid, topic) {
-              OpenStruct.new(id: 'callback', data: callback_data, from: OpenStruct.new(id: uid),
-                             message: telegram_message(id: 9, topic: topic))
-            }
-            BotDispatcher.handle_callback(bot, query.call(8, 55))
-            BotDispatcher.handle_callback(bot, query.call(7, 56))
-            assert_empty calls
-            BotDispatcher.handle_callback(bot, query.call(7, 55))
-            BotDispatcher.handle_callback(bot, query.call(7, 55))
-          end
-        end
+    AdminMenu::CallbackHandler.stub(:handle, ->(*) { flunk 'old answer button reached admin actions' }) do
+      %w[stop retry].each do |action|
+        query = OpenStruct.new(id: action, data: "answer:#{action}:#{'a' * 24}", message: telegram_message(id: 9))
+        BotDispatcher.handle_callback(bot, query)
       end
     end
 
-    assert_equal 1, calls.length
-    assert_same source, calls.first.source
-    refute_equal original.token, calls.first.token
-    assert_equal ['Этот ответ недоступен для этого действия.'] * 2 +
-                 ['Готовлю новый ответ…', 'Этот ответ недоступен для этого действия.'], acknowledgements
-  end
-
-  def test_retry_does_not_restore_the_saved_identity
-    source = telegram_message(id: 5)
-    User.create!(uid: 7, name: 'current_handle', first_name: 'Current')
-    MessageResponder.new(bot: nil, message: source, radio: nil, retrying: true)
-    assert_equal ['current_handle', 'Current'], User.find_by!(uid: 7).attributes.values_at('name', 'first_name')
+    assert_equal %w[stop retry], acknowledgements.map { |params| params.fetch(:callback_query_id) }
+    assert_equal ['Эта кнопка больше недоступна.'], acknowledgements.map { |params| params.fetch(:text) }.uniq
   end
 
   def test_replayed_stop_leaves_the_next_turn_running
@@ -204,48 +168,15 @@ class BotDispatcherReplyControlsTest < BotTest
     assert_equal [[source.chat.id, 5, 19]], recovered
   end
 
-  def test_native_stop_reaches_the_correct_draft_while_generation_is_in_flight
-    source = telegram_message(id: 5, uid: 88, chat_id: 88, type: 'private', topic: 3)
-    started = Queue.new
-    release = Queue.new
-    finished = Queue.new
-    Settings.stub(:telegram, Settings.telegram.merge('reply_streaming' => true)) do
-      assert_equal :started, TelegramReplyControls.start(source) { |turn|
-        started << turn
-        value = catch(:telegram_answer_stopped) do
-          release.pop
-          turn.checkpoint!
-          :finished
-        end
-        finished << value
-      }
-      turn = Timeout.timeout(3) { started.pop }
-      event = ->(topic) {
-        Telegram::Bot::Types::MessageGenerationStopped.new(chat: source.chat, message_thread_id: topic, draft_id: turn.draft_id)
-      }
-      BotDispatcher.dispatch(nil, event.call(4))
-      refute turn.stopped?
-      BotDispatcher.dispatch(nil, event.call(3))
-      assert turn.stopped?
-      release << true
-      assert_nil Timeout.timeout(3) { finished.pop }
-    end
-  ensure
-    release << true if release
-  end
-
-  def test_stop_button_rejects_another_group_member
+  def test_stop_command_is_limited_to_the_running_turns_owner_and_topic
     source = telegram_message(id: 5)
-    job = nil
-    TelegramReplyControls::POOL.stub(:post, ->(&work) { job = work; true }) do
+    TelegramReplyControls::POOL.stub(:post, ->(&work) { work.call; true }) do
       assert_equal :started, TelegramReplyControls.start(source) { |turn|
-        preview = telegram_message(id: 9)
-        refute TelegramReplyControls.stop(preview, 8, token: turn.token)
-        refute TelegramReplyControls.stop(preview, 7, token: 'stale')
-        assert TelegramReplyControls.stop(preview, 7, token: turn.token)
+        refute TelegramReplyControls.stop(telegram_message(id: 9, uid: 8), 8)
+        refute TelegramReplyControls.stop(telegram_message(id: 9, topic: 56), 7)
+        assert TelegramReplyControls.stop(telegram_message(id: 9), 7)
         refute turn.complete!
       }
-      job.call
     end
   end
 end
@@ -403,7 +334,6 @@ end
 # whole long-poll loop.
 class BotDispatcherCallbackTest < BotTest
   def setup
-    require_relative '../lib/admin_menu'
     AdminMenu::CallbackHandler.singleton_class.send(:alias_method, :__handle_test, :handle)
     AdminMenu::CallbackHandler.define_singleton_method(:handle) { |*_| raise 'editMessageText failed' }
   end

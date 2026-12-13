@@ -9,9 +9,7 @@ module BotDispatcher
     when Telegram::Bot::Types::Message
       handle_message(bot, update, radio: radio)
     when Telegram::Bot::Types::CallbackQuery
-      handle_callback(bot, update, radio: radio)
-    when Telegram::Bot::Types::MessageGenerationStopped
-      TelegramReplyControls.stop_draft(update) if TelegramReplyControls.enabled?
+      handle_callback(bot, update)
     when Telegram::Bot::Types::MessageReactionCountUpdated
       handle_reaction_count(update)
     when Telegram::Bot::Types::MessageReactionUpdated
@@ -23,9 +21,9 @@ module BotDispatcher
 
   # CallbackHandler has no top-level rescue; a failed edit/send there used to
   # escape bot.listen and bounce the whole loop through the crash-retry.
-  def handle_callback(bot, query, radio: nil)
-    if (control = TelegramReplyControls::CALLBACK.match(query.data.to_s))
-      handle_answer_control(bot, query, control[1], control[2], radio: radio)
+  def handle_callback(bot, query)
+    if query.data.to_s.match?(/\Aanswer:(?:stop|retry):[0-9a-f]{24}\z/)
+      bot.api.answer_callback_query(callback_query_id: query.id, text: 'Эта кнопка больше недоступна.')
       return
     end
     AdminMenu::CallbackHandler.handle(bot, query)
@@ -34,29 +32,6 @@ module BotDispatcher
     LOGGER.error "[chat=#{chat_id}] BotDispatcher#handle_callback: #{e.class}: #{e.message}\n\t#{e.backtrace&.first(5)&.join("\n\t")}"
     Agent::ErrorReporter.report(chat_id: chat_id == '?' ? nil : chat_id,
                                 source: 'bot_dispatcher.callback', error: e)
-  end
-
-  def handle_answer_control(bot, query, action, token, radio:)
-    message = query.message
-    uid = query.from&.id
-    if !TelegramReplyControls.enabled? || !uid || !message.is_a?(Telegram::Bot::Types::Message)
-      status = :expired
-    elsif action == 'stop'
-      status = TelegramReplyControls.stop(message, uid, token: token) ? :stopped : :expired
-    elsif (entry = TelegramReplyControls.retry_entry(token)) &&
-          entry.answer_id == message.message_id && entry.source.from.id == uid &&
-          TelegramReplyControls.scope(entry.source) == TelegramReplyControls.scope(message) && authorized?(entry.source)
-      status = TelegramReplyControls.start(entry.source, retry_token: token) do |turn|
-        MessageResponder.new(bot: bot, message: entry.source, radio: radio, retrying: true).retry_answer(turn)
-      end
-    else
-      status = :expired
-    end
-
-    bot.api.answer_callback_query(callback_query_id: query.id, text: {
-      expired: 'Этот ответ недоступен для этого действия.', stopped: 'Останавливаю…',
-      busy: 'Бот уже отвечает. Попробуй чуть позже.', started: 'Готовлю новый ответ…'
-    }.fetch(status))
   end
 
   # Authoritative aggregate: Telegram periodically sends the total reaction

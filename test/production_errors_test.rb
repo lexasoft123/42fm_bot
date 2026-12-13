@@ -1273,15 +1273,19 @@ class GptHelpersWrapperTest < BotTest
 
   def test_group_shows_actual_provider_prefixes_with_a_cursor_before_finalizing_in_place
     requests = []
+    keyboard_edits = []
     now = 0.0
     api = Object.new
     api.define_singleton_method(:send_chat_action) { |**| true }
+    api.define_singleton_method(:edit_message_reply_markup) { |**payload| keyboard_edits << payload }
     client = TelegramRichClient.new(token: 'T', http_post: ->(url, body) {
       requests << [now, url.split('/').last, JSON.parse(body)]
       '{"ok":true,"result":{"message_id":4242}}'
     })
     responder = deliver_responder(api: api, thread_id: 99)
-    progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99, clock: -> { now })
+    turn = TelegramReplyControls::Turn.new(responder.message)
+    progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99,
+                                         clock: -> { now }, turn: turn)
     answer = 'Вот подробный ответ со всеми деталями и примерами, которые помогут разобраться в вопросе.'
 
     Dir.mktmpdir do |dir|
@@ -1323,7 +1327,11 @@ class GptHelpersWrapperTest < BotTest
             end
             progress.stub(:pause, ->(seconds) { now += seconds }) do
               TelegramReplyProgress::DELIVERY_POOL.stub(:post, ->(&work) { work.call; true }) do
-                responder.send(:deliver, CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress))
+                command = Object.new
+                command.define_singleton_method(:execute) do |turn:|
+                  CommandResult.text(answer, reply_to_message_id: 7, reply_progress: progress)
+                end
+                responder.send(:run_answer, command, turn)
               end
             end
           end
@@ -1338,6 +1346,8 @@ class GptHelpersWrapperTest < BotTest
     assert_equal ['Вот подробный ответ ▍', 'Вот подробный ответ со всеми деталями ▍'], previews
     assert requests.each_cons(2).all? { |a, b| b.first - a.first >= 1 }
     assert_equal answer, requests.last.last.dig('rich_message', 'markdown')
+    refute requests.any? { |_, _, payload| payload.key?('reply_markup') }
+    assert_empty keyboard_edits
     assert_equal [[4242, answer]], Message.where(role: 'bot').pluck(:message_id, :body)
   end
 

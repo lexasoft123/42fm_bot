@@ -2208,6 +2208,46 @@ class RunnerTest < BotTest
     end
   end
 
+  def test_generic_image_generation_request_uses_the_canonical_queue_receipt
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) {
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 5813,
+                               task_type: 'image_generate', user_text: 'В очереди')
+    })
+    read_calls = 0
+    Agent::ToolRegistry.register(name: 'load_messages', effect: :read, description: 'read chat', handler: ->(*) {
+      read_calls += 1
+      'Контекст чата'
+    })
+    read = anthropic_tool_call('load_messages', { 'message_id' => 42 }, id: 'read')
+    image_tool = anthropic_tool_call('generate_image', { 'prompt' => 'сказочная скумбрия' })
+    requests = [
+      ['Сгенерируй сказочную скумбрию', [image_tool]],
+      ['Сгенерируй сказочную скумбрию', [read, image_tool]],
+      ['Сгенерируй сказочную скумбрию с подписью «Расскажи мне сказку»', [image_tool]]
+    ]
+    requests.each do |request, tool_responses|
+      FakeGptMaster.enqueue(*tool_responses,
+                            anthropic_text('Таки поставил: **задача #5813**, ваша скумбрия уже в очереди.'))
+
+      assert_equal 'Задача #5813 поставлена в очередь.', build_runner(text: request, user: @user).run
+    end
+    assert_equal 1, read_calls
+  end
+
+  def test_generic_image_generation_preserves_a_requested_written_answer
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) {
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 5813,
+                               task_type: 'image_generate', user_text: 'В очереди')
+    })
+    [' и ', ', а потом ', ' после этого ', ' и ещё '].each do |separator|
+      FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'сказочная скумбрия' }),
+                            anthropic_text('Задача #5813 в очереди. Серебро на хвосте, море на листе.'))
+      request = "Сгенерируй сказочную скумбрию#{separator}напиши короткий стих"
+
+      assert_includes build_runner(text: request, user: @user).run, 'Серебро на хвосте, море на листе.', request
+    end
+  end
+
   def test_casual_time_references_do_not_trigger_a_search_or_replace_the_reply
     ['Чем займёмся сегодня?', 'Что посоветуешь послушать на этой неделе?', 'Что значит слово search?', 'Почему тебе нравится эта цитата?'].each do |request|
       reply = 'Давай начнём с джаза.'

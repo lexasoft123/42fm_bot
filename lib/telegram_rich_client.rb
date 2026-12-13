@@ -67,12 +67,12 @@ class TelegramRichClient
     edit_payload(chat_id, message_id, markdown_payload(markdown), reply_markup)
   end
 
-  def send_preview(chat_id:, text:, message_thread_id: nil, reply_to_message_id: nil, reply_markup: nil)
-    send_payload(chat_id, preview_payload(text), message_thread_id, reply_to_message_id, reply_markup: reply_markup)
+  def send_preview(chat_id:, text:, message_thread_id: nil, reply_to_message_id: nil)
+    send_payload(chat_id, preview_payload(text), message_thread_id, reply_to_message_id)
   end
 
-  def edit_preview(chat_id:, message_id:, text:, reply_markup: nil)
-    edit_payload(chat_id, message_id, preview_payload(text), reply_markup)
+  def edit_preview(chat_id:, message_id:, text:)
+    edit_payload(chat_id, message_id, preview_payload(text), nil)
   end
 
   def close
@@ -104,11 +104,10 @@ class TelegramRichClient
     { blocks: [{ type: 'paragraph', text: text }], skip_entity_detection: true }
   end
 
-  def send_payload(chat_id, rich, message_thread_id, reply_to_message_id, reply_markup: nil)
+  def send_payload(chat_id, rich, message_thread_id, reply_to_message_id)
     body = { chat_id: chat_id, rich_message: rich }
     body[:message_thread_id] = message_thread_id if message_thread_id
     body[:reply_parameters]  = { message_id: reply_to_message_id } if reply_to_message_id
-    body[:reply_markup] = reply_markup if reply_markup
 
     result('sendRichMessage', body)
   end

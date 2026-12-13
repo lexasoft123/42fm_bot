@@ -61,6 +61,7 @@ module Agent
     CURRENT_TIME_TERM = /(?<![[:alpha:]])(?:сейчас|сегодня|текущ[[:alpha:]]+|актуальн[[:alpha:]]+|current(?:ly)?|today|now)(?![[:alpha:]])/i
     SEARCH_CREATIVE_OUTPUT = /(?:стих[[:alpha:]]*|рассказ[[:alpha:]]*|шутк[[:alpha:]]*|картинк[[:alpha:]]*|изображени[[:alpha:]]*|песн[[:alpha:]]*|трек[[:alpha:]]*|видео|poem|story|joke|image|picture|song|track|video)/i
     SEARCH_FOLLOWUP_ACTION = /(?:поставь|включи|закажи|удали|отмени|нарисуй|сочини|play|queue|remove|cancel|draw|(?:напиши|создай|сгенерируй|сделай|write|create|generate|make)(?=[^.!?;]{0,80}#{SEARCH_CREATIVE_OUTPUT}))(?![[:alpha:]])/i
+    IMAGE_TEXT_REQUEST = /(?<![[:alpha:]])(?:скажи|расскажи|объясни|поясни|ответь|напиши|опиши|назови|сочини|переведи|tell|explain|answer|write|describe|translate)(?![[:alpha:]])/i
     INTEGRITY_NUDGE = 'Предыдущий текст содержит внутренний синтаксис агента или вызова инструмента. ' \
                       'Перепиши только пользовательский ответ обычным русским текстом. Не показывай ' \
                       'рассуждения, JSON, имена функций, служебные поля и не вызывай инструменты. ' \
@@ -1648,9 +1649,10 @@ module Agent
          !recognizes_private_quote?(text)
         return 'Вижу выделенную цитату. Для подтверждения авторства нужна исходная реплика в истории этой темы.'
       end
-      if @last_action_tool == 'generate_image' && @turn_tool_calls == 1 && image_request_unanswered? &&
-         request_clauses.one? && !factual_search_required? &&
-         !@text.to_s.match?(/\s(?:и|затем|and|then)\s+(?:скажи|объясни|ответь|tell|explain|answer)/i)
+      # A confirmed image-only action needs the queue receipt that the
+      # responder can fold into the live job status. The draw watchdog only
+      # recognizes requests it can safely dispatch without a model tool call.
+      if @user_initiated && @last_action_tool == 'generate_image' && @latest_evidence.one? && image_only_request?
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement if acknowledgement
       end
@@ -1740,6 +1742,11 @@ module Agent
     rescue => e
       alog :warn, "final-output integrity gate failed: #{e.class}: #{e.message}"
       @user_initiated ? SAFE_FAILURE_REPLY : ''
+    end
+
+    def image_only_request?
+      clauses = request_clauses
+      clauses.one? && !clauses.first.match?(IMAGE_TEXT_REQUEST) && !factual_search_required?
     end
 
     def trusted_simple_acknowledgement

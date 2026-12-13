@@ -328,7 +328,6 @@ class TelegramReplyProgress
 
   def send_draft(method, **params)
     draft_id = @turn ? @turn.draft_id : @message_id
-    params[:can_stop] = @turn.running? if @turn
     ack = Timeout.timeout(TELEGRAM_TIMEOUT) do
       @api.public_send(method, **@target, draft_id: draft_id, **params)
     end

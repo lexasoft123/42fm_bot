@@ -9,9 +9,6 @@ LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
 unless Settings.respond_to?(:telegram)
   Settings.singleton_class.send(:define_method, :telegram) { { 'token' => '4242:FAKE' } }
 end
-unless Settings.respond_to?(:chat_gpt)
-  Settings.define_singleton_method(:chat_gpt) { { 'context_messages_size' => 10 } }
-end
 
 require_relative '../lib/command_result'
 require_relative '../lib/command_context'
@@ -152,14 +149,14 @@ class GptChatExecuteTest < BotTest
     )
   end
 
-  def command(text, type: 'private', bot: nil, real_history: false)
+  def command(text, type: 'private', bot: nil)
     ctx = CommandContext.new(
       bot: bot, message: msg(text, type: type), user: @user,
       chat_id: -100123, radio: nil, reply_master: nil, cmd: text.downcase
     )
     c = Commands::GptChat.new(ctx)
     # Keep execute() off the network/heavy paths; phrase + runner are real.
-    c.define_singleton_method(:get_chat_context) { [] } unless real_history
+    c.define_singleton_method(:get_chat_context) { [] }
     c.define_singleton_method(:get_relevant_knowledge) { |_q| nil }
     c.define_singleton_method(:attached_audio) { nil }
     c
@@ -213,26 +210,6 @@ class GptChatExecuteTest < BotTest
     end
 
     assert_equal expected, drafts
-  end
-
-  def test_retry_runs_the_original_prompt_without_reexecuting_tools
-    prompt = 'бот Расскажи об этом'
-    Message.create!(chat_id: -100123, role: 'user', message_id: 99, body: 'История до вопроса')
-    Message.create!(chat_id: -100123, role: 'user', message_id: 100, body: prompt)
-    Message.create!(chat_id: -100123, role: 'bot', message_id: 101, body: 'Старый ответ', reply_to_message_id: 100)
-    arguments = nil
-    factory = lambda do |**options|
-      arguments = options
-      Struct.new(:run, :deferred_recall_receipt).new('Другой ответ', nil)
-    end
-    Agent::Runner.stub(:new, factory) do
-      result = command(prompt, real_history: true).execute(retrying: true)
-      assert_equal 'Другой ответ', result.payload
-      assert_equal 100, result.meta[:reply_to_message_id]
-    end
-    assert_equal 'Расскажи об этом', arguments.fetch(:text)
-    refute arguments.fetch(:tools_enabled)
-    assert_equal [99, 100], JSON.parse(arguments.fetch(:context)).map { |row| row.fetch('id') }
   end
 
   def test_count_uses_local_history_regardless_of_hindsight_enrollment

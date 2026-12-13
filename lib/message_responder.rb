@@ -79,7 +79,7 @@ class MessageResponder
     @message = options[:message]
     @chat_id = @message.chat.id
     @user = find_or_build_user
-    update_user_data unless options[:retrying]
+    update_user_data
     @reply_master = ReplyMaster.new
     @radio = options[:radio]
     @async_ai = options[:async_ai]
@@ -116,16 +116,6 @@ class MessageResponder
     deliver_response(dispatch(ctx))
   rescue => e
     report_response_error(e)
-  end
-
-  def retry_answer(turn)
-    text = message.text || message.caption
-    return if text.to_s.empty?
-
-    ctx = CommandContext.new(bot: bot, message: message, user: user, chat_id: @chat_id,
-                             radio: radio, reply_master: reply_master, cmd: UnicodeUtils.downcase(text))
-    @matched_command = Commands::GptChat
-    run_answer(Commands::GptChat.new(ctx), turn, retrying: true)
   end
 
   private
@@ -290,15 +280,11 @@ class MessageResponder
     CommandResult.text('Бот уже отвечает. Попробуй чуть позже.', reply_to_message_id: message.message_id)
   end
 
-  def run_answer(command, turn, retrying: false)
-    @reply_turn = turn
+  def run_answer(command, turn)
     catch(:telegram_answer_stopped) do
       turn.checkpoint!
-      result = command.execute(turn: turn, retrying: retrying)
-      if turn.complete!
-        @retry_available = !!(message.text || message.caption)
-        return deliver_response(result)
-      end
+      result = command.execute(turn: turn)
+      return deliver_response(result) if turn.complete!
 
       return if turn.interrupted?
 
@@ -356,9 +342,6 @@ class MessageResponder
           TelegramReplyReceipts.record(@chat_id, message.message_id, receipts, replace_body: !!live&.message_id)
         else
           ActiveRecord::Base.connection_pool.with_connection { Message.create(**attrs, message_id: sent_id, body: body) }
-        end
-        if @retry_available && @reply_turn && !sender.delivery_error
-          TelegramReplyControls.attach_retry(bot.api, @reply_turn, sent_id)
         end
       end
       raise sender.delivery_error if sender.delivery_error

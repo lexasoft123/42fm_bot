@@ -117,8 +117,9 @@ class GptMasterStreamTest < BotTest
     end
     now = 0.0
     in_flight_drafts = []
+    turn = TelegramReplyControls::Turn.new(nil)
     progress = TelegramReplyProgress.new(api: api, chat_id: 33, message_id: 57, thread_id: 8,
-                                         private_chat: true, clock: -> { now })
+                                         private_chat: true, clock: -> { now }, turn: turn)
     post = lambda do |_url, **, &consume|
       http = Net::HTTPOK.new('1.1', '200', 'OK')
       http['Content-Type'] = 'text/event-stream'
@@ -145,7 +146,8 @@ class GptMasterStreamTest < BotTest
     end
     assert_equal [%w[thinking Думаю…], ['paragraph', 'Первые слова'], ['paragraph', 'Первые слова ответа']],
                  in_flight_drafts.map { |draft| draft.dig(:rich_message, :blocks, 0).values_at(:type, :text) }
-    assert_equal [[33, 8, 57]] * 3, in_flight_drafts.map { |draft| draft.values_at(:chat_id, :message_thread_id, :draft_id) }
+    assert_equal [[33, 8, turn.draft_id]] * 3, in_flight_drafts.map { |draft| draft.values_at(:chat_id, :message_thread_id, :draft_id) }
+    refute in_flight_drafts.any? { |draft| draft[:can_stop] }
   end
 
   def test_live_preview_contains_only_answer_text_and_stops_when_a_tool_appears
