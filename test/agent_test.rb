@@ -12,6 +12,8 @@ require_relative '../lib/command_context'
 require_relative '../lib/agent/tool_registry'
 require_relative '../lib/agent/runner'
 require_relative '../lib/agent/tools/task_status'
+require_relative '../lib/rate_limiter'
+require_relative '../lib/agent/tools/image_gen'
 require_relative '../lib/commands/base'
 require_relative '../lib/chat_context'
 require_relative '../lib/commands/gpt_helpers'
@@ -2143,20 +2145,209 @@ class RunnerTest < BotTest
     assert_equal 'authorization_denied', runner.last_turn_metrics[:status]
   end
 
+  def test_echoed_dependency_keeps_the_web_prerequisite_before_an_illustration
+    started = []
+    FakeGptMaster.tool_decision = {
+      allow: true, source: nil, omit_flags: [], check_dependency: 'web',
+      image_mode: 'create', image_text_deliverable: true
+    }
+    # Exercise a provider response that omits the canonical output field.
+    judge = Agent::ToolAuthorization.method(:decide)
+    parse = ->(ctx, text, proposal, &_model) do
+      judge.call(ctx, text, proposal) { FakeGptMaster.tool_decision.to_json }
+    end
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid,
+                                 handler: ->(*args) { started << args; 'queued' })
+    runner = build_runner(text: 'Проанализируй доклад и нарисуй иллюстрацию.', user: @user)
+    url = 'https://museum-example.org/report'
+    fact = 'По данным museum-example.org, выставка открылась в пятницу.'
+    Agent::ToolAuthorization.stub(:decide, parse) do
+      assert_includes runner.send(:execute_tool, 'generate_image', { 'prompt' => fact }), Agent::ReadDependencies::RETRY
+      assert_empty started
+      runner.send(:record_page, url, 'Выставка открылась в пятницу.')
+      citations = [{ 'source' => url, 'quote' => 'Выставка открылась в пятницу.' }]
+      FakeGptMaster.enqueue(JSON.generate(ready: true, citations: citations, claims: [fact]),
+                            JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
+      assert_equal 'queued', runner.send(:execute_tool, 'generate_image', { 'prompt' => fact })
+      assert_equal citations, started.first.last.fetch(:verified_sources)
+    end
+    assert_equal 1, started.size
+  end
+
+  def test_illustration_with_echoed_dependency_queues_a_new_image_and_keeps_analysis
+    stub_settings!(auth: { 'rate_limits' => {} })
+    image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
+    Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect,
+                                 description: image_tool.description, handler: image_tool.handler)
+    judge = Agent::ToolAuthorization.method(:decide)
+    decide = ->(ctx, text, proposal, &_model) do
+      judge.call(ctx, text, proposal) do
+        JSON.generate(allow: true, source: nil, omit_flags: [], check_dependency: 'web',
+                      image_mode: 'create', image_text_deliverable: true)
+      end
+    end
+
+    url = 'https://museum-example.org/report'
+    fact = 'По данным museum-example.org, выставка открылась в пятницу.'
+    citations = [{ 'source' => url, 'quote' => 'Выставка открылась в пятницу.' }]
+    answer = "Музей открыл выставку в пятницу. [Отчёт](#{url})"
+    runner = build_runner(text: 'Проанализируй доклад и нарисуй иллюстрацию.', user: @user, message_id: 45)
+    runner.send(:record_page, url, 'Выставка открылась в пятницу.')
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('generate_image', { 'prompt' => fact }),
+      JSON.generate(ready: true, claim_ids: [1], citation_ids: [1]),
+      JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]),
+      anthropic_text(answer)
+    )
+    reply = Agent::ToolAuthorization.stub(:decide, decide) { runner.run }
+    task = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').sole
+    assert_equal 'pending', task.status
+    assert_equal false, task.params_hash['edit_intended']
+    assert_equal fact, task.params_hash['verified_brief']
+    assert_equal citations, task.params_hash['verified_sources']
+    assert_equal "#{answer}\n\nЗадача ##{task.id} поставлена в очередь.", reply
+    refute_includes FakeGptMaster.calls.last.fetch(:tools).map { |tool| tool[:name] }, 'generate_image'
+  end
+
+  def test_conflicting_or_malformed_dependency_returns_a_denial
+    proposal = { name: 'generate_image', check_dependency: true }
+    allow = { allow: true, source: nil, omit_flags: [] }
+    variants = [
+      { prerequisite: 'none', check_dependency: 'web' },
+      { check_dependency: true },
+      { check_dependency: 'skip' },
+      { prerequisite: nil, check_dependency: 'read' }
+    ]
+    variants.each do |fields|
+      decision = Agent::ToolAuthorization.decide({}, 'Нарисуй иллюстрацию.', proposal) { allow.merge(fields).to_json }
+      refute decision.allowed
+    end
+  end
+
+  def test_analysis_survives_two_rejected_illustration_proposals
+    scopes = []
+    FakeGptMaster.tool_decision = ->(proposal) {
+      scopes << proposal['image_operation']
+      { allow: false, denial_scope: 'proposal', image_mode: 'create', image_text_deliverable: true }
+    }
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid,
+                                 handler: ->(*) { flunk 'unauthorized edit' })
+    calls = (1..2).map do |id|
+      { id: "image_#{id}", name: 'generate_image', input: { 'prompt' => 'illustration', 'edit_source' => true } }
+    end
+    answer = 'Из сообщения следует только, что сроки сдвинулись. Причина в нём не указана.'
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), answer)
+    runner = build_runner(text: 'Проведи полную аналитику, потом нарисуй иллюстрации.', user: @user)
+    assert_equal "#{answer}\n\n#{Agent::Runner::IMAGE_AUTHORIZATION_DENIED}", runner.run
+    assert_equal ['edit'], scopes
+    assert_equal 'authorization_denied', runner.last_turn_metrics[:status]
+    assert_equal :call, FakeGptMaster.calls.last[:method]
+  end
+
+  def test_new_illustration_receipt_preserves_independent_analysis
+    effects = []
+    FakeGptMaster.tool_decision = ->(proposal) {
+      effects << proposal['image_operation']
+      { allow: true, source: nil, omit_flags: [], image_mode: 'create', image_text_deliverable: true }
+    }
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid,
+      handler: ->(args, _) {
+        refute args['edit_source']
+        Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 43, task_type: 'image_generate',
+                                 user_text: 'Иллюстрация поставлена в очередь.')
+      })
+    answer = 'Рост заказов опережает выпуск, поэтому сроки поставки увеличиваются.'
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Схема спроса и предложения' }),
+                          anthropic_text(answer))
+    runner = build_runner(text: 'Что это означает? Нарисуй иллюстрацию.', user: @user)
+    assert_equal "#{answer}\n\nЗадача #43 поставлена в очередь.", runner.run
+    assert_equal ['create'], effects
+  end
+
+  def test_optional_source_failure_keeps_analysis_if_no_illustration_started
+    url = 'https://stats.example.org/report'
+    unavailable = 'https://news.example.org/article'
+    runner = build_runner(text: 'Проанализируй отчёт и нарисуй иллюстрацию.', user: @user)
+    runner.send(:record_search_discovery, 'report', [url, unavailable].map { |link| { link: link } })
+    runner.send(:record_page, url, 'Orders increased and deliveries took longer.')
+    evidence = runner.instance_variable_get(:@parallel_evidence)
+    evidence[['fetch_page', { 'url' => unavailable }]] = Agent::ParallelReads::Outcome.new('offline', nil, true)
+    answer = "Заказов стало больше, а сроки доставки увеличились. [Отчёт](#{url})."
+    FakeGptMaster.enqueue(anthropic_text("Читай пересказ: #{unavailable}."), answer)
+    assert_equal "#{answer}\n\nИллюстрация не запущена.", runner.run
+    assert_equal :call, FakeGptMaster.calls.last[:method]
+  end
+
   def test_adopted_image_edit_keeps_its_original_photo
     Message.create!(chat_id: 100, message_id: 40, role: 'bot', attachment_photo_file_id: 'photo')
     Message.create!(chat_id: 100, message_id: 41, role: 'user', user_uid: @user.uid,
                     reply_to_message_id: 40, body: 'Измени цвет фона.')
     Message.create!(chat_id: 100, message_id: 42, role: 'bot', reply_to_message_id: 41, body: 'Не запущено.')
-    FakeGptMaster.tool_decision = ->(_) { { allow: true, source: 41, prerequisite: 'none', omit_flags: [] } }
+    mode = 'create'
+    FakeGptMaster.tool_decision = ->(_) { { allow: true, source: 41, prerequisite: 'none', omit_flags: [], image_mode: mode } }
     started = []
     Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid,
                                  handler: ->(args, ctx) { started << [args['source_message_ids'], ctx[:request_text]]; 'queued' })
+    runner = build_runner(text: 'Попробуй ещё раз.', user: @user, reply_to_message_id: 42)
+    assert_includes runner.send(:execute_tool, 'generate_image', { 'prompt' => 'Измени цвет фона.' }), 'новую иллюстрацию'
+    assert_empty started
+
+    mode = 'edit'
     runner = build_runner(text: 'Попробуй ещё раз.', user: @user, reply_to_message_id: 42)
     assert_includes runner.send(:execute_tool, 'generate_image', {'source_message_ids' => [39]}), '#40'
     assert_empty started
     assert_equal 'queued', runner.send(:execute_tool, 'generate_image', {'prompt' => 'Измени цвет фона.'})
     assert_equal [[[40], "Измени цвет фона.\nПопробуй ещё раз."]], started
+  end
+
+  def test_non_boolean_edit_flag_does_not_send_an_attachment_to_the_image_worker
+    stub_settings!(auth: { 'rate_limits' => { 'image' => { 'max' => 3, 'window_minutes' => 20 } } })
+    image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
+    Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect,
+                                 description: image_tool.description, handler: image_tool.handler)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], image_mode: 'create', multiple_instances: true }
+    runner = build_runner(text: 'Нарисуй иллюстрацию к обсуждению.', user: @user, message_id: 76,
+                          image: { data: 'attached', media_type: 'image/jpeg' })
+
+    first = runner.send(:execute_tool, 'generate_image', { 'prompt' => 'Акварель', 'edit_source' => 'false' })
+    repeated = runner.send(:execute_tool, 'generate_image', { 'prompt' => 'Пейзаж акварелью' })
+    assert_equal first, repeated
+    task = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').sole
+    assert_equal false, task.params_hash['edit_intended']
+    refute task.params_hash.key?('source_message_ids')
+    refute task.params_hash.key?('input_images')
+  end
+
+  def test_multiple_illustration_receipts_survive_another_action
+    stub_settings!(auth: { 'rate_limits' => { 'image' => { 'max' => 3, 'window_minutes' => 20 } } })
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], multiple_instances: true,
+                                   image_mode: 'create', image_text_deliverable: true, prerequisite: 'web' }
+    image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
+    Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect,
+                                 description: image_tool.description, handler: image_tool.handler)
+    Agent::ToolRegistry.register(name: 'task_status', description: 'status', effect: :read,
+      handler: ->(*) do
+        Agent::ToolResult.action(status: :queued, action: 'compose_song', task_id: 77,
+                                 task_type: 'suno_generate', phase: :processing, user_text: 'Песня готовится.')
+      end)
+    briefs = ['По данным museum-example.org, выставка открылась в пятницу.',
+              'По данным museum-example.org, вход на выставку бесплатный.']
+    evidence = [JSON.generate(ready: true, claim_ids: [1], citation_ids: [1]),
+                JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }])]
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'one', name: 'generate_image', input: { 'prompt' => briefs.first } },
+      { id: 'two', name: 'generate_image', input: { 'prompt' => briefs.last } },
+      { id: 'status', name: 'task_status', input: { 'task_id' => 77 } }
+    ]), *(evidence * briefs.size), anthropic_text('Открылась выставка.'))
+    runner = build_runner(text: 'Объясни новость, нарисуй две разные иллюстрации и проверь задачу #77.', user: @user, message_id: 79)
+    runner.send(:record_page, 'https://museum-example.org/report', 'Выставка открылась в пятницу. Вход бесплатный.')
+
+    reply = runner.run
+    tasks = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').order(:id)
+    assert_equal briefs, tasks.map { |task| task.params_hash['verified_brief'] }
+    assert_includes reply, 'Открылась выставка.'
+    tasks.each { |task| assert_includes reply, "Задача ##{task.id} поставлена в очередь." }
+    refute_includes reply, 'Иллюстрация не запущена.'
   end
 
   def test_compound_photo_search_reports_authorization_timeout_in_final_reply

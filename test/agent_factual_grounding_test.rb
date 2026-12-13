@@ -83,6 +83,57 @@ class AgentFactualGroundingTest < Minitest::Test
     assert_nil actual
   end
 
+  def test_web_illustration_can_select_exact_passages_and_claims_by_index
+    source = 'https://museum-example.org/report'
+    quote = 'The exhibition opened on Friday.'
+    claim = 'По данным museum-example.org, выставка открылась в пятницу.'
+    brief = "Сделай редакционную карточку с подписью «#{claim}»."
+    @dependencies.record(:web, source, quote)
+    actual = @dependencies.verify('web', 'Нарисуй иллюстрацию к докладу.', 'generate_image', { 'prompt' => brief }) do |payload, instruction|
+      data = JSON.parse(payload)
+      if instruction == Agent::ReadDependencies::ILLUSTRATION_WEB_VERIFY
+        assert_equal({ 'id' => 1, 'text' => claim }, data.fetch('argument_spans').first)
+        assert_equal({ 'id' => 1, 'source' => source, 'quote' => quote }, data.fetch('source_spans').first)
+        JSON.generate(ready: true, claim_ids: [1, 2], citation_ids: [1])
+      else
+        assert_equal brief, data.fetch('arguments').fetch('prompt')
+        assert_equal [claim], data.fetch('claims')
+        JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }])
+      end
+    end
+    assert_equal [{ 'source' => source, 'quote' => quote }], actual
+  end
+
+  def test_web_illustration_rejects_an_index_outside_the_opened_sources
+    @dependencies.record(:web, 'https://example.org/report', 'The exhibition opened on Friday.')
+    actual = @dependencies.verify('web', 'Draw an illustration.', 'generate_image', { 'prompt' => 'The exhibition opened on Friday.' }) do |_, instruction|
+      assert_equal Agent::ReadDependencies::ILLUSTRATION_WEB_VERIFY, instruction
+      JSON.generate(ready: true, claim_ids: [1], citation_ids: [2])
+    end
+    assert_nil actual
+  end
+
+  def test_web_illustration_does_not_require_a_citation_for_typography
+    source = 'https://museum-example.org/report'
+    quote = 'The exhibition opened on Friday.'
+    claim = 'По данным museum-example.org, выставка открылась в пятницу.'
+    brief = "#{claim}\nЧёрный шрифт на белом фоне."
+    @dependencies.record(:web, source, quote)
+
+    [true, false].each do |fact_has_reference|
+      actual = @dependencies.verify('web', 'Нарисуй иллюстрацию.', 'generate_image', { 'prompt' => brief }) do |_, instruction|
+        if instruction == Agent::ReadDependencies::ILLUSTRATION_WEB_VERIFY
+          JSON.generate(ready: true, claim_ids: [1, 2], citation_ids: [1])
+        else
+          fact_check = fact_has_reference ? { claim: 1, references: [1] } : { claim: 1, references: [], illustrative: true }
+          JSON.generate(supported: true, checks: [fact_check, { claim: 2, references: [], illustrative: true }])
+        end
+      end
+      assert_equal [{ 'source' => source, 'quote' => quote }], actual if fact_has_reference
+      assert_nil actual unless fact_has_reference
+    end
+  end
+
   def test_calculator_converts_before_comparing_and_supports_exact_decimal_totals
     calculator = Agent::ToolRegistry.find('calculate')
     assert_equal :read, calculator.effect

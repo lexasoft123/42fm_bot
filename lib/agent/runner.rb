@@ -26,7 +26,7 @@ module Agent
     STATISTIC_REPLY = 'Дай один показатель из прочитанного источника. Если число установлено, скопируй из источника точное число с напечатанной единицей и масштабом. Верни только JSON {"value":"дословное число с единицей из страницы", "source":"точный открытый URL"}. Не добавляй сравнения или другие цифры. Если данных пока нет, уточни поиск или скажи, что ответа нет.'.freeze
     DEFERRED_STATISTIC_SEARCH = 'Сначала проверь результаты первого запроса. Используй другой поисковый запрос, только если они не отвечают на вопрос.'.freeze
     IMAGE_ANSWER_RECOVERY_SECONDS = 15
-    IMAGE_AUTHORIZATION_DENIED = 'Не удалось согласовать правку изображения. Задача не запущена.'.freeze
+    IMAGE_AUTHORIZATION_DENIED = 'Не удалось согласовать запрос на изображение. Задача не запущена.'.freeze
     MAX_ITERATIONS = 5
     MAX_HISTORY_RESULT_LENGTH = 16_000
     MAX_TOOL_RESULT_LENGTH = 2000
@@ -70,7 +70,7 @@ module Agent
     CURRENT_TIME_TERM = /(?<![[:alpha:]])(?:сейчас|сегодня|текущ[[:alpha:]]+|актуальн[[:alpha:]]+|current(?:ly)?|today|now)(?![[:alpha:]])/i
     SEARCH_CREATIVE_OUTPUT = /(?:стих[[:alpha:]]*|рассказ[[:alpha:]]*|шутк[[:alpha:]]*|картинк[[:alpha:]]*|изображени[[:alpha:]]*|песн[[:alpha:]]*|трек[[:alpha:]]*|видео|poem|story|joke|image|picture|song|track|video)/i
     SEARCH_FOLLOWUP_ACTION = /(?:поставь|включи|закажи|удали|отмени|нарисуй|сочини|play|queue|remove|cancel|draw|(?:напиши|создай|сгенерируй|сделай|write|create|generate|make)(?=[^.!?;]{0,80}#{SEARCH_CREATIVE_OUTPUT}))(?![[:alpha:]])/i
-    IMAGE_TEXT_REQUEST = /(?<![[:alpha:]])(?:скажи|расскажи|объясни|поясни|ответь|напиши|опиши|назови|сочини|переведи|tell|explain|answer|write|describe|translate)(?![[:alpha:]])/i
+    IMAGE_TEXT_REQUEST = /(?<![[:alpha:]])(?:скажи|расскажи|объясни|поясни|ответь|напиши|опиши|назови|сочини|переведи|проанализируй|разбери|оцени|анализ|аналитику|tell|explain|answer|write|describe|translate|analy[sz]e|analysis|evaluate)(?![[:alpha:]])/i
     INTEGRITY_NUDGE = 'Предыдущий текст содержит внутренний синтаксис агента или вызова инструмента. ' \
                       'Перепиши только пользовательский ответ обычным русским текстом. Не показывай ' \
                       'рассуждения, JSON, имена функций, служебные поля и не вызывай инструменты. ' \
@@ -154,6 +154,7 @@ module Agent
       @search_fallback_links = []
       @weather_city_coverage = Hash.new { |hash, key| hash[key] = [] }
       @image_call_cache = {}
+      @compound_image_receipts = []
       @photo_search_attempted = false
       @photo_search_outcome = nil
       @route_rejected = false
@@ -219,7 +220,23 @@ module Agent
         status = sanitize_telegram_identity_links(@last_status_display)
         result = "#{status}\n#{result}" unless result.include?(status)
       end
-      result = [deterministic_action_fallback, ReadDependencies::UNAVAILABLE].compact.join("\n") if @pending_prerequisites.any?
+      if compound_image_reply?
+        notice = if @compound_image_receipts.any?
+          @compound_image_receipts.join("\n")
+        elsif @pending_prerequisites.key?('generate_image')
+          ReadDependencies::UNAVAILABLE
+        else
+          @image_failure_notice || (@last_action_tool == 'generate_image' && deterministic_action_fallback) || 'Иллюстрация не запущена.'
+        end
+        if (result == notice || result == SAFE_FAILURE_REPLY || result.blank?) && @compound_image_draft &&
+           (!factual_search_required? || search_evidence_complete?)
+          result = @compound_image_draft
+        end
+        notices = @compound_image_receipts.presence || [notice]
+        result = notices.reduce(result) { |reply, message| join_image_reply(reply, message) }
+      elsif @pending_prerequisites.any?
+        result = [deterministic_action_fallback, ReadDependencies::UNAVAILABLE].compact.join("\n")
+      end
       @turn_status = classify_turn_status(result)
       if @public_nickname_search && !public_nickname_web?
         result = [result, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'].join("\n\n")
@@ -324,7 +341,16 @@ module Agent
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         tools = tools.reject do |definition|
           name = definition[:name] || definition.dig(:function, :name)
-          @denied_tools.include?(name) || @timed_out_tools.include?(name)
+          @denied_tools.include?(name) || @timed_out_tools.include?(name) ||
+            (name == 'generate_image' && @compound_image_acknowledgement)
+        end
+        if @compound_image_acknowledgement && !@compound_image_completion_nudged
+          @compound_image_completion_nudged = true
+          append_user_nudge(messages, "Иллюстрация уже в очереди. Заверши текстовую часть. Статус задачи добавит бот.")
+        end
+        if compound_image_reply? && @opened_search_pages.any? && !@compound_image_nudged
+          @compound_image_nudged = true
+          append_user_nudge(messages, compound_image_answer_instruction)
         end
         raw = request_model(messages, system_prompt, tools, live_answer: true)
         unless raw
@@ -412,7 +438,7 @@ module Agent
             # the same context (and would block the loop again) → visible stub.
             if !generate_image_called &&
                (OUTPUT_BUDGET_STOPS.include?(stop.to_s) || blank_retried) &&
-               watchdog_fired && image_request_unanswered?
+               !compound_image_reply? && watchdog_fired && image_request_unanswered?
               generate_image_called = true
               direct_result = dispatch_direct_image_request
               return finalize_output(direct_result, messages: messages, system_prompt: system_prompt,
@@ -437,7 +463,7 @@ module Agent
             end
             # An explicit, grounded edit can proceed after an empty agent turn.
             # Provider refusals have already terminated this path above.
-            if !generate_image_called && direct_image_edit_request?
+            if !compound_image_reply? && !generate_image_called && direct_image_edit_request?
               generate_image_called = true
               direct_result = dispatch_direct_image_edit
               return finalize_output(direct_result, messages: messages, system_prompt: system_prompt,
@@ -450,7 +476,7 @@ module Agent
             # replayed; a draw directive gets the image nudge (watchdog)
             # instead of the generic one.
             blank_retried = true
-            draw = !generate_image_called && !watchdog_fired && image_request_unanswered?
+            draw = !compound_image_reply? && !generate_image_called && !watchdog_fired && image_request_unanswered?
             watchdog_fired ||= draw
             alog :warn, "empty reply (iteration #{i + 1}, stop=#{stop}) — #{draw ? 'draw directive, nudging generate_image' : 'retrying with tools'}"
             append_user_nudge(messages, draw ? image_call_nudge_text : EMPTY_REPLY_NUDGE)
@@ -484,7 +510,7 @@ module Agent
           # ("дорисуй…") with a bare promise ("ща сделаю"). If the turn ends
           # with no generate_image call in either case, nudge once and re-loop.
           hallucinated = hallucinated_image_caption?(text)
-          if !generate_image_called && !watchdog_fired && (hallucinated || image_request_unanswered?)
+          if !compound_image_reply? && !generate_image_called && !watchdog_fired && (hallucinated || image_request_unanswered?)
             if direct_image_edit_request?
               generate_image_called = true
               direct_result = dispatch_direct_image_edit
@@ -508,7 +534,7 @@ module Agent
           # of the tool call, the chat model is no longer allowed to become a
           # policy gate: enqueue the user's request verbatim and let the image
           # backend return its own authoritative result.
-          if !generate_image_called && watchdog_fired && image_request_unanswered?
+          if !compound_image_reply? && !generate_image_called && watchdog_fired && image_request_unanswered?
             generate_image_called = true
             direct_result = dispatch_direct_image_request
             return finalize_output(direct_result, messages: messages, system_prompt: system_prompt,
@@ -601,11 +627,21 @@ module Agent
         end
 
         return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
-        if @timed_out_tools.include?('generate_image') && image_only_request?
-          return deterministic_action_fallback || ToolAuthorization::TIMEOUT_REPLY
+        if compound_image_reply? && tool_calls.any? { |call| call[:name] == 'generate_image' }
+          draft = extract_text(raw).to_s.strip
+          if draft.present? && !integrity_violation?(draft)
+            @compound_image_draft = sanitize_telegram_identity_links(draft)
+          end
         end
-        if @image_authorization_denials >= 2 && image_only_request?
-          return deterministic_action_fallback || IMAGE_AUTHORIZATION_DENIED
+        image_denial = if @timed_out_tools.include?('generate_image')
+          ToolAuthorization::TIMEOUT_REPLY
+        elsif @image_authorization_denials >= 2
+          IMAGE_AUTHORIZATION_DENIED
+        end
+        if image_denial
+          return deterministic_action_fallback || image_denial if image_only_request?
+          @image_failure_notice = image_denial
+          break
         end
         if tool_calls.all? { |call| @timed_out_tools.include?(call[:name]) } &&
            tool_calls.none? { |call| tool_offered?(tools, call[:name]) }
@@ -635,6 +671,9 @@ module Agent
       # commit to text using whatever information it has already gathered.
       alog :warn, "MAX_ITERATIONS (#{MAX_ITERATIONS}) reached, forcing no-tool finalizer"
       messages << build_tool_budget_instruction
+      if compound_image_reply?
+        append_user_nudge(messages, compound_image_answer_instruction(final: true))
+      end
       @progress&.call(:thinking)
       statistic_ready = statistic_answer_ready?
       append_user_nudge(messages, STATISTIC_REPLY) if statistic_ready
@@ -1190,6 +1229,8 @@ module Agent
     end
 
     def execute_tool(name, input)
+      return @compound_image_acknowledgement if name == 'generate_image' && @compound_image_acknowledgement
+
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       @web_tool_seen = true if %w[fetch_page google_search].include?(name)
       @turn_tool_calls += 1 if @turn_metrics_active
@@ -1364,7 +1405,38 @@ module Agent
       if name == 'view_image' && input.is_a?(Hash) && @pixel_source_ids.include?(input['message_id'].to_i)
         return 'Это изображение уже передано модели. Используй его без повторной загрузки.'
       end
-      decision = authorize_call(tool.name, input, description: tool.description, effect: tool.effect, uses_audio: tool.uses_audio)
+      decision = authorize_call(tool.name, input, description: tool.description, effect: tool.effect,
+                                uses_audio: tool.uses_audio, context: effective_ctx)
+      if name == 'generate_image' && decision.allowed && decision.omit_flags.any?
+        input = input.merge(decision.omit_flags.to_h { |key| [key, false] })
+      end
+      if name == 'generate_image'
+        @image_text_deliverable ||= decision.image_text_deliverable unless decision.image_text_deliverable.nil?
+        source = decision.source
+        if decision.allowed && source && source['role'] == 'user' && source.dig('who', 'uid') == @user.uid &&
+           source['msg'].present? && !@photo_source_present && @explicit_photo_ids.empty? &&
+           (image_operation(input, effective_ctx) == 'edit' || ImageGen::EditIntent.requested?(source['msg']))
+          original_photo = ToolAuthorization.linked_replies(@tool_ctx).find do |row|
+            row['id'] == source['reply_to'] && row['photo'] == true
+          end
+          if original_photo
+            unless Array(input['source_message_ids']).all? { |id| id == original_photo['id'] }
+              @route_rejected = true
+              return "Для повторной правки используй исходное фото ##{original_photo.fetch('id')}."
+            end
+            input = input.merge('source_message_ids' => [original_photo['id']], 'edit_source' => true)
+            effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}")
+          end
+        end
+        operation = image_operation(input, effective_ctx)
+        if decision.image_mode && decision.image_mode != operation && decision.denial_reason != :tool
+          @route_rejected = true
+          @image_authorization_denials += 1
+          return decision.image_mode == 'create' ?
+            'Пользователь просит новую иллюстрацию. Повтори вызов без edit_source и source_message_ids.' :
+            'Пользователь просит правку. Укажи согласованный исходник и передай edit_source=true.'
+        end
+      end
       unless decision.allowed
         @route_rejected = true
         if decision.denial_reason == :timeout
@@ -1391,10 +1463,21 @@ module Agent
         consumed = name == 'generate_image' ? input.slice('prompt') : input.slice(*tool.parameters.keys.map(&:to_s))
         citations = @read_dependencies.verify(prerequisite, @text, tool.name, consumed) do |payload, instruction|
           seconds = prerequisite == 'web' ? 50 : 25
-          Timeout.timeout(seconds) { new_gpt([{ role: 'user', content: payload }], instruction, extended_thinking: instruction != ReadDependencies::WEB_VERIFY).call }
+          web_inventory = [ReadDependencies::WEB_VERIFY, ReadDependencies::ILLUSTRATION_WEB_VERIFY].include?(instruction)
+          illustration_audit = name == 'generate_image' && instruction == ReadDependencies::WEB_AUDIT
+          Timeout.timeout(seconds) do
+            new_gpt([{ role: 'user', content: payload }], instruction,
+                    extended_thinking: !(web_inventory || illustration_audit)).call
+          end
         end
         unless citations
-          return [ReadDependencies::RETRY, @read_dependencies.missing].compact.join("\n")
+          retry_message = if name == 'generate_image' && prerequisite == 'web' &&
+                             compound_image_reply? && @opened_search_pages.any?
+            ReadDependencies::ILLUSTRATION_RETRY
+          else
+            ReadDependencies::RETRY
+          end
+          return [retry_message, @read_dependencies.missing].compact.join("\n")
         end
         return ReadDependencies::RETRY if prerequisite == 'read' && @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
         effective_ctx = effective_ctx.merge(verified_sources: citations, verified_kind: prerequisite)
@@ -1416,7 +1499,9 @@ module Agent
       end
       @photo_search_attempted = true if compound_photo
       @text_search_queries << query if query
-      input = input.merge(decision.omit_flags.to_h { |key| [key, false] }) if decision.omit_flags.any?
+      if name != 'generate_image' && decision.omit_flags.any?
+        input = input.merge(decision.omit_flags.to_h { |key| [key, false] })
+      end
       if name == 'compose_song' && @user_initiated
         revision = SongRevision.lookup(@tool_ctx, @text)
         source = decision.source
@@ -1425,23 +1510,10 @@ module Agent
         @single_song = decision.single_result
       end
 
-      if name == 'generate_image' && (source = decision.source) &&
-         source['role'] == 'user' && source.dig('who', 'uid') == @user.uid && source['msg'].present? &&
-         (input['edit_source'] == true || Array(input['source_message_ids']).any? || ImageGen::EditIntent.requested?(source['msg']))
-        original_photo = ToolAuthorization.linked_replies(@tool_ctx).find do |row|
-          row['id'] == source['reply_to'] && row['photo'] == true
-        end
-        if original_photo && !@photo_source_present && @explicit_photo_ids.empty?
-          unless Array(input['source_message_ids']).all? { |id| id == original_photo['id'] }
-            @route_rejected = true
-            return "Для повторной правки используй исходное фото ##{original_photo.fetch('id')}."
-          end
-          input = input.merge('source_message_ids' => [original_photo['id']], 'edit_source' => true)
-          effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}")
-        end
+      if name == 'generate_image'
+        cache_key = image_effective_cache_key(input, effective_ctx)
+        cache_key = [cache_key, input['prompt']] if decision.multiple_instances && citations.present?
       end
-
-      cache_key = image_effective_cache_key(input, effective_ctx) if name.to_s == 'generate_image'
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
@@ -1472,7 +1544,8 @@ module Agent
       @local_radio_resolved = true if local_intent && @text.to_s.match?(local_intent)
       if result.is_a?(Agent::ToolResult) && result.action?
         @last_action_tool = name
-        @grounded_single_artifact = decision.single_result && citations.present? && result.action_status == 'queued' && %w[compose_song generate_image].include?(name)
+        @grounded_single_artifact = decision.single_result && citations.present? && result.action_status == 'queued' &&
+          %w[compose_song generate_image].include?(name) && !(name == 'generate_image' && compound_image_reply?)
       end
       if name == 'task_status' && result.is_a?(Agent::ToolResult) && result.action?
         expected = task_status_request_args
@@ -1483,6 +1556,11 @@ module Agent
         @unavailable_view = true if !result.is_a?(Agent::ToolResult) || !result.image?
       end
       materialized = materialize_result(result)
+      if name == 'generate_image' && result.is_a?(Agent::ToolResult) && result.action_status == 'queued' &&
+         (receipt = trusted_simple_acknowledgement)
+        @compound_image_receipts |= [receipt]
+        @compound_image_acknowledgement = receipt if compound_image_reply? && !decision.multiple_instances
+      end
       @current_view_id = nil
       record_task_status_evidence(materialized) if name == 'task_status'
       @last_status_result = materialized if name == 'task_status'
@@ -1580,7 +1658,9 @@ module Agent
       # A failed discovery read does not invalidate a draft grounded in
       # the pages that were actually opened.
       citations = URI::DEFAULT_PARSER.extract(text, %w[http https])
-      citations.any? && citations.all? { |url| @opened_search_pages.include?(url.delete_suffix(')')) }
+      citations.any? && citations.all? do |url|
+        @opened_search_pages.include?(url) || @opened_search_pages.include?(url.sub(/[)\].,;!?]+\z/, ''))
+      end
     end
 
     def pending_direct_page
@@ -1729,8 +1809,7 @@ module Agent
       args = input.is_a?(Hash) ? input : {}
       request = ctx[:user_initiated] && !ctx[:request_text].to_s.empty? ? ctx[:request_text].to_s : args['prompt'].to_s
       photo_present = ctx[:photo_source_present] || ctx[:image].is_a?(Hash)
-      edit_requested = !!args['edit_source'] || ImageGen::EditIntent.source_required?(request) ||
-        ImageGen::EditIntent.text_change?(request) || (photo_present && ImageGen::EditIntent.requested?(request))
+      edit_requested = ImageGen::EditIntent.edit_requested?(args, request: request, photo_present: photo_present)
       inline = edit_requested && ctx[:image].is_a?(Hash) && !ctx[:image][:data].to_s.empty? ? ctx[:image] : nil
       inline_id = ctx[:photo_source_message_id].to_i
       raw_sources = Array(args['source_message_ids'])
@@ -1877,7 +1956,10 @@ module Agent
         text = formatted_statistic(text) || unverified_search_reply
       end
       if incomplete_parallel_reads? && !@last_action_payload && !use_search_synthesis?(text)
-        return partial_parallel_reply
+        recovered = recover_compound_image_analysis(messages, system_prompt)
+        return partial_parallel_reply unless recovered
+
+        text = recovered
       end
       return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page && !@text_search_evidence
       text = sanitize_telegram_identity_links(text.to_s)
@@ -1896,7 +1978,7 @@ module Agent
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement if acknowledgement
       end
-      if @last_action_tool.to_s == 'generate_image' && text.match?(/(?:переписал|изменил|скорректировал|адаптировал|смягчил|переформулировал|rewrite|rewrote|modified|revised|adjusted).{0,80}(?:промпт|запрос|описани|prompt|request)|(?:рисую|генерирую|передал).{0,20}\bбез\s/iu)
+      if @last_action_tool.to_s == 'generate_image' && !compound_image_reply? && text.match?(/(?:переписал|изменил|скорректировал|адаптировал|смягчил|переформулировал|rewrite|rewrote|modified|revised|adjusted).{0,80}(?:промпт|запрос|описани|prompt|request)|(?:рисую|генерирую|передал).{0,20}\bбез\s/iu)
         acknowledgement = trusted_simple_acknowledgement
         return factual_search_required? && !search_evidence_complete? ? "#{acknowledgement}\n#{unverified_fact_notice}" : acknowledgement if acknowledgement
       end
@@ -2047,7 +2129,54 @@ module Agent
 
     def image_only_request?
       clauses = request_clauses
-      clauses.one? && !clauses.first.match?(IMAGE_TEXT_REQUEST) && !factual_search_required?
+      clauses.one? && !compound_image_reply? && !factual_search_required?
+    end
+
+    def compound_image_reply?
+      return @image_text_deliverable unless @image_text_deliverable.nil?
+
+      (@image_step_proposed || draw_requested?) && request_clauses.any? { |clause| clause.match?(IMAGE_TEXT_REQUEST) }
+    end
+
+    def compound_image_answer_instruction(final: false)
+      instruction = if final
+        'Ответь на текстовую часть запроса. Статус изображения сообщит бот. Не обещай будущих действий.'
+      else
+        'Дай запрошенный анализ текстом в этом же ходе. Если вызываешь генерацию, напиши анализ перед вызовом. Для новой иллюстрации используй только подтверждённые детали и не указывай исходное фото.'
+      end
+      urls = @opened_search_pages.keys.last(8)
+      return instruction if urls.empty?
+
+      "#{instruction} Отдели выводы от непроверенных утверждений. Для каждого раздела с фактами вставь Markdown-ссылку на точный адрес прочитанной страницы, например [источник](#{urls.first}). Допустимые адреса: #{urls.join(' ')}"
+    end
+
+    def recover_compound_image_analysis(messages, system_prompt)
+      return unless compound_image_reply? && @opened_search_pages.any?
+
+      synthesis = messages.dup
+      append_user_nudge(synthesis, compound_image_answer_instruction(final: true))
+      answer = Timeout.timeout(OPTIONAL_REVIEW_SECONDS * 4) do
+        new_gpt(synthesis, system_prompt, extended_thinking: false).call
+      end
+      answer if use_search_synthesis?(answer)
+    rescue Timeout::Error
+      nil
+    end
+
+    def image_operation(args, context)
+      args = {} unless args.is_a?(Hash)
+      request = context[:user_initiated] && context[:request_text].present? ? context[:request_text] : args['prompt'].to_s
+      photo_present = context[:photo_source_present] || context[:image].is_a?(Hash)
+      editing = Array(args['source_message_ids']).any? { |id| id.to_i.positive? } ||
+        ImageGen::EditIntent.edit_requested?(args, request: request, photo_present: photo_present)
+      editing ? 'edit' : 'create'
+    end
+
+    def join_image_reply(text, notice)
+      return text unless notice.present? && !text.to_s.include?(notice)
+      return notice if text == SAFE_FAILURE_REPLY || text.blank?
+
+      "#{text}\n\n#{notice}"
     end
 
     def trusted_simple_acknowledgement
@@ -2100,7 +2229,7 @@ module Agent
       @routing_text ||= @text.to_s.split(/^\s*\[(?:verse|chorus|bridge|intro|outro|куплет|припев|бридж|интро|аутро)\b[^\]\n]*\]/i, 2).first.to_s
     end
 
-    def authorize_call(name, args, description:, effect: :external_read, uses_audio: false)
+    def authorize_call(name, args, description:, effect: :external_read, uses_audio: false, context: @tool_ctx)
       return ToolAuthorization::TOOL_DENIED if @denied_tools.include?(name)
       return ToolAuthorization::LOCAL_READ if effect == :read
       if name == 'view_image' && @user_initiated && args.is_a?(Hash) && args['message_id'].is_a?(Integer)
@@ -2118,8 +2247,12 @@ module Agent
                    uses_audio: uses_audio }
       proposal[:check_dependency] = true if @user_initiated && !%i[read external_read].include?(effect) && !HindsightMemory::TOOLS.include?(name)
       proposal[:public_query_required] = true if @compound_recall && name == 'google_search'
+      if name == 'generate_image'
+        @image_step_proposed = true
+        proposal[:image_operation] = image_operation(args, context)
+      end
       cache_key = JSON.generate(proposal)
-      decision = @tool_decisions[cache_key] ||= ToolAuthorization.decide(@tool_ctx, @text, proposal) do |payload|
+      decision = @tool_decisions[cache_key] ||= ToolAuthorization.decide(context, @text, proposal) do |payload|
         begin
           # A mixed-read decision also extracts a verbatim public subject. The
           # reasoning provider can need longer for this structured decision.
@@ -2688,7 +2821,8 @@ module Agent
       return 'fallback' if result == SAFE_FAILURE_REPLY
       return 'dependency_unavailable' if result.to_s.include?(ReadDependencies::UNAVAILABLE)
       return 'authorization_timeout' if result == ToolAuthorization::TIMEOUT_REPLY
-      return 'authorization_denied' if result == IMAGE_AUTHORIZATION_DENIED
+      return 'authorization_denied' if result == IMAGE_AUTHORIZATION_DENIED || @image_failure_notice == IMAGE_AUTHORIZATION_DENIED
+      return 'authorization_timeout' if @image_failure_notice == ToolAuthorization::TIMEOUT_REPLY
       return 'action_failed' if @last_action_payload&.fetch(:status, nil) == 'failed' || (result == @historical_edit_error && @historical_edit_error)
       return 'unknown_status' if result == UNKNOWN_STATUS_REPLY
       return 'search_unverified' if result.to_s.start_with?('Не удалось найти подходящие текстовые источники')
@@ -3046,6 +3180,8 @@ module Agent
     end
 
     def append_trusted_task_ids(text)
+      return text if @last_action_tool == 'generate_image' && compound_image_reply?
+
       claims = operational_claims(text)
       matched = claims.filter_map { |claim| evidence_for_claim(claim) }
       records = claims.empty? || matched.empty? ? @latest_evidence_batch : matched

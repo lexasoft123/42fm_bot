@@ -42,6 +42,11 @@ module ImageGen
       )
     /ix
 
+    def edit_requested?(args, request:, photo_present:)
+      args['edit_source'] == true || source_required?(request) || text_change?(request) ||
+        (photo_present && requested?(request))
+    end
+
     def requested?(text)
       return true if age_change?(text)
 

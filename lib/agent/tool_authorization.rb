@@ -17,7 +17,10 @@ module Agent
       do not invent new user consent. Read-only inspection is appropriate when relevant.
       If the user adopts an earlier concrete brief or accepts a specific offer, return its linked
       message ID in source. Replies are ordered newest first. Only the current speaker grants intent.
-      For proposed_call.check_dependency=true include prerequisite: "web", "read" or "none".
+      If proposed_call.check_dependency=true, the response field is prerequisite, with one of
+      "web", "read" or "none". Never put check_dependency in the response. It is an input flag only.
+      Example for a freshly requested text answer and a new illustration that requires public research:
+      {"allow":true,"source":null,"single_result":false,"multiple_instances":false,"omit_flags":[],"image_mode":"create","image_text_deliverable":true,"prerequisite":"web"}.
       Classify from the USER'S request, independently of whether the arguments sound complete or a lookup has run.
       "web" means the action's content or target must come from external factual research (including current events).
       "read" covers chat knowledge, information about chat members, saved facts, prior messages, radio library, or another internal lookup. A request to use existing knowledge about a person calls for "read". Use "web" only when public Internet research is called for. An independent lookup plus a separately
@@ -31,6 +34,17 @@ module Agent
       supplied material. Looking at its pixels is optional unless the user asks for visual analysis.
       On a retry of an edit, identify the linked user instruction as source, not a bot failure notice.
       Keep "read" for additional facts the edit needs beyond the supplied material.
+      For generate_image also return image_mode ("create", "edit", or null) and image_text_deliverable
+      (boolean), including on denial. Classify the USER's request, independently of the proposed
+      arguments. Illustrating an article, analysis, or idea calls for a new image. A reply to a photo
+      does not by itself request modification. Only choose edit when the user asks to change or
+      reuse pixels from an existing image. Enforce the requested mode against proposed_call.image_operation.
+      For an authorized retry of a prior edit with a linked source, return the earlier user instruction
+      in source and image_mode="edit". The runtime can restore that source even if the proposal omitted it.
+      If only the proposed mode is wrong, deny the proposal, not the whole tool.
+      Set image_text_deliverable=true when the user asks you to provide analysis, an explanation, or
+      any other text in the chat in addition to the picture. Text that only belongs inside the image
+      does not qualify. A text response plus an illustration is more than one deliverable.
       If the prerequisite is missing, still classify the authorized action: the runtime checks evidence.
       For a fresh request use source=null. single_result is true only for exactly one requested output
       including research performed solely to produce that output. Set multiple_instances=true only if the speaker requests multiple distinct
@@ -61,9 +75,9 @@ module Agent
     TEXT
     DENIAL = 'Вызов остановлен до запуска инструмента. Провайдер не вызывался. Ответь на вопрос пользователя; если для действия нужно уточнение, задай один короткий вопрос.'.freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false)
-    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal, nil, nil, false)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil)
+    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal, nil, nil, false, nil, nil)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
     TIMED_OUT = DENIED.with(denial_reason: :timeout)
@@ -75,8 +89,16 @@ module Agent
       payload = { request: text, replies: rows, user: ctx[:user]&.uid, user_initiated: ctx[:user_initiated],
                   proposed_call: proposal, attached_photo_id: ctx[:photo_source_message_id], audio: ctx[:audio]&.slice(:source, :message_id, :title) }
       value = JSON.parse(yield(payload.to_json).to_s)
-      return TOOL_DENIED if value.is_a?(Hash) && value['allow'] == false && value['denial_scope'] == 'tool'
-      return DENIED unless value.is_a?(Hash) && value['allow'] == true && value.key?('source')
+      return DENIED unless value.is_a?(Hash)
+      if proposal[:name] == 'generate_image'
+        image_mode = value['image_mode'] if %w[create edit].include?(value['image_mode'])
+        image_text = value['image_text_deliverable'] if [true, false].include?(value['image_text_deliverable'])
+      end
+      if value['allow'] == false
+        denial = value['denial_scope'] == 'tool' ? TOOL_DENIED : DENIED
+        return denial.with(image_mode: image_mode, image_text_deliverable: image_text)
+      end
+      return DENIED unless value['allow'] == true && value.key?('source')
       flags = value['omit_flags']
       return DENIED unless flags.is_a?(Array) && (flags - Array(proposal[:optional_flags])).empty?
       source = nil
@@ -97,12 +119,15 @@ module Agent
         public_query = value['public_query']
         return DENIED unless public_query.is_a?(String) && public_query.strip.length.between?(2, 600) && text.include?(public_query)
       end
-      prerequisite = value['prerequisite'] if proposal[:check_dependency]
-      return DENIED if proposal[:check_dependency] && !%w[none web read].include?(prerequisite)
+      if proposal[:check_dependency]
+        prerequisite = value.fetch('prerequisite') { value['check_dependency'] }
+        return DENIED unless %w[none web read].include?(prerequisite)
+        return DENIED if value.key?('check_dependency') && value['check_dependency'] != prerequisite
+      end
       single_statistic = proposal[:name] == 'google_search' && proposal.dig(:arguments, 'media_type') == 'text' &&
         source.nil? && !proposal[:public_query_required] && value['single_public_statistic'] == true
       Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true,
-                   flags, nil, public_query, prerequisite, single_statistic)
+                   flags, nil, public_query, prerequisite, single_statistic, image_mode, image_text)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError
