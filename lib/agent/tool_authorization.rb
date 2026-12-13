@@ -41,18 +41,29 @@ module Agent
       "tool" only when no use of this tool was requested or delegated anywhere in this turn.
       Example: discussing possible poster concepts without asking for an image → deny the whole image
       tool. Requesting an image of the sea but proposing mountains → deny only that proposal.
+      For a fresh public text search, set single_public_statistic=true only when the user requests one
+      measurable figure for one subject and period, with an optional citation. A comparison, breakdown,
+      forecast, calculation, mixed chat-memory question, or requested explanation does not qualify.
+      This classification also authorizes reading a small number of public pages discovered by the approved
+      query. Do not set it if the user restricts reading or requests a particular page or publication.
       When allowing an ordinary proposal, return JSON: {"allow":true,"source":null,"single_result":true,"multiple_instances":false,"omit_flags":[]}.
       When proposed_call.public_query_required=true, add public_query to that JSON as a short verbatim span of the
       current user's request that independently identifies the public subject. Exclude all private
       names, chat facts and the memory question. Deny a proposal containing private search terms,
       or when there is no distinct public subject. The lookup will use only that literal span.
-      Copy public_query exactly, retaining the original spelling, case and punctuation. Return only JSON.
+      Copy public_query exactly, retaining the original spelling, case and punctuation.
+      For every allowed google_search with media_type=text include the boolean single_public_statistic.
+      Set it to true when the current request asks how much, what share, or what rate for one public
+      subject in a specified period, even when the user does not explicitly say «one number».
+      Example for a single annual statistic:
+      {"allow":true,"source":null,"single_result":true,"multiple_instances":false,"omit_flags":[],"single_public_statistic":true}.
+      Return only JSON.
     TEXT
     DENIAL = 'Вызов остановлен до запуска инструмента. Провайдер не вызывался. Ответь на вопрос пользователя; если для действия нужно уточнение, задай один короткий вопрос.'.freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil)
-    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal, nil, nil)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false)
+    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal, nil, nil, false)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
     TIMED_OUT = DENIED.with(denial_reason: :timeout)
@@ -88,7 +99,10 @@ module Agent
       end
       prerequisite = value['prerequisite'] if proposal[:check_dependency]
       return DENIED if proposal[:check_dependency] && !%w[none web read].include?(prerequisite)
-      Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true, flags, nil, public_query, prerequisite)
+      single_statistic = proposal[:name] == 'google_search' && proposal.dig(:arguments, 'media_type') == 'text' &&
+        source.nil? && !proposal[:public_query_required] && value['single_public_statistic'] == true
+      Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true,
+                   flags, nil, public_query, prerequisite, single_statistic)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError

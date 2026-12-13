@@ -20,6 +20,11 @@ module Agent
   class Runner
     OPTIONAL_REVIEW_SECONDS = 3
     IMAGE_AUTHORIZATION_SECONDS = 12
+    PUBLIC_TEXT_AUTHORIZATION_SECONDS = 12
+    STATISTIC_SOURCE_SECONDS = 5
+    STATISTIC_SOURCE_LIMIT = 3
+    STATISTIC_REPLY = 'Дай один показатель из прочитанного источника. Если число установлено, скопируй из источника точное число с напечатанной единицей и масштабом. Верни только JSON {"value":"дословное число с единицей из страницы", "source":"точный открытый URL"}. Не добавляй сравнения или другие цифры. Если данных пока нет, уточни поиск или скажи, что ответа нет.'.freeze
+    DEFERRED_STATISTIC_SEARCH = 'Сначала проверь результаты первого запроса. Используй другой поисковый запрос, только если они не отвечают на вопрос.'.freeze
     IMAGE_ANSWER_RECOVERY_SECONDS = 15
     IMAGE_AUTHORIZATION_DENIED = 'Не удалось согласовать правку изображения. Задача не запущена.'.freeze
     MAX_ITERATIONS = 5
@@ -137,7 +142,7 @@ module Agent
       @inline_recall_results = []
       @search_result_urls = []
       @search_queries_by_url = {}
-      @opened_search_pages = Set.new
+      @opened_search_pages = {}
       @media_search_results = {}
       @text_search_queries = []
       @text_search_evidence = false
@@ -314,6 +319,8 @@ module Agent
         # and a fresh action proposal before the no-tool finalizer.
         break if i >= MAX_ITERATIONS && @pending_prerequisites.empty?
         @turn_iterations = i + 1
+        @statistic_search_this_iteration = false
+        @statistic_discovery_rows = nil
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         tools = tools.reject do |definition|
           name = definition[:name] || definition.dig(:function, :name)
@@ -629,7 +636,10 @@ module Agent
       alog :warn, "MAX_ITERATIONS (#{MAX_ITERATIONS}) reached, forcing no-tool finalizer"
       messages << build_tool_budget_instruction
       @progress&.call(:thinking)
-      text = new_gpt(messages, system_prompt).call
+      statistic_ready = statistic_answer_ready?
+      append_user_nudge(messages, STATISTIC_REPLY) if statistic_ready
+      options = statistic_ready ? { extended_thinking: false } : {}
+      text = new_gpt(messages, system_prompt, **options).call
       if text.nil? || text.strip.empty?
         alog :warn, "forced-final produced empty reply even with explicit instruction — falling back to stub"
         text = SAFE_FAILURE_REPLY
@@ -864,12 +874,18 @@ module Agent
 
     def request_model(messages, system_prompt, tools, live_answer: false)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
-      gpt = new_gpt(messages, system_prompt)
+      statistic_ready = statistic_answer_ready?
+      if statistic_ready
+        messages = messages.dup
+        append_user_nudge(messages, STATISTIC_REPLY)
+      end
+      options = statistic_ready ? { extended_thinking: false } : {}
+      gpt = new_gpt(messages, system_prompt, **options)
       return gpt.call_raw(tools: tools) unless @progress
       return gpt.call_raw(tools: tools, progress: @progress) unless @progress.respond_to?(:preview_answer)
 
       @progress.preview_answer(nil)
-      return gpt.call_raw(tools: tools, progress: @progress) unless live_answer && live_answer_allowed?
+      return gpt.call_raw(tools: tools, progress: @progress) unless !statistic_ready && live_answer && live_answer_allowed?
 
       gpt.call_raw(tools: tools, progress: @progress) do |text|
         @progress.preview_answer(safe_live_answer(text))
@@ -1101,9 +1117,11 @@ module Agent
       jobs = []
       outputs = {}
       recall_requests = {}
+      statistic_search_ids = Set.new
       @compound_recall ||= calls.any? { |call| call[:name] == 'hindsight_recall' }
       calls.each do |call|
-        outputs[call[:id]] = execute_tool(call[:name], call[:input]) do |tool, input, context|
+        outputs[call[:id]] = execute_tool(call[:name], call[:input]) do |tool, input, context, decision|
+          statistic_search_ids << call[:id] if decision.single_public_statistic
           args = JSON.parse(JSON.generate(input), freeze: true)
           handler = tool.handler
           if tool.name == 'hindsight_recall'
@@ -1142,7 +1160,11 @@ module Agent
         if job.name == 'google_search'
           @web_read_executed = true
           record_search_discovery(*result.evidence) if result.evidence
-          outputs[job.id] = truncate(text)
+          outputs[job.id] = if statistic_search_ids.include?(job.id)
+            statistic_search_output(text, result.evidence&.last)
+          else
+            truncate(text)
+          end
         elsif job.name == 'fetch_page'
           url = job.args.fetch('url')
           @pages_attempted << url
@@ -1177,6 +1199,9 @@ module Agent
                              message: 'tools are disabled for this turn')
       end
 
+      if name == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && @statistic_search_this_iteration
+        return DEFERRED_STATISTIC_SEARCH
+      end
       return ToolAuthorization::TIMEOUT_REPLY if @timed_out_tools.include?(name)
       return IMAGE_AUTHORIZATION_DENIED if name == 'generate_image' && @image_authorization_denials >= 2 && image_only_request?
       return ToolAuthorization::DENIAL if @denied_tools.include?(name.to_s)
@@ -1197,6 +1222,9 @@ module Agent
       if name == 'fetch_page'
         urls = referenced_urls + @search_result_urls
         return 'Укажи ссылку из запроса, сообщения, на которое ответили, или результатов поиска.' unless input.is_a?(Hash) && urls.include?(input['url'])
+        if @statistic_source_attempts&.include?(input['url']) && (page = @opened_search_pages[input['url']])
+          return JSON.generate(url: input['url'], page_text: page)
+        end
       end
       if %w[google_search fetch_page].include?(name) && supplied_text_for_explanation? &&
          !(name == 'fetch_page' && URI::DEFAULT_PARSER.extract(@text, %w[http https]).include?(input['url']))
@@ -1375,6 +1403,10 @@ module Agent
       if name == 'google_search'
         return 'Поисковый запрос пуст или слишком длинный.' unless input.is_a?(Hash) && valid_search_query?(input['query'])
         input = input.merge('query' => decision.public_query) if decision.public_query
+        if decision.single_public_statistic && @user_initiated && !@compound_recall && @pending_prerequisites.empty?
+          @single_public_statistic = true
+          @statistic_search_this_iteration = true
+        end
         @search_denial_fallback = nil
         @action_timeout_reply = nil
       end
@@ -1413,7 +1445,7 @@ module Agent
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
-      return yield(tool, input, effective_ctx) if block_given?
+      return yield(tool, input, effective_ctx, decision) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
       @web_read_executed = true if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
       result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
@@ -1465,6 +1497,8 @@ module Agent
         end
       elsif name == 'fetch_page'
         materialized.first(16_000)
+      elsif decision.single_public_statistic
+        statistic_search_output(materialized, @statistic_discovery_rows)
       else
         truncate(materialized)
       end
@@ -1839,6 +1873,9 @@ module Agent
     # real user turn one bounded rewrite attempt, but never execute tool calls
     # from that attempt. Synthetic agent_event/cron turns stay silent.
     def finalize_output(text, messages:, system_prompt:, tools:, iteration:, raw: nil, correction_allowed: true)
+      if statistic_answer_ready?
+        text = formatted_statistic(text) || unverified_search_reply
+      end
       if incomplete_parallel_reads? && !@last_action_payload && !use_search_synthesis?(text)
         return partial_parallel_reply
       end
@@ -1947,6 +1984,67 @@ module Agent
       @user_initiated ? SAFE_FAILURE_REPLY : ''
     end
 
+    def statistic_answer_ready?
+      @single_public_statistic && !@compound_recall && @pending_prerequisites.empty? &&
+        !@last_action_payload && @opened_search_pages.any?
+    end
+
+    def statistic_search_output(text, discovery)
+      return truncate(text) unless @statistic_search_this_iteration && !@compound_recall &&
+        !(@excluded_tools.include?('fetch_page') || @denied_tools.include?('fetch_page')) && referenced_urls.empty?
+
+      handler = ToolRegistry.find('fetch_page')&.handler
+      return truncate(text) unless handler
+
+      @statistic_source_attempts ||= Set.new
+      urls = Array(discovery).filter_map { |row| row[:link].presence }.uniq
+      urls = urls.reject { |url| @pages_attempted.include?(url) || @statistic_source_attempts.include?(url) }
+      jobs = urls.first(STATISTIC_SOURCE_LIMIT).map do |url|
+        @statistic_source_attempts << url
+        ParallelReads::Job.new(url, 'fetch_page', { 'url' => url }.freeze, handler)
+      end
+      return truncate(text) if jobs.empty?
+
+      outcomes = ParallelReads.run(jobs, progress: @progress, seconds: STATISTIC_SOURCE_SECONDS)
+      opened = jobs.filter_map do |job|
+        outcome = outcomes.fetch(job.id)
+        next unless !outcome.failed && outcome.evidence
+
+        url, page = outcome.evidence
+        next unless url == job.id
+
+        @pages_attempted << url
+        record_page(url, page)
+        { url: url, page_text: page.first(4500) }
+      end
+      return truncate(text) if opened.empty?
+
+      JSON.generate(discovery: truncate(text), opened_sources: opened)
+    end
+
+    def formatted_statistic(text)
+      answer = JSON.parse(text.to_s, exception: false)
+      return unless answer.is_a?(Hash)
+
+      value, source = answer.values_at('value', 'source')
+      page = @opened_search_pages[source]
+      return unless page && value.is_a?(String)
+      return unless value.length.between?(1, 60) &&
+        value.match?(/\A[+−\p{Sc}-]*\p{Zs}*[0-9][0-9\p{L}\p{Sc}\p{Zs}.,%‰°+−\/²³-]*\z/)
+      return if integrity_violation?(value)
+      return unless statistic_value_present?(value, page)
+
+      "#{value.strip} — [источник](#{source})"
+    end
+
+    def statistic_value_present?(value, page)
+      normalize = ->(text) do
+        text.gsub(/[[:space:]]+/, ' ').gsub(/(?<=\d) (?=[%‰°])/, '').tr('−', '-')
+      end
+      quantity = Regexp.escape(normalize.call(value).strip)
+      normalize.call(page).match?(/(?<![\p{L}\d.,+\p{Sc}-])#{quantity}(?![\p{L}\d%‰°\/]|[.,]\d)/)
+    end
+
     def image_only_request?
       clauses = request_clauses
       clauses.one? && !clauses.first.match?(IMAGE_TEXT_REQUEST) && !factual_search_required?
@@ -2027,8 +2125,11 @@ module Agent
           # reasoning provider can need longer for this structured decision.
           seconds = proposal[:check_dependency] || (name == 'google_search' && args['media_type'] == 'text') || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
           image_tool = %w[generate_image view_image].include?(name)
+          public_text_read = !proposal[:public_query_required] &&
+            (name == 'fetch_page' || (name == 'google_search' && args['media_type'] == 'text'))
           seconds = IMAGE_AUTHORIZATION_SECONDS if image_tool
-          options = image_tool ? { extended_thinking: false } : {}
+          seconds = PUBLIC_TEXT_AUTHORIZATION_SECONDS if public_text_read
+          options = image_tool || public_text_read ? { extended_thinking: false } : {}
           Timeout.timeout(seconds) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT, **options).call }
         rescue Timeout::Error
           alog :warn, "Tool authorization timed out: #{name}"
@@ -2273,12 +2374,13 @@ module Agent
     end
 
     def record_search_discovery(query, results)
+      @statistic_discovery_rows = results if @statistic_search_this_iteration
       Array(results).each { |row| @search_queries_by_url[row[:link]] = query if row[:link] }
       record_text_search(query, results, discovery: true)
     end
 
     def record_page(url, excerpt)
-      @opened_search_pages << url if @search_queries_by_url.key?(url) && excerpt.present?
+      @opened_search_pages[url] = excerpt if @search_queries_by_url.key?(url) && excerpt.present?
       @read_dependencies.record(:web, url, excerpt)
       query = @search_queries_by_url.fetch(url, @text)
       record_text_search(query, [{ title: '', snippet: excerpt, link: url }])

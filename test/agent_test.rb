@@ -1402,6 +1402,89 @@ class RunnerTest < BotTest
     assert_equal "#{second} — «Capacity is 25 seats.»\nНе удалось прочитать #{first}.", runner.run
   end
 
+  def test_single_public_statistic_defers_a_duplicate_search_and_formats_the_answer
+    url = 'https://stats.example.org/annual'
+    queries = []
+    authorized = []
+    opened = []
+    FakeGptMaster.tool_decision = ->(proposal) {
+      authorized << proposal['name']
+      { allow: true, source: nil, omit_flags: [], single_public_statistic: proposal['name'] == 'google_search' }
+    }
+    Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
+      parallel_key: ->(args) { args.fetch('query') }, handler: ->(args, ctx) {
+        queries << args.fetch('query')
+        ctx.fetch(:record_text_search).call(args.fetch('query'), [{ title: 'Annual share', link: url }])
+        "Annual share: #{url}"
+      })
+    Agent::ToolRegistry.register(name: 'fetch_page', effect: :external_read, description: 'page', handler: ->(args, ctx) {
+      opened << args.fetch('url')
+      page = "Intro. " * 800 + 'In 2025 the annual share was 7.4%. Speed: 74 км/ч. Census: 1,234 people.'
+      ctx.fetch(:record_page).call(args.fetch('url'), page)
+      page
+    })
+    calls = %w[annual-share alternate-search].map do |query|
+      { id: query, name: 'google_search', input: { 'query' => query, 'media_type' => 'text' } }
+    end
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('fetch_page', { 'url' => url }),
+                          anthropic_text(JSON.generate(value: '7.4%', source: url)))
+    runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
+    assert_equal "7.4% — [источник](#{url})", runner.run
+    assert_equal ['annual-share'], queries
+    assert_equal ['google_search'], authorized
+    assert_equal [url], opened
+    assert_includes FakeGptMaster.calls.last[:messages].inspect, 'In 2025 the annual share was 7.4%'
+    assert_equal "74 км/ч — [источник](#{url})",
+                 runner.send(:formatted_statistic, JSON.generate(value: '74 км/ч', source: url))
+    refute runner.send(:formatted_statistic, JSON.generate(value: '9,2%', source: url))
+    ['74%', '74 км', '$7.4 billion', '7.4–99%', '1.234 people'].each do |unsupported|
+      refute runner.send(:formatted_statistic, JSON.generate(value: unsupported, source: url))
+    end
+    refute runner.send(:formatted_statistic, JSON.generate(value: '7.4%', source: 'https://example.net/unopened'))
+  end
+
+  def test_ordinary_search_in_same_batch_does_not_inherit_automatic_page_reads
+    general = 'https://example.org/general'
+    statistic = 'https://stats.example.org/census'
+    FakeGptMaster.tool_decision = ->(proposal) {
+      { allow: true, source: nil, omit_flags: [],
+        single_public_statistic: proposal.dig('arguments', 'query') == 'census population' }
+    }
+    Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
+      parallel_key: ->(args) { args.fetch('query') }, handler: ->(args, ctx) {
+        query = args.fetch('query')
+        url = query == 'census population' ? statistic : general
+        ctx.fetch(:record_text_search).call(query, [{ title: 'Result', link: url }])
+        "Result: #{url}"
+      })
+    opened = []
+    Agent::ToolRegistry.register(name: 'fetch_page', effect: :external_read, description: 'page', handler: ->(args, ctx) {
+      opened << args.fetch('url')
+      ctx.fetch(:record_page).call(args.fetch('url'), 'Census population: 125000.')
+      'Census population: 125000.'
+    })
+    calls = ['general overview', 'census population'].map do |query|
+      { id: query, name: 'google_search', input: { 'query' => query, 'media_type' => 'text' } }
+    end
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text(JSON.generate(value: '125000', source: statistic)))
+    runner = build_runner(text: 'Какая численность населения по переписи?', user: @user)
+    assert_equal "125000 — [источник](#{statistic})", runner.run
+    assert_equal [statistic], opened
+  end
+
+  def test_statistic_no_tool_finalizer_keeps_the_figure_contract
+    url = 'https://stats.example.org/annual'
+    runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
+    runner.instance_variable_set(:@single_public_statistic, true)
+    runner.send(:record_search_discovery, 'annual energy share', [{ link: url }])
+    runner.send(:record_page, url, 'In 2025 the annual share was 7.4%.')
+    Agent::ToolRegistry.register(name: 'calculate', effect: :read, description: 'calculate', handler: ->(*) { '7.4' })
+    calls = Array.new(Agent::Runner::MAX_ITERATIONS) { anthropic_tool_call('calculate', {}) }
+    FakeGptMaster.enqueue(*calls, JSON.generate(value: '7.4%', source: url))
+    assert_equal "7.4% — [источник](#{url})", runner.run
+    assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Дай один показатель'
+  end
+
   def test_partial_web_research_preserves_the_answer_from_an_opened_source
     primary, secondary = %w[https://stats.example.org/annual https://news.example.org/article]
     Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',

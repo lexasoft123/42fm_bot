@@ -400,6 +400,8 @@ Per-chat working memory distinct from the knowledge base — knowledge = facts a
 
 ### Agent Mode — `lib/agent/`
 
+For a single public statistic, search authorization can classify the request while checking the proposed query. The turn defers alternative searches until it sees the first result and reads up to three discovered public pages within five seconds. The agent can refine the query if it still lacks evidence. A sourced reply renders only a quantity matching the cited page, including its printed unit and scale, and a link to that page. Authorization for public text search and page reads uses the configured model without extended thinking. Mixed Recall queries keep their public-query authorization path.
+
 Search discovery produces candidate URLs for the model. If a parallel batch contains only search discoveries and their page reads, a synthesized answer can survive a failed read when every cited page was actually opened. Independent reads retain their individual outcomes. When no such answer is available, the fallback reports that the fact is missing. Explicit multi-page requests keep the per-page outcome.
 
 The agent can inspect a photo supplied by the request or its same-topic reply chain without a second model authorization. An edit of supplied material still requires authorization for the paid effect. An authorization timeout retires that image tool for the turn. Turn metrics distinguish authorization timeouts, missing prerequisites and rejected routes from successful actions.
