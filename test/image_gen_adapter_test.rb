@@ -655,7 +655,7 @@ class AtlasAdapterTest < Minitest::Test
     template = with_fake_client(fake) { ImageGen::AtlasAdapter.new.prompt_template(:edit) }
     assert_match(/%\{model_name\}/, template)
     refute_match(/Wan/, template, 'edit template model name must be de-hardcoded')
-    assert_match(/Опиши только изменение/, template)
+    assert_includes template, 'Опиши только запрошенные изменения на исходнике'
     assert_match(/%\{request\}/, template)
   end
 

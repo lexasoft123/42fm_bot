@@ -248,6 +248,15 @@ module Agent
         notices = @compound_image_receipts.presence || [notice]
         result = notices.reduce(result) { |reply, message| join_image_reply(reply, message) }
       end
+      if @image_failure_notice == ToolAuthorization::INCOMPLETE_REPLY
+        if @compound_image_receipts.empty? && image_only_request?
+          result = @image_failure_notice
+        else
+          result = (@compound_image_receipts + [@image_failure_notice]).reduce(result) do |reply, notice|
+            join_image_reply(reply, notice)
+          end
+        end
+      end
       if @pending_prerequisites.any? && !(compound_image_reply? && image_pending && @compound_image_receipts.empty? &&
                                          @pending_prerequisites.keys.all? { |key| key.first == 'generate_image' })
         result = join_image_reply(result, deterministic_action_fallback(include_unverified: false))
@@ -1505,19 +1514,21 @@ module Agent
         @image_text_deliverable ||= decision.image_text_deliverable unless decision.image_text_deliverable.nil?
         source = decision.source
         if decision.allowed && source && source['role'] == 'user' && source.dig('who', 'uid') == @user.uid &&
-           source['msg'].present? && !@photo_source_present && @explicit_photo_ids.empty? &&
-           (image_operation(input, effective_ctx) == 'edit' || ImageGen::EditIntent.requested?(source['msg']))
-          original_photo = ToolAuthorization.linked_replies(@tool_ctx).find do |row|
-            row['id'] == source['reply_to'] && row['photo'] == true
-          end
-          if original_photo
-            unless Array(input['source_message_ids']).all? { |id| id == original_photo['id'] }
-              @route_rejected = true
-              return "Для повторной правки используй исходное фото ##{original_photo.fetch('id')}."
+           source['msg'].present? && (image_operation(input, effective_ctx) == 'edit' ||
+                                    ImageGen::EditIntent.requested?(source['msg']))
+          if !@photo_source_present && @explicit_photo_ids.empty?
+            original_photo = ToolAuthorization.linked_replies(@tool_ctx).find do |row|
+              row['id'] == source['reply_to'] && row['photo'] == true
             end
-            input = input.merge('source_message_ids' => [original_photo['id']], 'edit_source' => true)
-            effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}")
+            if original_photo
+              unless Array(input['source_message_ids']).all? { |id| id == original_photo['id'] }
+                @route_rejected = true
+                return "Для повторной правки используй исходное фото ##{original_photo.fetch('id')}."
+              end
+              input = input.merge('source_message_ids' => [original_photo['id']], 'edit_source' => true)
+            end
           end
+          effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}")
         end
         operation = image_operation(input, effective_ctx)
         if decision.image_mode && decision.image_mode != operation && decision.denial_reason != :tool
@@ -1529,6 +1540,10 @@ module Agent
         end
       end
       unless decision.allowed
+        if decision.denial_reason == :missing_prerequisite
+          @image_failure_notice = ToolAuthorization::INCOMPLETE_REPLY if name == 'generate_image'
+          return ToolAuthorization::INCOMPLETE_REPLY
+        end
         @route_rejected = true
         if decision.denial_reason == :timeout
           if %w[generate_image view_image].include?(name)
@@ -1667,6 +1682,10 @@ module Agent
       if name == 'generate_image' && result.is_a?(Agent::ToolResult) && result.action_status == 'queued' &&
          (receipt = trusted_simple_acknowledgement)
         @compound_image_receipts |= [receipt]
+        if @image_failure_notice == ToolAuthorization::INCOMPLETE_REPLY
+          all_queued = @action_deliverables[name]&.all? { |location| @dependent_action_receipts.key?([name, *location]) }
+          @image_failure_notice = nil if !multiple_outputs || all_queued
+        end
         @compound_image_acknowledgement = receipt if compound_image_reply? && !multiple_outputs
       end
       @current_view_id = nil
@@ -2388,25 +2407,29 @@ module Agent
         @image_step_proposed = true
         proposal[:image_operation] = image_operation(args, context)
       end
-      cache_key = JSON.generate(proposal)
-      decision = @tool_decisions[cache_key] ||= ToolAuthorization.decide(context, @text, proposal) do |payload|
-        begin
-          # A mixed-read decision also extracts a verbatim public subject. The
-          # reasoning provider can need longer for this structured decision.
-          seconds = proposal[:check_dependency] || (name == 'google_search' && args['media_type'] == 'text') || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
-          image_tool = %w[generate_image view_image].include?(name)
-          public_text_read = !proposal[:public_query_required] &&
-            (name == 'fetch_page' || (name == 'google_search' && args['media_type'] == 'text'))
-          seconds = IMAGE_AUTHORIZATION_SECONDS if image_tool
-          seconds = PUBLIC_TEXT_AUTHORIZATION_SECONDS if public_text_read
-          options = image_tool || public_text_read ? { extended_thinking: false } : {}
-          Timeout.timeout(seconds) { new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT, **options).call }
-        rescue Timeout::Error
-          alog :warn, "Tool authorization timed out: #{name}"
-          raise
+      cache_key = canonical_json(proposal)
+      decision = @tool_decisions[cache_key] ||= begin
+        # A schema repair shares the authorization deadline with the first call.
+        seconds = proposal[:check_dependency] || (name == 'google_search' && args['media_type'] == 'text') || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
+        image_tool = %w[generate_image view_image].include?(name)
+        public_text_read = !proposal[:public_query_required] &&
+          (name == 'fetch_page' || (name == 'google_search' && args['media_type'] == 'text'))
+        seconds = IMAGE_AUTHORIZATION_SECONDS if image_tool
+        seconds = PUBLIC_TEXT_AUTHORIZATION_SECONDS if public_text_read
+        options = image_tool || public_text_read ? { extended_thinking: false } : {}
+        Timeout.timeout(seconds) do
+          ToolAuthorization.decide(context, @text, proposal) do |payload|
+            interrupt_for_correction!
+            new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT, **options).call
+          end
         end
+      rescue Timeout::Error
+        ToolAuthorization::TIMED_OUT
       end
-      @tool_decisions.delete(cache_key) if decision.denial_reason == :timeout
+      if decision.denial_reason == :timeout
+        @tool_decisions.delete(cache_key)
+        alog :warn, "Tool authorization timed out: #{name}"
+      end
       @denied_tools << name if decision.denial_reason == :tool
       decision
     end
@@ -2958,6 +2981,7 @@ module Agent
       return 'fallback' if result == SAFE_FAILURE_REPLY
       return 'dependency_unavailable' if @pending_prerequisites.any? || result.to_s.include?(ReadDependencies::UNAVAILABLE)
       return 'authorization_timeout' if result == ToolAuthorization::TIMEOUT_REPLY
+      return 'authorization_incomplete' if result == ToolAuthorization::INCOMPLETE_REPLY || @image_failure_notice == ToolAuthorization::INCOMPLETE_REPLY
       return 'authorization_denied' if result == IMAGE_AUTHORIZATION_DENIED || @image_failure_notice == IMAGE_AUTHORIZATION_DENIED
       return 'authorization_timeout' if @image_failure_notice == ToolAuthorization::TIMEOUT_REPLY
       return 'action_failed' if @last_action_payload&.fetch(:status, nil) == 'failed' || (result == @historical_edit_error && @historical_edit_error)

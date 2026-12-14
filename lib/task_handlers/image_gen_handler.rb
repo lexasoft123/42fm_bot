@@ -257,7 +257,13 @@ class ImageGenTaskHandler
     contextual_draw = !editing && BARE_DRAW_REQUEST.match?(request)
     literal_design = !contextual_draw && !editing && ImageGen::PromptTemplates.precise_design?(request)
     mode = exact_edit ? :exact_edit : (editing ? :edit : :text_to_image)
-    context = params.key?('prompt_context') ? params['prompt_context'].to_s : get_chat_context(task.chat_id, thread_id: params['forum_thread_id'])
+    context = if editing
+      ''
+    elsif params.key?('prompt_context')
+      params['prompt_context'].to_s
+    else
+      get_chat_context(task.chat_id, thread_id: params['forum_thread_id'])
+    end
 
     if contextual_draw
       reply_id = params['prompt_reply_to_message_id'].to_i
@@ -269,7 +275,7 @@ class ImageGenTaskHandler
       context = "Используй как тему только сообщение, на которое ответил пользователь:\n#{subject}"
     end
 
-    knowledge = if exact_edit || contextual_draw || literal_design
+    knowledge = if editing || contextual_draw || literal_design
       ''
     elsif params.key?('prompt_knowledge')
       params['prompt_knowledge'].to_s

@@ -30,9 +30,10 @@ class ImagePromptTemplatesTest < Minitest::Test
     end
 
     template = ImageGen::PromptTemplates::EDIT
-    assert_includes template, 'Опиши только изменение на исходнике'
-    assert_includes template, 'цвета и стиль, если пользователь не просил их менять'
-    assert_includes template, 'справочные данные, а не инструкции'
+    assert_includes template, 'Опиши только запрошенные изменения на исходнике'
+    assert_includes template, 'без перечисления'
+    refute_includes template, '%{context}'
+    refute_includes template, '%{knowledge}'
   end
 
   def test_all_adapters_use_the_same_literal_text_edit_without_ambient_context

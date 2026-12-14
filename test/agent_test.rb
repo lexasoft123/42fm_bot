@@ -89,7 +89,10 @@ class FakeGptMaster
     if @system_prompt == Agent::ToolAuthorization::PROMPT
       proposed = JSON.parse(@messages.first[:content]).fetch('proposed_call')
       decision = self.class.tool_decision || { allow: true, source: nil, single_result: false, omit_flags: [] }
-      return { prerequisite: 'none' }.merge(decision.respond_to?(:call) ? decision.call(proposed) : decision).to_json
+      decision = decision.call(proposed) if decision.respond_to?(:call)
+      return decision if decision.is_a?(String)
+
+      return { prerequisite: 'none' }.merge(decision).to_json
     end
     @@calls << { messages: @messages.dup, setting: @setting,
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
@@ -2278,6 +2281,157 @@ class RunnerTest < BotTest
     refute_includes FakeGptMaster.calls.last.fetch(:tools).map { |tool| tool[:name] }, 'generate_image'
   end
 
+  def test_missing_dependency_is_repaired_once_and_keeps_real_requirements
+    proposal = { name: 'generate_image', check_dependency: true }
+    incomplete = { allow: true, source: nil, omit_flags: [] }
+    payloads = []
+    decision = Agent::ToolAuthorization.decide({}, 'Нарисуй комикс по свежим новостям.', proposal) do |payload|
+      payloads << JSON.parse(payload)
+      next incomplete.to_json if payloads.one?
+
+      incomplete.merge(prerequisite: 'web').to_json
+    end
+    assert decision.allowed
+    assert_equal 'web', decision.prerequisite
+    assert_equal payloads.first.fetch('proposed_call'), payloads.last.fetch('proposed_call')
+    assert_includes payloads.last.fetch('authorization_feedback'), 'omitted prerequisite'
+  end
+
+  def test_prerequisite_repair_cannot_drop_an_explicit_lookup_condition
+    condition = 'Если эфир начался'
+    request = "#{condition}, поставь песню."
+    proposal = { name: 'radio_request', effect: :write }
+    incomplete = { allow: true, source: nil, omit_flags: [], lookup_condition: condition }
+
+    [incomplete.merge(prerequisite: 'read'), incomplete.except(:lookup_condition)].each do |retry_verdict|
+      attempts = []
+      decision = Agent::ToolAuthorization.decide({}, request, proposal) do |payload|
+        attempts << JSON.parse(payload)
+        (attempts.one? ? incomplete : retry_verdict).to_json
+      end
+      assert_equal 2, attempts.length
+      assert_equal condition, attempts.last.fetch('required_lookup_condition')
+      if retry_verdict.key?(:lookup_condition)
+        assert decision.allowed
+        assert_equal 'read', decision.prerequisite
+      else
+        refute decision.allowed
+        assert_equal :missing_prerequisite, decision.denial_reason
+      end
+    end
+  end
+
+  def test_persistently_missing_dependency_is_not_an_authorization_denial
+    Agent::ToolRegistry.register(name: 'generate_image', effect: :paid, description: 'image',
+                                 evidence_arguments: %w[prompt], handler: ->(*) { flunk 'unauthorized submission' })
+    calls = 0
+    FakeGptMaster.tool_decision = ->(*) do
+      calls += 1
+      JSON.generate(allow: true, source: nil, omit_flags: [], image_mode: 'edit')
+    end
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Измени цвет стены.', 'edit_source' => true }))
+    runner = build_runner(text: 'Отредактируй фото, перекрась стену.', user: @user,
+                          image: { data: 'test-photo', media_type: 'image/jpeg' })
+    assert_equal Agent::ToolAuthorization::INCOMPLETE_REPLY, runner.run
+    assert_equal 'authorization_incomplete', runner.last_turn_metrics[:status]
+    assert_equal 2, calls
+  end
+
+  def test_incomplete_variant_leaves_other_variants_eligible_and_clears_after_recovery
+    finished = []
+    Agent::ToolRegistry.register(name: 'generate_image', effect: :paid, description: 'image',
+                                 evidence_arguments: %w[prompt], handler: ->(args, _) do
+      finished << args.fetch('prompt')
+      Agent::ToolResult.action(status: 'queued', action: 'generate_image', task_id: 16 + finished.length,
+                               task_type: 'image_generate', phase: 'queued', delivery: 'pending',
+                               user_text: 'Иллюстрация в очереди.')
+    end)
+    red = 'сделай фон красным'
+    green = 'сделай фон зелёным'
+    corrected_red = "#{red}. Сохрани композицию."
+    FakeGptMaster.tool_decision = ->(call) do
+      prompt = call.dig('arguments', 'prompt')
+      decision = { allow: true, source: nil, omit_flags: [], image_mode: 'edit', multiple_instances: true,
+                   deliverables: [red, green], deliverable: prompt == green ? green : red }
+      decision[:prerequisite] = 'none' if prompt != red
+      decision.to_json
+    end
+
+    [false, true].each do |recover|
+      finished.clear
+      prompts = recover ? [red, green, corrected_red] : [red, green]
+      turns = prompts.map { |prompt| anthropic_tool_call('generate_image', { 'prompt' => prompt, 'edit_source' => true }) }
+      FakeGptMaster.enqueue(*turns, anthropic_text('Ответ по вариантам.'))
+      reply = build_runner(text: "Отредактируй фото: #{red}, #{green}.", user: @user,
+                           image: { data: 'test-photo', media_type: 'image/jpeg' }).run
+      if recover
+        assert_equal [green, corrected_red], finished
+        refute_includes reply, Agent::ToolAuthorization::INCOMPLETE_REPLY
+      else
+        assert_equal [green], finished
+        assert_includes reply, 'Задача #17 поставлена в очередь.'
+        assert_includes reply, Agent::ToolAuthorization::INCOMPLETE_REPLY
+      end
+    end
+  end
+
+  def test_fresh_wan_edit_recovers_incomplete_approval_and_never_uses_old_caption
+    require_relative '../lib/image_gen'
+    require_relative '../lib/task_runner'
+    require_relative '../lib/task_handlers/image_gen_handler'
+
+    requested_edit = 'отредактируй через wan - апскейл изображения, 4k, стены кислотного цвета, волосы как у хиппи, дух 70x'
+    renderer_prompt = 'Повысь разрешение изображения до 4K. Перекрась стены в кислотные цвета и сделай причёски в стиле хиппи 1970-х.'
+    old_caption = 'Добавь на снимок ковбоя с воздушным шаром.'
+    image = { data: Base64.strict_encode64('synthetic photo'), media_type: 'image/jpeg' }
+    history = [{ id: 45, role: 'bot', photo: true, msg: old_caption }].to_json
+    Message.create!(chat_id: 100, message_id: 45, role: 'bot', body: old_caption, attachment_photo_file_id: 'photo-45')
+    model_id = 'alibaba/wan-2.7/image-edit'
+    stub_settings!(auth: {}, image_gen: { 'models' => { 'wan-2.7' => { 'provider' => 'atlas', 'edit' => model_id } } })
+    Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'generate_image' }.to_h)
+    verdicts = [
+      { allow: true, source: 45, omit_flags: [], image_mode: 'edit' },
+      { allow: true, source: nil, omit_flags: [], image_mode: 'edit', prerequisite: 'none' }
+    ]
+    FakeGptMaster.tool_decision = ->(*) { verdicts.shift.to_json }
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', {
+      'prompt' => "#{renderer_prompt} #{old_caption}", 'edit_source' => true,
+      'model' => 'wan-2.7', 'source_message_ids' => [45]
+    }), anthropic_text('Редактирование поставлено в очередь.'))
+    reply = build_runner(text: requested_edit, user: @user, message_id: 46, reply_to_message_id: 45,
+                         photo_source_message_id: 45, image: image, context: history).run
+
+    assert_empty verdicts
+    assert_match(/Задача #\d+ поставлена в очередь/, reply)
+    task = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').sole
+    assert_includes reply, "##{task.id}"
+    assert_equal requested_edit, task.params_hash.fetch('request')
+    assert_equal [45], task.params_hash.fetch('input_images').map { |asset| asset.fetch('source_message_id') }
+    assert_equal 'wan-2.7', task.params_hash.fetch('model')
+
+    submissions = []
+    adapter = Object.new
+    adapter.define_singleton_method(:name) { 'atlas' }
+    adapter.define_singleton_method(:prompt_template) { |mode| ImageGen::PromptTemplates.for(mode) }
+    adapter.define_singleton_method(:synchronous?) { false }
+    adapter.define_singleton_method(:submit) { |**payload| submissions << payload; 'fake-wan-job' }
+    handler = ImageGenTaskHandler.new
+    compose = ->(_task, _params, template, assets) do
+      assert_includes template, requested_edit
+      refute_includes template, old_caption
+      assert_equal [image.fetch(:data)], assets.map { |asset| asset.fetch(:data) }
+      @original_gpt_master::CallOutcome.new(status: :ok, text: renderer_prompt)
+    end
+    ImageGen.stub(:adapter_for, adapter) do
+      handler.stub(:compose_image_prompt, compose) { assert_equal :pending, handler.call(task, nil) }
+    end
+    submitted = submissions.sole
+    assert_equal model_id, submitted.fetch(:model)
+    assert_equal 1, submitted.fetch(:input_images).size
+    assert_equal "#{requested_edit}\n#{renderer_prompt}", submitted.fetch(:prompt)
+    refute_includes submitted.fetch(:prompt), old_caption
+  end
+
   def test_conflicting_or_malformed_dependency_returns_a_denial
     proposal = { name: 'generate_image', check_dependency: true }
     allow = { allow: true, source: nil, omit_flags: [] }
@@ -2367,6 +2521,11 @@ class RunnerTest < BotTest
     assert_empty started
     assert_equal 'queued', runner.send(:execute_tool, 'generate_image', {'prompt' => 'Измени цвет фона.'})
     assert_equal [[[40], "Измени цвет фона.\nПопробуй ещё раз."]], started
+
+    runner = build_runner(text: 'Сделай по предыдущему описанию.', user: @user, reply_to_message_id: 42,
+                          photo_source_message_id: 42, image: { data: 'test-photo', media_type: 'image/jpeg' })
+    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', { 'edit_source' => true, 'prompt' => 'Измени цвет фона.' })
+    assert_equal [nil, "Измени цвет фона.\nСделай по предыдущему описанию."], started.last
   end
 
   def test_non_boolean_edit_flag_does_not_send_an_attachment_to_the_image_worker
