@@ -16,6 +16,8 @@ paths:
 
 Reference: `docs/architecture.md` § KnowledgeBase / § EmbeddingCache / § EmbeddingService.
 
+- In Hindsight fact search mode, live SQLite rows are loaded by ranked Hindsight IDs. Keep this read independent of the DeepSeek billing marker. A successful empty result is a search result. Only transport or response failures trigger the SQLite search fallback.
+
 ## Storage
 
 - **NEVER make a network call inside an ActiveRecord transaction.** Transactions on this stack are **DEFERRED** — the sqlite3 gem's default mode, and AR 7.2 passes none (`BEGIN IMMEDIATE` by default is a Rails 8 change). SQLite takes the write lock at the transaction's *first write* and holds it until COMMIT. With `busy_timeout` 5000, every other writer — including the listen loop saving each incoming message — fails after 5 s. `extract_and_store` embedded each fact inside its batch transaction for 24 days, holding the lock across embeds 2..N of every batch: 48 `BusyException`s, 27 unsaved chat messages, `bot.listen` frozen up to 10 s each time. Embed first, then open the transaction; `KnowledgeBase.add` takes `embedding:` for exactly this. The code reviewer had flagged it and a scripted "fix" silently failed to apply — the guard tests now assert `open_transactions == baseline` during every embed (stricter than the lock: no network anywhere inside a transaction) **and** include a negative control proving the detector sees a real transaction.

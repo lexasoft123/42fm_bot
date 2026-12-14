@@ -419,6 +419,23 @@ class GptChatExecuteTest < BotTest
     assert_equal '', Agent::Runner.last_kwargs[:knowledge]
   end
 
+  def test_hindsight_short_followup_search_uses_the_selected_quote_and_reply_author
+    c = command('бот А когда это было?', type: 'supergroup')
+    telegram_message = c.send(:message)
+    telegram_message.reply_to_message = OpenStruct.new(
+      message_id: 77, chat: OpenStruct.new(id: -100123), from: OpenStruct.new(id: 88, username: 'mirafm'),
+      text: 'Текст про разные эфиры. Первый ночной эфир на Маяке.'
+    )
+    telegram_message.quote = OpenStruct.new(text: 'Первый ночной эфир на Маяке.')
+    queries = []
+    c.define_singleton_method(:get_relevant_knowledge) { |query, hindsight_query:| queries << [query, hindsight_query]; '[]' }
+
+    HindsightMemory.stub(:fact_search?, true) { c.execute }
+
+    assert_equal [['А когда это было?', "А когда это было?\n@mirafm\nПервый ночной эфир на Маяке."]], queries
+    assert_equal 'А когда это было?', Agent::Runner.last_kwargs[:text]
+  end
+
   def test_selected_rich_quote_reaches_the_agent_when_plain_text_is_empty
     c = command('Что тут имеется в виду?')
     telegram_message = c.send(:message)

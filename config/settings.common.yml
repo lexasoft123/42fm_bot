@@ -251,6 +251,7 @@ horoscope:
 
 knowledge:
   hindsight_chat_id: null  # Optional enrolled chat for asynchronous recall and reflect
+  hindsight_fact_search: false  # Use native fact retrieval for the enrolled chat
   top_k: 3
   extract_every: 50
   # Also write the legacy JSON `embedding` column alongside the packed float32

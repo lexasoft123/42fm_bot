@@ -100,11 +100,18 @@ module Commands
                                   reply_to_message_id: message.message_id)
       end
       lookup = knowledge_query(text, reply_source) unless local_lookup
+      lookup_options = {}
+      if lookup == text && reply_source && HindsightMemory.fact_search?(chat_id) && text.split.size <= 12
+        who = reply_source['who']
+        author = who['username'].present? ? "@#{who['username']}" : who.values_at('first_name', 'last_name').compact.join(' ')
+        reference = reply_source.values_at('quote', 'msg').find(&:present?)
+        lookup_options[:hindsight_query] = [text, author.presence, reference&.slice(0, 240)].compact.join("\n")
+      end
 
       with_reply_progress(forum_chat: forum_chat, turn: turn) do |progress|
         runner = Agent::Runner.new(
           text: text, original_request_text: original, memory_question: text, context: history,
-          knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup) : ''),
+          knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup, **lookup_options) : ''),
           local_chat_lookup: !local_lookup.nil?,
           public_nickname_search: local_lookup&.public_search,
           radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,

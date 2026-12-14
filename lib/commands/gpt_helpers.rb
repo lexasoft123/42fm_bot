@@ -29,8 +29,8 @@ module Commands
       super(chat_id, thread_id: thread_id, forum_chat: forum_chat, through_message_id: message.message_id, include_reactions: true)
     end
 
-    def get_relevant_knowledge(query)
-      initial = super(query, chat_id)
+    def get_relevant_knowledge(query, **options)
+      initial = super(query, chat_id, **options)
       return initial unless defined?(HindsightMemory) && HindsightMemory.enabled?(chat_id)
 
       HindsightMemory.augment(query, chat_id, initial)

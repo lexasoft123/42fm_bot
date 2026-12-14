@@ -3,6 +3,7 @@ require 'numo/linalg'
 require 'logger'
 require 'set'
 require_relative 'embedding_cache'
+require_relative 'hindsight_memory'
 require_relative 'knowledge_base/cluster'
 require_relative 'knowledge_base/review'
 require_relative 'knowledge_base/batch_dedup'
@@ -51,7 +52,10 @@ class KnowledgeBase
       k
     end
 
-    def search(query, chat_id:, top_k: 3, offset: 0)
+    def search(query, chat_id:, top_k: 3, offset: 0, hindsight_query: query)
+      facts = HindsightMemory.search_facts(hindsight_query, chat_id: chat_id, top_k: top_k, offset: offset)
+      return facts if facts
+
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       query_vec = EmbeddingService.embed(query)
       return [] unless query_vec

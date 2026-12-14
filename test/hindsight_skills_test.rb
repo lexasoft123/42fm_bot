@@ -1,4 +1,6 @@
 require_relative 'test_helper'
+require_relative '../lib/chat_context'
+require_relative '../lib/embedding_service'
 require_relative '../lib/knowledge_base'
 require_relative '../lib/agent/tool_result'
 require_relative '../lib/task_runner'
@@ -6,6 +8,56 @@ require_relative '../lib/task_handlers/hindsight_memory_handler'
 require 'tmpdir'
 
 class HindsightSkillsTest < BotTest
+  def setup
+    super
+    Settings.define_singleton_method(:knowledge) { {} } unless Settings.respond_to?(:knowledge)
+    Settings.define_singleton_method(:_settings) { self } unless Settings.respond_to?(:_settings)
+  end
+
+  def test_native_facts_feed_context_and_search_without_embedding_and_preserve_rank
+    settings = { 'hindsight_chat_id' => 20, 'hindsight_fact_search' => true, 'top_k' => 2 }
+    rows = %w[Лада Мира].map { |name| Knowledge.create!(chat_id: 20, topic: 'Студия', content: "#{name} ведёт эфир.") }
+    refs = rows.reverse.map { |r| [r.id, Digest::SHA256.hexdigest(r.topic + "\0" + r.content)] }
+    context = Object.new.extend(ChatContext)
+    queries = []
+    reply = lambda do |_path, &exchange|
+      socket = StringIO.new
+      socket.define_singleton_method(:gets) do |_limit|
+        request = JSON.parse(string)
+        queries << request['question']
+        JSON.generate(status: 'ok', chat_id: 20, sources: refs) + "\n"
+      end
+      exchange.call(socket)
+    end
+    Settings.stub(:knowledge, settings) do
+      UNIXSocket.stub(:open, reply) do
+        EmbeddingService.stub(:embed, ->(*) { flunk 'Native fact lookups must not use the SQLite embedder' }) do
+          assert_equal rows.reverse.map(&:content), JSON.parse(context.get_relevant_knowledge('Кто ведёт эфир?', 20)).map { |f| f['fact'] }
+          assert_equal [rows.first], KnowledgeBase.search('эфир', chat_id: 20, offset: 1)
+          refs.clear
+          assert_empty KnowledgeBase.search('незнакомая тема', chat_id: 20)
+        end
+      end
+    end
+    assert_equal ['Кто ведёт эфир?', 'эфир', 'незнакомая тема'], queries
+  end
+
+  def test_native_facts_fall_back_on_socket_failure_and_stay_scoped
+    settings = { 'hindsight_chat_id' => 20, 'hindsight_fact_search' => true }
+    socket_opens = 0
+    embeds = []
+    Settings.stub(:knowledge, settings) do
+      UNIXSocket.stub(:open, ->(*) { socket_opens += 1; raise Errno::ENOENT }) do
+        EmbeddingService.stub(:embed, ->(query) { embeds << query; nil }) do
+          assert_empty KnowledgeBase.search('эфир', chat_id: 20, hindsight_query: "эфир\nЦитата участника")
+          assert_empty KnowledgeBase.search('спорт', chat_id: 21)
+        end
+      end
+    end
+    assert_equal 1, socket_opens
+    assert_equal %w[эфир спорт], embeds
+  end
+
   def test_compact_telegram_format_keeps_sources_and_utf16_offsets
     rendered = HindsightReply.telegram("# 🧠 Вывод\n**Лада** любит `рок`. " + 'Подробность. ' * 70 + "\n\nФакты чата: #81")
     assert rendered[:text].start_with?("🧠 Вывод\nЛада любит рок.")

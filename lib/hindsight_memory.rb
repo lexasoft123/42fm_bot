@@ -1,6 +1,7 @@
 require 'socket'
 require 'digest'
 require 'securerandom'
+require 'timeout'
 
 module HindsightMemory
   TOOLS = %w[hindsight_recall hindsight_reflect].freeze
@@ -17,10 +18,46 @@ module HindsightMemory
     configured_chat?(chat) && File.directory?(DIRECTORY)
   end
 
+  FACT_SEARCH_SECONDS = 2.5
+
+  def self.fact_search?(chat)
+    configured_chat?(chat) && Settings.respond_to?(:knowledge) && Settings.knowledge&.fetch('hindsight_fact_search', false) == true
+  end
+
+  # A valid empty result is distinct from an unavailable bank.
+  def self.search_facts(query, chat_id:, top_k:, offset: 0)
+    return unless fact_search?(chat_id)
+    return [] if query.to_s.strip.empty?
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    request = { mode: 'facts', chat_id: chat_id, question: query.to_s.strip[0, 1200],
+                expires: Time.now.to_f + FACT_SEARCH_SECONDS }
+    line = Timeout.timeout(FACT_SEARCH_SECONDS) do
+      UNIXSocket.open(File.join(DIRECTORY, 'recall.sock')) do |socket|
+        socket.puts(JSON.generate(request))
+        socket.gets(32_769)
+      end
+    end
+    raise IOError unless line&.end_with?("\n") && line.bytesize <= 32_768
+
+    response = JSON.parse(line)
+    refs = response['sources'] if response.is_a?(Hash) && response['chat_id'] == chat_id && response['status'] == 'ok'
+    facts = refs == [] ? [] : live_source_rows(chat_id, refs)
+    raise IOError unless facts
+
+    matches = facts.drop(offset).first(top_k)
+    elapsed = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
+    LOGGER.info "[chat=#{chat_id}] hindsight_facts: matches=#{matches.size} total_ms=#{elapsed}" if defined?(LOGGER)
+    matches
+  rescue SystemCallError, IOError, Timeout::Error, JSON::ParserError
+    LOGGER.warn "[chat=#{chat_id}] hindsight_facts: unavailable, using SQLite" if defined?(LOGGER)
+    nil
+  end
+
   # Suppress new paid lookups briefly after a verified billing rejection.
   # Keep enabled? separate so already completed answers can still be delivered.
   def self.available_for_lookup?(chat, now: Time.now)
-    return false unless enabled?(chat)
+    return false if fact_search?(chat) || !enabled?(chat)
     return false if File.exist?(File.join(DIRECTORY, ".pause-lookup-#{chat}"))
 
     age = now - File.mtime(File.join(DIRECTORY, ".provider-402-#{chat}"))

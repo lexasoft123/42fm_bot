@@ -145,6 +145,7 @@ module Agent
       @pages_attempted = Set.new
       @parallel_evidence = {}
       @inline_recall_results = []
+      @fact_lookup_refs = {}
       @search_result_urls = []
       @search_queries_by_url = {}
       @opened_search_pages = {}
@@ -353,6 +354,7 @@ module Agent
         exclusions |= %w[google_search fetch_page] if personal_event_context?
         if local_search_only?
           local_tools = ['load_messages']
+          local_tools << 'knowledge_search' if local_fact_search?
           local_tools.concat(%w[view_image generate_image]) if @history_photo_request
           local_tools << 'generate_video' if @history_video_request
           local_tools << 'google_search' if public_nickname_web?
@@ -662,6 +664,9 @@ module Agent
         if @user_initiated && Settings.chat_gpt&.fetch('parallel_reads', true) &&
            tool_calls.any? { |call| call[:name] == 'hindsight_recall' } &&
            tool_calls.any? { |call| call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text' }
+          @compound_recall = true
+        end
+        if HindsightMemory.fact_search?(@chat_id) && tool_calls.any? { |call| call[:name] == 'knowledge_search' }
           @compound_recall = true
         end
         @batch_read_kinds.clear
@@ -1170,7 +1175,9 @@ module Agent
           content += "\nВыбирай ранее присланный ролик из истории этой темы. Если его нет в контексте, вызови load_messages с videos_only=true от сообщения ##{@message_id}. Для нового ролика с найденным видеореференсом передай соответствующий ID в generate_video."
         end
       end
-      if @user_initiated && @tools_enabled && Settings.chat_gpt&.fetch('parallel_reads', true) &&
+      if @user_initiated && @tools_enabled && HindsightMemory.fact_search?(@chat_id)
+        content += "\n[Используй относящиеся к вопросу факты чата из контекста. Если деталей не хватает, вызови knowledge_search. Составь конкретный запрос по смыслу текущего вопроса, с нужными именами, никами, датами или событиями из истории темы. Для запроса об авторе реплики используй его имя или @ник. Если требуется и поиск по памяти, и независимый поиск в интернете, запрашивай их в одном ходе. Сведения из чата не передавай в веб-поиск.]"
+      elsif @user_initiated && @tools_enabled && Settings.chat_gpt&.fetch('parallel_reads', true) &&
          !local_search_only? && HindsightMemory.inline_available?(@chat_id)
         content += "\n[Для ответа по памяти с проверкой источников доступен hindsight_recall. Если одна часть вопроса о прошлом чата, а другая о независимом публичном источнике, предпочитай hindsight_recall и текстовый google_search в одном ходе: результаты обоих придут сюда. knowledge_search подходит для просмотра отдельных строк базы. В публичный поиск передавай только публичный предмет запроса.]"
       end
@@ -1201,7 +1208,7 @@ module Agent
         if proof_reply&.fetch('quote', nil).present?
           content += "\n[Пользователь выделил цитату в сообщении-источнике. Поле quote уже есть в истории. Само выделение не подтверждает авторство.]"
         end
-      elsif @tools_enabled && @user_initiated && !@knowledge.to_s.empty? &&
+      elsif @tools_enabled && @user_initiated && !@knowledge.to_s.empty? && !HindsightMemory.fact_search?(@chat_id) &&
             !@excluded_tools.include?('hindsight_recall') && HindsightMemory.clauses(@text) &&
             HindsightMemory.available_for_lookup?(@chat_id)
         content += "\n\n[Если вопрос о памяти чата, проверь обе части отдельно. Для каждой найди запись, которая прямо указывает нужное действие, предмет или слова нужного участника. Общее имя или тема в нескольких записях этого не подтверждают. Когда обе части подтверждены, ответь сразу. Если для какой-то части такой записи нет, поищи недостающее в памяти чата перед итоговым ответом (hindsight_recall или knowledge_search). Если поиск не помог, дай подтверждённую часть и кратко укажи, что осталось неизвестным.]"
@@ -1223,6 +1230,7 @@ module Agent
     end
 
     def unchecked_memory_gap?(draft, sqlite_evidence = [])
+      return false if HindsightMemory.fact_search?(@chat_id)
       return false unless @tools_enabled && @user_initiated && (!@knowledge.to_s.empty? || sqlite_evidence.any?)
       return false if @local_chat_lookup || @photo_source_present || @audio
       return false unless @text.to_s.include?('?')
@@ -1333,6 +1341,11 @@ module Agent
           return false unless ToolRegistry.find(call[:name]) && call[:input].is_a?(Hash) && HindsightMemory.available_for_lookup?(@chat_id)
           next ['hindsight_recall', @chat_id]
         end
+        if call[:name] == 'knowledge_search' && HindsightMemory.fact_search?(@chat_id)
+          return false unless ToolRegistry.find(call[:name]) && call[:input].is_a?(Hash) && call[:input]['query'].present?
+
+          next ['knowledge_search', call[:input].values_at('query', 'count', 'offset')]
+        end
         key = ToolRegistry.find(call[:name])&.parallel_key
         return false unless key && call[:input].is_a?(Hash) && (subject = key.call(call[:input]))
         [call[:name], subject]
@@ -1360,6 +1373,12 @@ module Agent
             end
             recall_requests[call[:id]] = request
             handler = ->(*) { HindsightMemory.inline_read(request) }
+          elsif tool.name == 'knowledge_search'
+            handler = ->(query, read_context) do
+              ActiveRecord::Base.connection_pool.with_connection do
+                tool.handler.call(query, chat_id: context[:chat_id], record_fact_search: read_context[:record_fact_search])
+              end
+            end
           end
           jobs << ParallelReads::Job.new(call[:id], tool.name, args, handler)
           nil
@@ -1384,7 +1403,12 @@ module Agent
         text = result.text
         @inline_recall_reply = text if job.name == 'hindsight_recall'
         @parallel_evidence[[job.name, job.args]] = result
-        @read_dependencies.record(:read, "#{job.name} #{job.args.to_json}", text) if %w[weather hindsight_recall].include?(job.name) && !result.failed
+        if %w[weather hindsight_recall knowledge_search].include?(job.name) && !result.failed
+          @read_dependencies.record(:read, "#{job.name} #{job.args.to_json}", text)
+        end
+        if job.name == 'knowledge_search' && !result.failed && result.evidence
+          @fact_lookup_refs["#{job.name} #{job.args.to_json}"] = result.evidence
+        end
         @batch_read_kinds.add(%w[google_search fetch_page].include?(job.name) ? :web : :read)
         if job.name == 'google_search'
           record_search_discovery(*result.evidence) if result.evidence
@@ -1431,6 +1455,7 @@ module Agent
                              message: 'tools are disabled for this turn')
       end
       return @video_receipt if name == 'generate_video' && @video_receipt
+      return 'Ищи факты чата через knowledge_search.' if HindsightMemory::TOOLS.include?(name) && HindsightMemory.fact_search?(@chat_id)
 
       if name == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && @statistic_search_this_iteration
         return DEFERRED_STATISTIC_SEARCH
@@ -1467,7 +1492,8 @@ module Agent
       input = { 'query' => @public_nickname_search.fetch(:query), 'media_type' => 'text' } if public_lookup
       history_image_tool = @history_photo_request && %w[view_image generate_image].include?(name)
       history_video_tool = @history_video_request && name == 'generate_video'
-      if local_search_only? && name != 'load_messages' && !history_image_tool && !history_video_tool && !public_lookup
+      fact_lookup = name == 'knowledge_search' && local_fact_search?
+      if local_search_only? && name != 'load_messages' && !history_image_tool && !history_video_tool && !public_lookup && !fact_lookup
         return 'Проверяй переписку по сообщениям этого чата. Внешний поиск для этой проверки не нужен.'
       end
       if name == 'google_search' && local_photo_lookup? && input.is_a?(Hash) && %w[photo reference gif].include?(input['media_type'])
@@ -1738,6 +1764,10 @@ module Agent
         return ReadDependencies::RETRY if cited_recalls.any? { |request, raw, original, _| HindsightMemory.render(request, raw) != original }
 
         fact_refs = cited_recalls.flat_map { |_, raw, _, _| raw.fetch('sources') }.uniq
+        found_refs = @fact_lookup_refs.values_at(*cited_sources).compact.flatten(1).uniq
+        return ReadDependencies::RETRY if found_refs.any? && !HindsightMemory.live_source_rows(@chat_id, found_refs)
+
+        fact_refs = (fact_refs + found_refs).uniq
         effective_ctx = effective_ctx.merge(verified_sources: citations, verified_kind: prerequisite,
                                             verified_request: dependency.fetch(:request), verified_fact_refs: fact_refs.presence)
         @pending_prerequisites.delete(scope)
@@ -1798,6 +1828,9 @@ module Agent
       return yield(tool, input, effective_ctx, decision) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
       @batch_history_photo_lookup = true if name == 'load_messages' && input['photos_only'] == true
+      if name == 'knowledge_search' && HindsightMemory.fact_search?(@chat_id)
+        effective_ctx = effective_ctx.merge(record_fact_search: ->(refs) { @fact_lookup_refs["#{name} #{input.to_json}"] = refs })
+      end
       @batch_history_video_lookup = true if name == 'load_messages' && input['videos_only'] == true
       if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
         @batch_read_kinds.add(:web)
@@ -1953,6 +1986,8 @@ module Agent
           unverified_search_reply
         elsif name == 'hindsight_recall'
           result.failed ? 'В памяти нет подтверждённого ответа.' : result.text
+        elsif name == 'knowledge_search'
+          result.failed ? 'Не удалось получить факты чата.' : result.text
         else
           url = args.fetch('url')
           if @search_queries_by_url.key?(url) && !referenced_urls.include?(url)
@@ -2079,6 +2114,11 @@ module Agent
       request = @text.to_s.gsub(/«[^»]*»|“[^”]*”|"[^"]*"/, ' ')
       (quote_request?(request) || attribution_request?(request)) &&
         request.match?(ChatContext::LocalLookup::MEMORY_SOURCE)
+    end
+
+    def local_fact_search?
+      @local_chat_lookup && HindsightMemory.fact_search?(@chat_id) &&
+        !private_proof_followup? && !quote_request?(@text) && !attribution_request?(@text)
     end
 
     def proof_followup?

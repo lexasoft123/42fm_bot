@@ -1223,6 +1223,57 @@ class RunnerTest < BotTest
     FileUtils.remove_entry(directory)
   end
 
+  def test_native_facts_and_web_handle_an_empty_lookup_with_a_failed_public_read
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
+    queries = []
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'chat facts', effect: :read,
+                                 handler: ->(_, ctx) { assert_equal 100, ctx[:chat_id]; 'Ничего не найдено' })
+    Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
+                                 parallel_key: ->(args) { args['query'] }, handler: ->(args, _) {
+      queries << args['query']
+      'Веб-поиск сейчас недоступен.'
+    })
+    FakeGptMaster.tool_decision = ->(proposal) {
+      assert_equal true, proposal['public_query_required']
+      { allow: true, source: nil, omit_flags: [], public_query: 'public festival' }
+    }
+    calls = [{ id: 'm', name: 'knowledge_search', input: { 'query' => 'private mascot' } },
+             { id: 'w', name: 'google_search', input: { 'query' => 'private mascot public festival', 'media_type' => 'text' } }]
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text('Nothing found.'))
+    runner = build_runner(text: 'Which mascot did we choose, and where is the public festival?', user: @user)
+    assert_includes runner.run, 'Ничего не найдено'
+    assert_equal ['public festival'], queries
+    assert_empty BackgroundTask.where(chat_id: 100)
+  end
+
+  def test_cited_native_facts_are_rechecked_before_a_dependent_action
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
+    fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Amber Badger')
+    ref = [fact.id, Digest::SHA256.hexdigest("name\0Amber Badger")]
+    Agent::ToolRegistry.register(name: 'knowledge_search', effect: :read, description: 'facts', handler: ->(_, ctx) {
+      ctx.fetch(:record_fact_search).call([ref])
+      fact.content
+    })
+    invoked = []
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', evidence_arguments: %w[text],
+                                 parameters: { 'text' => { type: 'string' } },
+                                 handler: ->(_, ctx) { invoked << ctx[:verified_fact_refs]; 'published' })
+    runner = build_runner(text: 'Find our mascot and publish its name', user: @user)
+    query = { 'query' => 'mascot' }
+    assert_equal fact.content, runner.send(:execute_tool, 'knowledge_search', query)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
+    citation = JSON.generate(ready: true, citations: [{ source: "knowledge_search #{query.to_json}", quote: fact.content }])
+    args = { 'text' => fact.content }
+    fact.update!(deleted_at: Time.now)
+    FakeGptMaster.enqueue(citation)
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
+    assert_empty invoked
+    fact.update!(deleted_at: nil)
+    FakeGptMaster.enqueue(citation)
+    runner.send(:execute_tool, 'publish_brief', args)
+    assert_equal [[ref]], invoked
+  end
+
   def test_public_query_after_parallel_memory_and_weather_cannot_export_a_recalled_name
     Settings._settings.knowledge = { 'hindsight_chat_id' => 100 }
     Agent::ToolRegistry.register(name: 'hindsight_recall', effect: :paid, description: 'memory', handler: ->(*) { flunk 'async' })

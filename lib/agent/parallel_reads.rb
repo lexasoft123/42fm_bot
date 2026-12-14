@@ -14,7 +14,8 @@ module Agent
     Job = Data.define(:id, :name, :args, :handler) do
       def perform(deadline)
         evidence = nil
-        context = { record_text_search: ->(query, rows) { evidence = [query, rows] }, record_page: ->(url, text) { evidence = [url, text] } }.freeze
+        context = { record_text_search: ->(query, rows) { evidence = [query, rows] }, record_page: ->(url, text) { evidence = [url, text] },
+                    record_fact_search: ->(refs) { evidence = refs } }.freeze
         remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
         remaining = [remaining, BATCH_SECONDS].min unless name == 'hindsight_recall'
         raise Timeout::Error, 'read deadline exceeded' unless remaining.positive?

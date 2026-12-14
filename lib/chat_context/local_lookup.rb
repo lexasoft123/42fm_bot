@@ -47,7 +47,11 @@ module ChatContext
 
       explicit_memory = memory_only || chat_referent
       subject = subjects.first.to_s.sub(/\A#{CHAT_POSSESSIVE}/i, '')
-      return (Result.new([], false, nil) if explicit_memory) unless subject.match?(/\A#{NICKNAME}\z/)
+      unless subject.match?(/\A#{NICKNAME}\z/)
+        return unless explicit_memory
+        rows = HindsightMemory.fact_search?(chat_id) ? KnowledgeBase.search(subject, chat_id: chat_id, top_k: FACT_LIMIT) : []
+        return Result.new(rows.map { |row| { topic: row.topic, fact: row.content } }, false, nil)
+      end
 
       stem = subject.downcase
       if stem.match?(/\A[а-яё]+\z/)
@@ -57,7 +61,12 @@ module ChatContext
       token = /(?<![[:alnum:]_])(?:#{Regexp.escape(subject)}|#{Regexp.escape(stem)}(?:#{CYRILLIC_ENDING.source})?)(?![[:alnum:]_])/i
       return unless explicit_memory || recent_mention?(history, token, message_id)
 
-      matching = matching_facts(chat_id, stem, token)
+      ranked = HindsightMemory.search_facts(subject, chat_id: chat_id, top_k: MATCH_LIMIT)
+      matching = if ranked
+        ranked.filter_map { |row| [row.topic, row.content] if row.topic.match?(token) || row.content.match?(token) }
+      else
+        matching_facts(chat_id, stem, token)
+      end
       alias_match = /#{ALIAS_LABEL}\s*[:=—–-]?\s*['"«“]?#{token}/i
       aliases, related = matching.partition do |topic, fact|
         [topic, fact].any? { |text| text.to_s.match?(alias_match) }

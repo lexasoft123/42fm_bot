@@ -15,6 +15,18 @@ import skills
 
 
 class RecallShortlistTest(unittest.TestCase):
+    def test_native_facts_use_only_hindsight_retrieval_and_live_ranked_references(self):
+        api = Mock()
+        items = [{"document_id": "fact-4"}, {"document_id": "fact-6"}, {"document_id": "fact-4"}]
+        api.request.return_value = {"results": items}
+        with patch.object(skills, "source", side_effect=[[4, "hash"], None, [4, "hash"]]) as source, \
+                patch.object(skills.grounded_recall, "answer", side_effect=AssertionError("No inference")):
+            result = skills.fact_search(Mock(), api, 20, "test-bank", "Ночной эфир Мира FM")
+        self.assertEqual({"status": "ok", "chat_id": 20, "sources": [[4, "hash"]]}, result)
+        self.assertEqual([20, 20, 20], [call.args[1] for call in source.call_args_list])
+        self.assertEqual(("POST", "test-bank/memories/recall"), api.request.call_args.args[:2])
+        self.assertEqual("Ночной эфир Мира FM", api.request.call_args.args[2]["query"])
+
     def test_inline_worker_enrollment_deadline_and_recovery(self):
         def fixture_lookup(db, api, chat, bank, request):
             if request["question"] == "slow":

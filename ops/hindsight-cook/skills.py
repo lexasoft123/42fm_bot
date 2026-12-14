@@ -534,7 +534,8 @@ class InlineRecall(socketserver.StreamRequestHandler):
         chat = self.server.chat
         try:
             request = json.loads(self.rfile.readline(16385))
-            if request.get("chat_id") != chat or request.get("mode") != "recall":
+            mode = request.get("mode")
+            if request.get("chat_id") != chat or mode not in ("recall", "facts"):
                 raise ValueError("Invalid enrollment or mode")
             remaining = min(60, request.get("expires", 0) - time.time())
             if not math.isfinite(remaining) or remaining <= 0:
@@ -542,7 +543,11 @@ class InlineRecall(socketserver.StreamRequestHandler):
             signal.setitimer(signal.ITIMER_REAL, remaining)
             with closing(sqlite3.connect("file:/source/bot.db?mode=ro", uri=True, timeout=3)) as db:
                 db.row_factory = sqlite3.Row
-                result = lookup(db, API(8888), chat, self.server.bank, request)
+                api = API(8888)
+                if mode == "facts":
+                    result = fact_search(db, api, chat, self.server.bank, request.get("question"))
+                else:
+                    result = lookup(db, api, chat, self.server.bank, request)
         except grounded_recall.ProviderBalanceError:
             (EXCHANGE / f".provider-402-{chat}").touch()
             result = {"status": "unavailable", "chat_id": chat}
@@ -554,6 +559,19 @@ class InlineRecall(socketserver.StreamRequestHandler):
             self.wfile.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
         except OSError:
             pass
+
+
+def fact_search(db, api, chat, name, question):
+    if not isinstance(question, str) or not question.strip() or len(question) > 1200:
+        raise ValueError("Invalid fact search query")
+    items = api.request("POST", name+"/memories/recall", {"query": question, "types": ["world"],
+                        "budget": "low", "max_tokens": 3200})["results"]
+    refs = {}
+    for item in items:
+        ref = source(db, chat, item)
+        if ref:
+            refs[ref[0]] = ref
+    return {"status": "ok", "chat_id": chat, "sources": list(refs.values())[:64]}
 
 
 def serve_inline(chat, name, path):

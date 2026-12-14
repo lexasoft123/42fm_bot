@@ -1,3 +1,5 @@
+require_relative 'hindsight_memory'
+
 module ChatContext
   PROOF_FOLLOWUP = /\A\s*(?:пруфани|поищи источники|дай (?:пруфы|источники|ссылки)|подтверди это|погугли|загугли|иди гугли|prove it|find sources|check the sources)[.!?\s]*\z/i
   EXPLICIT_SOURCE_REQUEST = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:перескажи|суммируй|кратко\s+объясни|объясни|summarize|explain)(?:\s+(?:следующее|этот текст|этот документ|this(?:\s+text)?))?\s*[:\n]\s*\S/i
@@ -48,11 +50,13 @@ module ChatContext
     ''
   end
 
-  def get_relevant_knowledge(query, chat_id)
+  def get_relevant_knowledge(query, chat_id, hindsight_query: nil)
     return '' unless Settings._settings.respond_to?(:knowledge) && Settings.knowledge
-    return '' unless Settings.chat_gpt.dig('settings', 'embedder')
+    return '' unless HindsightMemory.fact_search?(chat_id) || Settings.chat_gpt.dig('settings', 'embedder')
     top_k = Settings.knowledge['top_k']
-    facts = KnowledgeBase.search(query, chat_id: chat_id, top_k: top_k)
+    options = { chat_id: chat_id, top_k: top_k }
+    options[:hindsight_query] = hindsight_query if hindsight_query
+    facts = KnowledgeBase.search(query, **options)
     return '' if facts.empty?
     facts.map { |k| { topic: k.topic, fact: k.content } }.to_json
   rescue => e
