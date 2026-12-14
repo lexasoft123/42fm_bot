@@ -704,6 +704,8 @@ The shared image prompt composer distinguishes a local edit from a redraw. Local
 
 The worker submits one five-second 720p MP4. It downloads Telegram sources internally and polls the Atlas prediction after submission. Wan receives uploaded stills and clips as temporary URLs, with typed references in reference mode. Seedance receives stills as Base64 and uploaded clips as URLs. Input clips can be up to 20 MB. It checkpoints an in-flight submit before the paid call and saves the delivery receipt before writing chat history. Telegram receives the generated MP4 through `sendVideo`. The bot can use that delivered video as a reference later. Deployments opt in with `video_gen.enabled: true` and use `image_gen.providers.atlas` credentials. [Atlas video API](https://www.atlascloud.ai/models/alibaba/wan-3.0/reference-to-video) · [Atlas uploads](https://www.atlascloud.ai/docs/en/upload-files)
 
+For several requested videos, the agent proposes one call per variant in the same tool batch. Authorization identifies each output by a unique span in the request or the explicitly adopted earlier brief. The queue key uses that span and the Telegram request ID, so a replay of one variant returns its own receipt. A legacy single-video request retains its message-only key. The chat limit applies to each new job. If the agent cannot produce a valid final reply, the bot reports receipts from this turn and the number of requested clips left unstarted.
+
 ### TtsService — `lib/tts_service.rb`
 Facade over Polly. `TtsService.speak(text, voice:, speed:, minus:, track_id:)` generates OGG and returns the public URL.
 

@@ -163,6 +163,8 @@ module Agent
       @action_deliverables = {}
       @pending_prerequisites = {}
       @dependent_action_receipts = {}
+      @video_results = {}
+      @video_output_labels = {}
       @loaded_quote_rows = []
       @search_fallback_links = []
       @weather_city_coverage = Hash.new { |hash, key| hash[key] = [] }
@@ -450,7 +452,14 @@ module Agent
               append_user_nudge(messages, @video_mode_retry)
               next
             end
+            summary = video_action_summary
+            return "#{summary}\nНе удалось согласовать режим для оставшегося видео." if summary
+
             return 'Не удалось согласовать режим видео. Задача не запущена.'
+          end
+          if i < MAX_ITERATIONS - 1 && (remaining_videos = video_batch_nudge)
+            append_user_nudge(messages, remaining_videos)
+            next
           end
           return deterministic_status_fallback if text.to_s.strip.empty? && deterministic_status_fallback
           if text.to_s.strip.empty? && (acknowledgement = deterministic_action_fallback)
@@ -1810,6 +1819,18 @@ module Agent
       end
       @text_search_queries << query if query
       multiple_outputs = scope.length > 1 || decision.multiple_instances
+      if name == 'generate_video' && scope.length > 1
+        _, origin, span = scope
+        effective_ctx = effective_ctx.merge(video_output: [origin || 0, span.begin, span.end])
+        @video_batch_only = !decision.video_text_deliverable && @video_batch_only != false
+        @action_deliverables.fetch(name).each do |location|
+          source_id, range = location
+          next if source_id && source_id != decision.source&.fetch('id')
+
+          text = source_id ? decision.source.fetch('msg') : @text
+          @video_output_labels[location] ||= text[range].to_s.squish.truncate(80)
+        end
+      end
       if name == 'compose_song' && @user_initiated
         revision = SongRevision.lookup(@tool_ctx, @text)
         source = decision.source
@@ -1873,8 +1894,14 @@ module Agent
         @unavailable_view = true if !result.is_a?(Agent::ToolResult) || !result.image?
       end
       materialized = materialize_result(result)
-      if name == 'generate_video' && result.is_a?(Agent::ToolResult) && result.task_id && %w[queued sent].include?(result.action_status)
-        @video_receipt = materialized
+      if name == 'generate_video' && result.is_a?(Agent::ToolResult) && result.action?
+        @video_results[scope] = result
+        if !multiple_outputs && result.task_id && %w[queued sent].include?(result.action_status)
+          @video_receipt = materialized
+        end
+      end
+      if !%w[generate_video task_status].include?(name) && result.is_a?(Agent::ToolResult) && result.action?
+        @video_batch_only = false
       end
       if (scope.length > 1 || citations.present?) && result.is_a?(Agent::ToolResult) && result.action? && %w[queued sent].include?(result.action_status)
         @dependent_action_receipts[scope] = materialized
@@ -1927,9 +1954,17 @@ module Agent
       end
       outputs = @action_deliverables[name]
       return [name] unless outputs
-      return unless outputs.include?(decision.deliverable)
+      selected = decision.deliverable
+      if name == 'generate_video' && selected && !outputs.include?(selected)
+        origin, range = selected
+        matching = outputs.select { |id, known| origin == id && known.overlap?(range) }
+        return unless matching.one? && (matching.first.last.cover?(range) || range.cover?(matching.first.last))
 
-      [name, *decision.deliverable]
+        selected = matching.first
+      end
+      return unless outputs.include?(selected)
+
+      [name, *selected]
     end
 
     def dependency_instruction(decision, scope)
@@ -2313,6 +2348,11 @@ module Agent
     # real user turn one bounded rewrite attempt, but never execute tool calls
     # from that attempt. Synthetic agent_event/cron turns stay silent.
     def finalize_output(text, messages:, system_prompt:, tools:, iteration:, raw: nil, correction_allowed: true)
+      if @video_batch_only && (summary = video_action_summary)
+        return summary + "\n#{unverified_fact_notice}" if factual_search_required? && !search_evidence_complete?
+        return summary
+      end
+
       if statistic_answer_ready?
         text = formatted_statistic(text) || unverified_search_reply
       end
@@ -2566,7 +2606,7 @@ module Agent
     def deterministic_action_fallback(include_unverified: true)
       if @last_action_tool == 'generate_image' && @last_action_payload&.fetch(:status, nil) == 'failed' &&
          !factual_search_required?
-        return @last_action_payload.fetch(:message)
+        return [video_action_summary, @last_action_payload.fetch(:message)].compact.join("\n")
       end
       acknowledgement = trusted_simple_acknowledgement
       if !acknowledgement && @last_action_tool.to_s != 'task_status' && @last_action_payload.is_a?(Hash)
@@ -2576,9 +2616,51 @@ module Agent
           acknowledgement = append_trusted_task_ids(acknowledgement) if acknowledgement
         end
       end
+      if (video_summary = video_action_summary)
+        acknowledgement = [video_summary, (acknowledgement unless @last_action_tool == 'generate_video')].compact.join("\n")
+      end
       return unless acknowledgement
       acknowledgement = sanitize_telegram_identity_links(acknowledgement)
       include_unverified && factual_search_required? && !search_evidence_complete? ? "#{acknowledgement}\n#{unverified_fact_notice}" : acknowledgement
+    end
+
+    def video_action_summary
+      accepted = @video_results.select { |_, result| result.task_id && %w[queued sent].include?(result.action_status) }
+      return if accepted.empty?
+
+      outputs = @action_deliverables['generate_video'] || []
+      total = outputs.presence&.size || 1
+      receipts = accepted.values.map(&:display_text)
+      missing = total - accepted.size
+      if missing.positive?
+        receipts << "Поставлено видеозадач: #{accepted.size} из #{total}. Остальные не запущены."
+        started = accepted.keys.map { |scope| scope.drop(1) }
+        started_labels = started.filter_map { |location| @video_output_labels[location].presence }
+        receipts << "Приняты — #{started_labels.join(', ')}." if started_labels.size == accepted.size
+        unstarted = outputs - started
+        labels = unstarted.filter_map { |location| @video_output_labels[location].presence }
+        receipts << "Без запуска — #{labels.join(', ')}." if labels.size == missing
+        failures = @video_results.values.filter_map { |result| result.display_text || result.user_text if result.action_status == 'failed' }
+        failures << VideoGen::Tool.rate_limit_reply(@chat_id, role: @user.role) if failures.empty? &&
+          RateLimiter.exceeded?(@chat_id, 'video', role: @user.role)
+        receipts.concat(failures)
+      end
+      sanitize_telegram_identity_links(receipts.compact.uniq.join("\n"))
+    end
+
+    def video_batch_nudge
+      return if @video_batch_nudged || @video_output_labels.empty? || @video_results.empty? || @timed_out_tools.include?('generate_video') ||
+                @denied_tools.include?('generate_video')
+      return if RateLimiter.exceeded?(@chat_id, 'video', role: @user.role)
+
+      pending = @video_output_labels.filter_map do |location, label|
+        label if !@video_results.key?(['generate_video', *location]) && label.present?
+      end
+      return if pending.empty?
+
+      @video_batch_nudged = true
+      "Ещё не запущены запрошенные варианты: #{pending.join(' | ')}. " \
+        'Вызови generate_video отдельно для каждого из них в одном ходе, сохранив исходники. Не повторяй ранее созданные задачи.'
     end
 
     def deterministic_status_fallback
@@ -3568,6 +3650,10 @@ module Agent
         @latest_evidence_batch.select { |record| record[:task_id] }
       end
       candidates = candidates.select { |record| task_type_matches?(record[:task_type], claim[:task_type]) } if claim[:task_type]
+      if @video_results.any? && !task_status_request_args
+        ids = @video_results.values.filter_map(&:task_id)
+        candidates = candidates.reject { |record| record[:task_type] == 'video_generate' && !ids.include?(record[:task_id]) }
+      end
       candidates.uniq { |record| record[:identity] }.one? ? candidates.first : nil
     end
 
@@ -3607,6 +3693,10 @@ module Agent
       claims = operational_claims(text)
       matched = claims.filter_map { |claim| evidence_for_claim(claim) }
       records = claims.empty? || matched.empty? ? @latest_evidence_batch : matched
+      if @video_results.any? && !task_status_request_args
+        ids = @video_results.values.filter_map(&:task_id)
+        records = records.reject { |record| record[:task_type] == 'video_generate' && !ids.include?(record[:task_id]) }
+      end
       ids = records.filter_map { |record| record[:task_id] }.uniq
       ids -= @shared_job_status.jobs.pluck(:id) if @shared_job_status
       return text if ids.empty?

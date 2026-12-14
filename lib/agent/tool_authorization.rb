@@ -89,6 +89,7 @@ module Agent
       query. Do not set it if the user restricts reading or requests a particular page or publication.
       For an ordinary action with check_dependency=true include "prerequisite":"none" explicitly.
       For generate_video, authorize only a request to create a new video. Return video_mode as "text" for a scene described in text alone, "image" for animating one exact still as the first frame, or "reference" when the desired clip uses images for appearance or a video as a reference. Decide from the user's instruction and linked media, independently of the proposed mode. Never allow a required visual reference to become text-only. Ordinary media references require no factual prerequisite. If the user also requires research for the content, classify that dependency separately.
+      For multiple videos, classify the entire user request even though each proposed call describes just one video. If the user asks to generate all or each of the proposed variants, adopt the linked list as source and set multiple_instances=true and single_result=false. Quote every requested variant's unique title or identifying phrase in deliverables and the title or phrase corresponding to this particular prompt in deliverable. Set video_text_deliverable=true only for a separately requested text answer, such as an analysis or explanation. A video receipt is not a text deliverable.
       When the user requests a video but the proposed mode is wrong, deny only the proposal and return the correct video_mode so the agent can revise it.
       For an allowed generate_video call, return video_model as "seedance-2.5-flash" only if the user explicitly requests Seedance for this output. Otherwise return "wan-3.0". A proposed model or a reference video's caption is not a request for that model. If the user requires an unsupported model, deny the proposal. The runtime applies your choice.
       Example for a fresh edit of a supplied photo:
@@ -112,8 +113,8 @@ module Agent
     RETRY_VIDEO = 'The allow response omitted a valid video_mode or video_model. Return the complete verdict, including any required prerequisite, with the mode and supported model independently chosen from the user’s request.'.freeze
     VIDEO_MODES = %w[text image reference].freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition, :image_reference_required, :image_show_results, :video_mode, :video_model)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil, false, false, nil, nil)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition, :image_reference_required, :image_show_results, :video_mode, :video_model, :video_text_deliverable)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil, false, false, nil, nil, false)
     DENIED = LOCAL_READ.with(allowed: false, denial_reason: :proposal)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
@@ -203,7 +204,8 @@ module Agent
       Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true,
                    flags, nil, public_query, prerequisite, single_statistic, image_mode, image_text, deliverable, deliverables, condition,
                    %w[generate_image google_search].include?(proposal[:name]) && value['image_reference_required'] == true,
-                   proposal[:name] == 'google_search' && value['image_show_results'] == true, video_mode, video_model)
+                   proposal[:name] == 'google_search' && value['image_show_results'] == true, video_mode, video_model,
+                   proposal[:name] == 'generate_video' && value['video_text_deliverable'] == true)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError

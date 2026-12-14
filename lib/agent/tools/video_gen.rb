@@ -13,8 +13,10 @@ module VideoGen
       return failure('Запроси видео отдельным сообщением.') unless ctx[:user_initiated] && ctx[:user] && valid_id?(origin)
       return failure('Генерация видео выключена.') unless VideoGen.enabled?
 
-      key = origin.to_s
-      request = BackgroundTask.where(chat_id: ctx[:chat_id], video_request_key: key)
+      output = ctx[:video_output]
+      key = output ? [origin, *output].join(':') : origin.to_s
+      requests = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: TASK_TYPE)
+      request = requests.where(video_request_key: key)
       existing = request.first
       return receipt(existing) if existing
 
@@ -61,9 +63,15 @@ module VideoGen
         duplicate = request.first
         next receipt(duplicate) if duplicate
 
+        conflicting = output ? requests.exists?(video_request_key: origin.to_s) :
+          requests.where('video_request_key LIKE ?', "#{origin}:%").exists?
+        if conflicting
+          next failure('Для этого сообщения уже есть видеозадачи. Продолжи по исходным вариантам или явно запроси недостающий ролик отдельно.')
+        end
+
         role = ctx[:user].role
         if RateLimiter.exceeded?(ctx[:chat_id], 'video', role: role)
-          next failure(RateLimiter.reply(ctx[:chat_id], 'video', role: role))
+          next failure(rate_limit_reply(ctx[:chat_id], role: role))
         end
 
         task = BackgroundTask.enqueue_agent_media!(ctx, task_type: TASK_TYPE, max_attempts: MAX_ATTEMPTS,
@@ -93,6 +101,12 @@ module VideoGen
       Agent::ToolResult.action(status: :failed, action: NAME, task_type: TASK_TYPE, user_text: message)
     end
 
+    def rate_limit_reply(chat_id, role:)
+      limit = RateLimiter.limit_for(chat_id, 'video', role: role)
+      "Лимит видео — #{limit.fetch('max')} за #{limit.fetch('window_minutes')} мин. " \
+        "#{RateLimiter.reply(chat_id, 'video', role: role)}"
+    end
+
     def receipt(task)
       Agent::TaskStatus.action_result(status: 'ok', found: true, tasks: [Agent::TaskStatus.serialize(task)])
     end
@@ -102,6 +116,7 @@ end
 Agent::ToolRegistry.register(
   name: VideoGen::Tool::NAME, effect: :paid, evidence_arguments: %w[prompt mode source_message_ids],
   description: 'Создаёт новый видеофрагмент 5 секунд, 720p. Используй только по запросу на создание видео. ' \
+               'Если пользователь просит несколько роликов, предложи отдельный вызов для каждого в одном пакете, в порядке запроса. Для выбора из предыдущего ответа используй только выбранные варианты. Статус каждого нового ролика узнавай из своего результата generate_video. ' \
                'text: видео по описанию, без исходников. image: оживи одно указанное фото как первый кадр. ' \
                'reference: создай новую сцену по выбранным фото и/или одному видеореференсу, ' \
                'например, чтобы перенести движение или стиль. Для Wan используй Image 1, Image 2, Image 3 и Video 1; ' \

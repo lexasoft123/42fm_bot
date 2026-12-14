@@ -2886,6 +2886,78 @@ class RunnerTest < BotTest
     end
   end
 
+  def test_adopted_video_variants_queue_individually_and_report_only_new_jobs
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'task_status' }.to_h)
+    Chat.create!(chat_id: 100, rate_limits: { 'video' => { 'max' => 2, 'window_minutes' => 10 } }.to_json)
+    old = BackgroundTask.create!(chat_id: 100, task_type: 'video_generate', status: 'done',
+                                 delivery_status: 'delivered', created_at: 21.minutes.ago)
+    variants = ['Лунная станция', 'Солнечный вокзал', 'Снежное депо']
+    Message.create!(chat_id: 100, message_id: 40, role: 'user', user_uid: @user.uid, body: 'Предложи варианты')
+    Message.create!(chat_id: 100, message_id: 41, role: 'bot', reply_to_message_id: 40, body: variants.join("\n"))
+    FakeGptMaster.tool_decision = ->(proposal) do
+      if proposal['name'] == 'generate_video'
+        title = proposal.dig('arguments', 'prompt')
+        anchor = title == 'Солнечный вокзал' ? 'вокзал' : title
+        { allow: true, source: 41, multiple_instances: true, omit_flags: [], video_mode: 'text',
+          video_model: 'wan-3.0', deliverables: variants.map { |variant| variant == title ? anchor : variant }, deliverable: anchor }
+      else
+        { allow: true, source: nil, omit_flags: [] }
+      end
+    end
+    calls = variants.map.with_index do |variant, i|
+      { id: "video#{i}", name: 'generate_video', input: { 'prompt' => variant, 'mode' => 'text' } }
+    end
+    FakeGptMaster.enqueue(
+      anthropic_multi_tool(calls.first(1)),
+      anthropic_text('Первый ролик в очереди.'),
+      -> {
+        assert_includes JSON.generate(FakeGptMaster.calls.last.fetch(:messages)), 'Ещё не запущены запрошенные варианты'
+        anthropic_multi_tool(calls.drop(1))
+      },
+      anthropic_tool_call('task_status', { 'task_id' => old.id }),
+      anthropic_text('Всё запустил.')
+    )
+    reply = build_runner(text: 'Сгенерируй все варианты', user: @user, message_id: 42, reply_to_message_id: 41).run
+    jobs = BackgroundTask.agent_media_for_message(100, 42).to_a
+    assert_equal variants.first(2), jobs.map { |job| job.params_hash.fetch('prompt') }
+    assert_equal 2, jobs.map(&:video_request_key).uniq.size
+    jobs.each { |job| assert_includes reply, "##{job.id}" }
+    refute_includes reply, "##{old.id}"
+    refute_includes reply, 'Всё запустил'
+    assert_includes reply, '2 из 3'
+    assert_includes reply, 'Без запуска — Снежное депо.'
+    assert_includes reply, 'Лимит видео — 2 за 10 мин.'
+    assert_includes reply, 'Следующее видео можно запустить'
+  end
+
+  def test_a_later_unresolved_video_mode_keeps_the_accepted_variant_receipt
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    variants = ['Лунная станция', 'Солнечный вокзал']
+    FakeGptMaster.tool_decision = ->(proposal) {
+      { allow: true, source: nil, multiple_instances: true, omit_flags: [], video_mode: 'text',
+        video_model: 'wan-3.0', deliverables: variants, deliverable: proposal.dig('arguments', 'prompt') }
+    }
+    FakeGptMaster.enqueue(
+      anthropic_multi_tool([
+        { id: 'a', name: 'generate_video', input: { 'prompt' => variants.first, 'mode' => 'text' } },
+        { id: 'b', name: 'generate_video', input: { 'prompt' => variants.last, 'mode' => 'image' } }
+      ]),
+      anthropic_text('Не удалось.'), anthropic_text('Не получилось.')
+    )
+    reply = build_runner(text: "Сделай два видео: #{variants.join(' и ')}", user: @user, message_id: 42).run
+    job = BackgroundTask.agent_media_for_message(100, 42).sole
+    assert_includes reply, "##{job.id}"
+    assert_includes reply, '1 из 2'
+    assert_includes reply, 'режим для оставшегося видео'
+  end
+
   def test_video_authorization_disables_thinking_and_does_not_repeat_a_timeout
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }

@@ -97,4 +97,25 @@ class GenerateVideoToolTest < BotTest
     assert_equal 'failed', invoke(message_id: ORIGIN + 1, forum_thread_id: TOPIC + 1).action_status
     assert_equal 1, BackgroundTask.where(task_type: 'video_generate').count
   end
+
+  def test_separate_deliverables_have_durable_keys_and_share_the_rate_limit
+    Chat.create!(chat_id: CHAT, rate_limits: { 'video' => { 'max' => 2, 'window_minutes' => 10 } }.to_json)
+    first = invoke(video_output: [94, 0, 5])
+    second = invoke(video_output: [94, 8, 14])
+    assert_equal 'queued', first.action_status
+    assert_equal 'queued', second.action_status
+    refute_equal first.task_id, second.task_id
+    assert_equal first.task_id, invoke(video_output: [94, 0, 5]).task_id
+    assert_equal 'failed', invoke(video_output: [94, 17, 22]).action_status
+    assert_equal 'failed', invoke.action_status
+    assert_equal %W[#{ORIGIN}:94:0:5 #{ORIGIN}:94:8:14], BackgroundTask.order(:id).pluck(:video_request_key)
+  end
+
+  def test_existing_single_delivery_does_not_get_duplicated_as_a_variant
+    Chat.create!(chat_id: CHAT, rate_limits: { 'video' => { 'max' => 3, 'window_minutes' => 10 } }.to_json)
+    original = invoke
+    assert_equal 'queued', original.action_status
+    assert_equal 'failed', invoke(video_output: [94, 0, 5]).action_status
+    assert_equal original.task_id, BackgroundTask.where(task_type: 'video_generate').sole.id
+  end
 end
