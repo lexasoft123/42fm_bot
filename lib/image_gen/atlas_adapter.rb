@@ -46,15 +46,15 @@ module ImageGen
     # THE EDIT IMAGE FIELD IS PER-MODEL (this differs by model family — getting
     # it wrong makes the model silently ignore the source and regenerate from
     # scratch, with a successful-looking task):
-    #   - Wan 2.7          → singular  `image:  'data:...;base64,...'`  (confirmed live 2026-04-30)
+    #   - Wan 2.7 / 2.7 Pro → plural    `images: ['data:...;base64,...', ...]`
     #   - nano-banana/*    → plural    `images: ['data:...;base64,...', ...]`  (confirmed live 2026-06-24)
     #   - seedream-v5.0/*  → plural    `images: ['data:...;base64,...', ...]`  (Atlas docs: up to 10 refs)
     #   - GPT Image Sunburst → plural  `images: ['data:...;base64,...', ...]`  (Atlas docs: up to 16 refs)
     #   - qwen-image-3.0/* → plural    `reference_image_urls: [...]`          (Atlas docs: up to 3 refs)
     #   - minimax/h3-image/edit → plural `reference_images: [...]`            (Atlas docs: up to 16 refs)
     # All accept base64 data URIs (no public-URL/upload step). nano-banana &
-    # Seedream accept up to ~10 images (combine); Qwen 3.0 accepts 3; Wan reads
-    # a single image. Min res varies by model.
+    # Seedream accept up to ~10 images (combine); Qwen 3.0 accepts 3. The
+    # catalog keeps its existing reference limits. Min res varies by model.
     #   submit response: { code:200, data: { id, status:'processing', urls:{get}, ... } }
     #   poll    response: { code, data: { id, status, outputs:[<url>], error, ... } }
     #     status set: 'processing' | 'completed' | 'failed'
@@ -67,7 +67,7 @@ module ImageGen
         data_uris  = imgs.map { |i| "data:#{i[:media_type] || 'image/jpeg'};base64,#{i[:data]}" }
         base = { model: edit_model, prompt: prompt }
         # Per-model field: Qwen 3.0 reads `reference_image_urls`; nano-banana,
-        # Seedream and GPT Image read `images`; Wan reads singular `image`. Wrong one can
+        # Seedream, GPT Image, and Wan 2.7 use `images`. The wrong field can
         # silently regenerate from scratch. Atlas documents a 3-reference cap
         # for Qwen 3.0, below the tool-wide MAX_EDIT_IMAGES cap.
         if edit_model.to_s.include?('qwen-image-3.0')
@@ -75,6 +75,9 @@ module ImageGen
           base.merge(reference_image_urls: data_uris)
         elsif edit_model == 'minimax/h3-image/edit'
           base.merge(reference_images: data_uris)
+        elsif %w[alibaba/wan-2.7/image-edit alibaba/wan-2.7-pro/image-edit].include?(edit_model)
+          raise ArgumentError, "selected model accepts only one reference" if data_uris.length > 1
+          base.merge(images: data_uris)
         elsif edit_model.to_s.match?(/nano-banana|seedream|gpt-image/)
           base.merge(images: data_uris)
         else

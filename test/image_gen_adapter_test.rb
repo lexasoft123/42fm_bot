@@ -298,24 +298,26 @@ class AtlasAdapterTest < Minitest::Test
     refute body.key?(:input), 'request must NOT wrap fields in :input — Atlas rejects that'
   end
 
-  def test_submit_image_edit_wan_uses_singular_image_field
-    # Default edit model is Wan (alibaba/wan-2.7/image-edit) → singular `image`.
-    fake = FakeModelProviderClient.new(post_returns: { 'data' => { 'id' => 'edit-id' } })
-    id = with_fake_client(fake) do
-      ImageGen::AtlasAdapter.new.submit(
-        prompt: 'add sunglasses',
-        input_images: [{ data: 'BASE64BYTES', media_type: 'image/png' }]
-      )
-    end
-    assert_equal 'edit-id', id
+  def test_submit_image_edit_wan_27_uses_the_images_array
+    [nil, 'alibaba/wan-2.7-pro/image-edit'].each do |model|
+      fake = FakeModelProviderClient.new(post_returns: { 'data' => { 'id' => 'edit-id' } })
+      id = with_fake_client(fake) do
+        ImageGen::AtlasAdapter.new.submit(
+          prompt: 'add sunglasses',
+          input_images: [{ data: 'BASE64BYTES', media_type: 'image/png' }],
+          model: model
+        )
+      end
+      assert_equal 'edit-id', id
 
-    _, _, body = fake.calls.first
-    assert_equal 'alibaba/wan-2.7/image-edit', body[:model]
-    assert_equal 'add sunglasses', body[:prompt]
-    assert_equal 'data:image/png;base64,BASE64BYTES', body[:image]
-    refute body.key?(:images), 'Wan reads singular `image`, not the `images` array'
-    refute body.key?(:width),  'image-edit body should not include width'
-    refute body.key?(:height), 'image-edit body should not include height'
+      _, _, body = fake.calls.first
+      assert_equal model || 'alibaba/wan-2.7/image-edit', body[:model]
+      assert_equal 'add sunglasses', body[:prompt]
+      assert_equal ['data:image/png;base64,BASE64BYTES'], body[:images]
+      refute body.key?(:image)
+      refute body.key?(:width)
+      refute body.key?(:height)
+    end
   end
 
   def test_submit_image_edit_nano_banana_uses_images_array
@@ -673,7 +675,7 @@ class AtlasAdapterTest < Minitest::Test
     template = with_fake_client(fake) { ImageGen::AtlasAdapter.new.prompt_template(:edit) }
     assert_match(/%\{model_name\}/, template)
     refute_match(/Wan/, template, 'edit template model name must be de-hardcoded')
-    assert_includes template, 'Опиши только запрошенные изменения на исходнике'
+    assert_includes template, 'Для локальной правки опиши только запрошенные изменения на исходнике'
     assert_match(/%\{request\}/, template)
   end
 

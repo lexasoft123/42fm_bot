@@ -30,10 +30,18 @@ class ImagePromptTemplatesTest < Minitest::Test
     end
 
     template = ImageGen::PromptTemplates::EDIT
-    assert_includes template, 'Опиши только запрошенные изменения на исходнике'
+    assert_includes template, 'Для локальной правки опиши только запрошенные изменения на исходнике'
     assert_includes template, 'без перечисления'
     refute_includes template, '%{context}'
     refute_includes template, '%{knowledge}'
+  end
+
+  def test_edit_template_distinguishes_full_redraws_from_local_edits
+    template = ImageGen::PromptTemplates::EDIT
+    assert_includes template, 'Для полной перерисовки или нового варианта'
+    assert_includes template, 'Опиши новую версию с заметными отличиями'
+    assert_includes template, 'выбери уместное'
+    assert_includes template, 'полной перерисовке команду оставить всё остальное без изменений'
   end
 
   def test_all_adapters_use_the_same_literal_text_edit_without_ambient_context
