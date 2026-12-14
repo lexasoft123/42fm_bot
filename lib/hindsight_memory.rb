@@ -50,7 +50,7 @@ module HindsightMemory
     LOGGER.info "[chat=#{chat_id}] hindsight_facts: matches=#{matches.size} total_ms=#{elapsed}" if defined?(LOGGER)
     matches
   rescue SystemCallError, IOError, Timeout::Error, JSON::ParserError
-    LOGGER.warn "[chat=#{chat_id}] hindsight_facts: unavailable, using SQLite" if defined?(LOGGER)
+    LOGGER.warn "[chat=#{chat_id}] hindsight_facts: unavailable" if defined?(LOGGER)
     nil
   end
 

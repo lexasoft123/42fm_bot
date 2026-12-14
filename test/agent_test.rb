@@ -1223,6 +1223,72 @@ class RunnerTest < BotTest
     FileUtils.remove_entry(directory)
   end
 
+  def test_agent_chooses_contextual_native_query_without_an_external_authorization
+    require_relative '../lib/knowledge_base'
+    load File.expand_path('../lib/agent/tools/knowledge.rb', __dir__)
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
+    FakeGptMaster.tool_decision = ->(*) { flunk 'local socket should not require authorization' }
+    history = [{ 'id' => 42, 'role' => 'user', 'who' => { 'username' => 'mirafm' }, 'msg' => 'Первый эфир на Маяке' }]
+    runner = build_runner(text: 'А кто его вёл?', context: history.to_json, reply_to_message_id: 42, user: @user)
+    FakeGptMaster.enqueue(anthropic_tool_call('knowledge_search', { 'query' => 'ведущий первого эфира на Маяке' }),
+                          anthropic_text('Вела Лада.'))
+    calls = []
+    read = lambda do |query, chat_id:, **|
+      calls << [chat_id, query]
+      [OpenStruct.new(id: 101, topic: 'Радио', content: 'На Маяке первый эфир вела Лада.')]
+    end
+    HindsightMemory.stub(:search_facts, read) { assert_equal 'Вела Лада.', runner.run }
+    assert_equal [[100, 'ведущий первого эфира на Маяке']], calls
+    assert_includes FakeGptMaster.calls.first[:messages].to_json, 'Первый эфир на Маяке'
+    assert_includes FakeGptMaster.calls.last[:messages].to_json, 'На Маяке первый эфир вела Лада.'
+    assert_empty BackgroundTask.where(chat_id: 100)
+  end
+
+  def test_native_outage_requires_authorization_before_external_fallback
+    require_relative '../lib/knowledge_base'
+    require_relative '../lib/embedding_service'
+    load File.expand_path('../lib/agent/tools/knowledge.rb', __dir__)
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
+    decisions = []
+    FakeGptMaster.tool_decision = ->(p) { decisions << p['name']; { allow: false, denial_scope: 'proposal' } }
+    args = { 'query' => 'личная история' }
+    HindsightMemory.stub(:search_facts, nil) do
+      EmbeddingService.stub(:embed, ->(*) { flunk 'private query must stay local' }) do
+        runner = build_runner(text: 'Что мы обсуждали?', user: @user)
+        assert_equal HindsightMemory::OFFLINE, runner.send(:execute_tool, 'knowledge_search', args)
+        handler = Agent::ToolRegistry.find('knowledge_search').handler
+        assert_equal HindsightMemory::OFFLINE, handler.call(args, chat_id: 100, native_only: true)
+        assert Agent::ParallelReads.failed?('knowledge_search', HindsightMemory::OFFLINE)
+      end
+    end
+    assert_equal ['knowledge_search'], decisions
+  end
+
+  def test_offline_parallel_fact_lookup_keeps_synthesis_of_successful_sibling
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
+    Agent::ToolRegistry.register(name: 'knowledge_search', effect: :external_read, description: 'facts', handler: ->(args, ctx) {
+      next HindsightMemory::OFFLINE if args['query'] == 'дата'
+      ctx.fetch(:record_fact_search).call([[1, 'hash']])
+      '[Эфир] Мира ведёт утренний эфир.'
+    })
+    calls = %w[ведущая дата].map { |q| { id: q, name: 'knowledge_search', input: { 'query' => q } } }
+    reply = 'Ведущая — Мира. Дату не нашёл.'
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text(reply))
+    assert_equal reply, build_runner(text: 'Кто ведёт эфир и когда он начался?', user: @user).run
+  end
+
+  def test_native_memory_allows_one_refinement_then_stops_even_if_model_repeats_the_call
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
+    queries = []
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'facts', effect: :external_read,
+      handler: ->(args, _) { queries << args['query']; 'Ничего не найдено' })
+    calls = %w[ведущий диктор ведущая].map { |q| anthropic_tool_call('knowledge_search', { 'query' => q }, id: q) }
+    FakeGptMaster.enqueue(*calls, anthropic_text('Не знаю.'))
+    assert_equal 'Не знаю.', build_runner(text: 'Кто у нас вёл первый эфир?', user: @user).run
+    assert_equal %w[ведущий диктор], queries
+    refute_includes FakeGptMaster.calls[2][:tools].map { |t| t[:name] }, 'knowledge_search'
+  end
+
   def test_native_facts_and_web_handle_an_empty_lookup_with_a_failed_public_read
     Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
     queries = []
@@ -6103,6 +6169,20 @@ class GptChatExecuteTest < BotTest
     Object.send(:remove_const, :GptMaster)
     Object.const_set(:GptMaster, @original_gpt_master)
     super
+  end
+
+  def test_explicit_chat_memory_about_a_handle_allows_only_agent_selected_local_queries
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
+    register_search_for_lookup_test
+    queries = []
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'facts', effect: :external_read,
+      handler: ->(args, _) { queries << args['query']; 'Мира ведёт утренний эфир.' })
+    FakeGptMaster.enqueue(anthropic_tool_call('knowledge_search', { 'query' => '@mirafm эфиры' }), anthropic_text('Мира ведёт утренний эфир.'))
+    HindsightMemory.stub(:search_facts, ->(*) { flunk 'no speculative lookup' }) do
+      assert_equal 'Мира ведёт утренний эфир.', execute_lookup('бот найди в памяти факты про @mirafm').payload
+    end
+    assert_equal ['knowledge_search'], FakeGptMaster.calls.first[:tools].map { |tool| tool[:name] }
+    assert_equal ['@mirafm эфиры'], queries
   end
 
   def test_production_memory_request_about_prapor_stays_in_chat

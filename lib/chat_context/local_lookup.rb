@@ -47,10 +47,11 @@ module ChatContext
 
       explicit_memory = memory_only || chat_referent
       subject = subjects.first.to_s.sub(/\A#{CHAT_POSSESSIVE}/i, '')
+      # Keep the local-only boundary, but let the agent resolve pronouns and choose the query.
+      return Result.new([], false, nil) if memory_only && HindsightMemory.fact_search?(chat_id)
       unless subject.match?(/\A#{NICKNAME}\z/)
-        return unless explicit_memory
-        rows = HindsightMemory.fact_search?(chat_id) ? KnowledgeBase.search(subject, chat_id: chat_id, top_k: FACT_LIMIT) : []
-        return Result.new(rows.map { |row| { topic: row.topic, fact: row.content } }, false, nil)
+        return Result.new([], false, nil) if explicit_memory
+        return
       end
 
       stem = subject.downcase

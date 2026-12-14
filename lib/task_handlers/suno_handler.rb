@@ -623,7 +623,8 @@ class SunoTaskHandler
     topic   = p['topic'].to_s
     subject = topic.empty? ? genre : topic
     context = p.fetch('prompt_context') { get_chat_context(task.chat_id, thread_id: p['forum_thread_id']) }
-    knowledge = p['forum_thread_id'] || p['verified_sources'].present? ? '' : get_relevant_knowledge(subject, task.chat_id)
+    skip_lookup = p['forum_thread_id'] || p['verified_sources'].present? || HindsightMemory.fact_search?(task.chat_id)
+    knowledge = skip_lookup ? '' : get_relevant_knowledge(subject, task.chat_id)
     artist_line = artist.empty? ? '' : "Стиль исполнения: как #{artist}. Подражай манере, лексике и темам этого исполнителя."
 
     lyrics_part = lyrics_prompt

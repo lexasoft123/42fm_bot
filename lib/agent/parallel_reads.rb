@@ -30,7 +30,8 @@ module Agent
     module_function
 
     def failed?(name, text)
-      (name == 'google_search' && ['Ничего не найдено', 'Веб-поиск сейчас недоступен.'].include?(text)) ||
+      (name == 'knowledge_search' && text == HindsightMemory::OFFLINE) ||
+        (name == 'google_search' && ['Ничего не найдено', 'Веб-поиск сейчас недоступен.'].include?(text)) ||
         (name == 'fetch_page' && text == WebSearch::PAGE_UNAVAILABLE) || ErrorReporter.tool_error_result?(text)
     end
 

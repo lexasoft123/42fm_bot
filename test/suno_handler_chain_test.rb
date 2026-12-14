@@ -827,6 +827,20 @@ class SunoHandlerChainTest < BotTest
   # Malformed combined response (missing <lyrics> or <tags> block) must
   # raise, so compose_and_submit_generate's bail_or_retry kicks in via the
   # prompt_failures counter — same retry path the lyrics-only call had.
+  def test_song_composition_respects_agent_decision_to_skip_native_facts
+    task = BackgroundTask.new(chat_id: CHAT)
+    HindsightMemory.stub(:fact_search?, true) do
+      @handler.stub(:get_relevant_knowledge, ->(*) { flunk 'unrequested song memory lookup' }) do
+        @handler.stub(:lyrics_prompt, -> { throw :prompt_ready, true }) do
+          assert catch(:prompt_ready) {
+            @handler.send(:compose_lyrics_and_tags, { 'topic' => 'осень', 'prompt_context' => '[]' },
+                          task, genre: 'рок', artist: '', title: 'Осень')
+          }
+        end
+      end
+    end
+  end
+
   def test_compose_lyrics_and_tags_raises_on_missing_xml_blocks
     Settings.singleton_class.send(:define_method, :suno) {
       { 'lyrics_prompt' => 'Compose: {REQUEST} | {GENRE} | {ARTIST} | {CONTEXT} | {KNOWLEDGE}' }

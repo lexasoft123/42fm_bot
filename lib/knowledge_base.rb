@@ -55,6 +55,7 @@ class KnowledgeBase
     def search(query, chat_id:, top_k: 3, offset: 0, hindsight_query: query)
       facts = HindsightMemory.search_facts(hindsight_query, chat_id: chat_id, top_k: top_k, offset: offset)
       return facts if facts
+      return nil if block_given? && !yield
 
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       query_vec = EmbeddingService.embed(query)

@@ -419,7 +419,7 @@ class GptChatExecuteTest < BotTest
     assert_equal '', Agent::Runner.last_kwargs[:knowledge]
   end
 
-  def test_hindsight_short_followup_search_uses_the_selected_quote_and_reply_author
+  def test_hindsight_defers_search_and_supplies_selected_quote_and_reply_author_to_agent
     c = command('бот А когда это было?', type: 'supergroup')
     telegram_message = c.send(:message)
     telegram_message.reply_to_message = OpenStruct.new(
@@ -427,12 +427,13 @@ class GptChatExecuteTest < BotTest
       text: 'Текст про разные эфиры. Первый ночной эфир на Маяке.'
     )
     telegram_message.quote = OpenStruct.new(text: 'Первый ночной эфир на Маяке.')
-    queries = []
-    c.define_singleton_method(:get_relevant_knowledge) { |query, hindsight_query:| queries << [query, hindsight_query]; '[]' }
-
+    c.define_singleton_method(:get_relevant_knowledge) { |*| raise 'unexpected automatic lookup' }
     HindsightMemory.stub(:fact_search?, true) { c.execute }
 
-    assert_equal [['А когда это было?', "А когда это было?\n@mirafm\nПервый ночной эфир на Маяке."]], queries
+    assert_equal '', Agent::Runner.last_kwargs[:knowledge]
+    row = JSON.parse(Agent::Runner.last_kwargs[:context]).find { |r| r['id'] == 77 }
+    assert_equal 'mirafm', row.dig('who', 'username')
+    assert_equal 'Первый ночной эфир на Маяке.', row['quote']
     assert_equal 'А когда это было?', Agent::Runner.last_kwargs[:text]
   end
 

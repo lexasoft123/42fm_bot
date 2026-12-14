@@ -30,6 +30,7 @@ module Agent
     IMAGE_REFERENCE_MISSING = 'Не удалось получить нужные референсы. Изображение не запущено.'.freeze
     IMAGE_AUTHORIZATION_DENIED = 'Не удалось согласовать запрос на изображение. Задача не запущена.'.freeze
     MAX_ITERATIONS = 5
+    MAX_FACT_SEARCH_ROUNDS = 2
     MAX_HISTORY_RESULT_LENGTH = 16_000
     MAX_TOOL_RESULT_LENGTH = 2000
     # Per-iteration latency above this threshold gets a WARN-level log so
@@ -106,6 +107,7 @@ module Agent
       @tools_enabled = tools_enabled
       @denied_tools = []
       @timed_out_tools = Set.new
+      @fact_search_rounds = 0
       @image_authorization_denials = 0
       @excluded_tools = Array(excluded_tools).map(&:to_s)
       prose = status_request_prose(text)
@@ -415,6 +417,7 @@ module Agent
         tools = tools.reject do |definition|
           name = definition[:name] || definition.dig(:function, :name)
           @denied_tools.include?(name) || @timed_out_tools.include?(name) ||
+            (name == 'knowledge_search' && @fact_search_rounds >= MAX_FACT_SEARCH_ROUNDS) ||
             (name == 'generate_image' && @compound_image_acknowledgement)
         end
         if @compound_image_acknowledgement && !@compound_image_completion_nudged
@@ -676,6 +679,7 @@ module Agent
           @compound_recall = true
         end
         if HindsightMemory.fact_search?(@chat_id) && tool_calls.any? { |call| call[:name] == 'knowledge_search' }
+          @fact_search_rounds += 1
           @compound_recall = true
         end
         @batch_read_kinds.clear
@@ -1185,7 +1189,7 @@ module Agent
         end
       end
       if @user_initiated && @tools_enabled && HindsightMemory.fact_search?(@chat_id)
-        content += "\n[Используй относящиеся к вопросу факты чата из контекста. Если деталей не хватает, вызови knowledge_search. Составь конкретный запрос по смыслу текущего вопроса, с нужными именами, никами, датами или событиями из истории темы. Для запроса об авторе реплики используй его имя или @ник. Если требуется и поиск по памяти, и независимый поиск в интернете, запрашивай их в одном ходе. Сведения из чата не передавай в веб-поиск.]"
+        content += "\n[Сначала определи по запросу, цитате, вложениям и истории текущей темы, нужны ли сохранённые факты чата. Если задание самодостаточно или нужны только общедоступные сведения, пропусти поиск по памяти. Не ищи в памяти лишь из-за незнакомого имени, вымышленного персонажа или шутки в готовом творческом задании. Когда пользователь просит поискать в памяти или ответ зависит от недостающих сведений об участнике, решении, событии или шутке чата, вызови knowledge_search до ответа или зависимого действия. Разреши ссылки и местоимения по контексту. В query укажи предмет и искомую деталь, добавь известные имена, @ники, даты по необходимости. Выбери один запрос на каждый независимый пробел. Если в реплике обсуждают третье лицо, ищи его, а не автора реплики. Для вопроса об авторе используй его @ник или имя. Не копируй переписку. Используй лишь факты, отвечающие на вопрос о нужном человеке или событии. Если требуется и поиск по памяти, и независимый поиск в интернете, запрашивай их в одном ходе. Сведения из чата не передавай в веб-поиск.]"
       elsif @user_initiated && @tools_enabled && Settings.chat_gpt&.fetch('parallel_reads', true) &&
          !local_search_only? && HindsightMemory.inline_available?(@chat_id)
         content += "\n[Для ответа по памяти с проверкой источников доступен hindsight_recall. Если одна часть вопроса о прошлом чата, а другая о независимом публичном источнике, предпочитай hindsight_recall и текстовый google_search в одном ходе: результаты обоих придут сюда. knowledge_search подходит для просмотра отдельных строк базы. В публичный поиск передавай только публичный предмет запроса.]"
@@ -1385,7 +1389,7 @@ module Agent
           elsif tool.name == 'knowledge_search'
             handler = ->(query, read_context) do
               ActiveRecord::Base.connection_pool.with_connection do
-                tool.handler.call(query, chat_id: context[:chat_id], record_fact_search: read_context[:record_fact_search])
+                tool.handler.call(query, chat_id: context[:chat_id], native_only: true, record_fact_search: read_context[:record_fact_search])
               end
             end
           end
@@ -1462,6 +1466,9 @@ module Agent
         alog :warn, "blocked tool #{name} while tools are disabled"
         return JSON.generate(status: 'error', source: "tool.#{name}",
                              message: 'tools are disabled for this turn')
+      end
+      if name == 'knowledge_search' && @fact_search_rounds > MAX_FACT_SEARCH_ROUNDS
+        return 'Поиск в памяти завершён. Ответь по найденному и скажи, чего не знаешь.'
       end
       return @video_receipt if name == 'generate_video' && @video_receipt
       return 'Ищи факты чата через knowledge_search.' if HindsightMemory::TOOLS.include?(name) && HindsightMemory.fact_search?(@chat_id)
@@ -1629,7 +1636,8 @@ module Agent
       if name == 'view_image' && input.is_a?(Hash) && @pixel_source_ids.include?(input['message_id'].to_i)
         return 'Это изображение уже передано модели. Используй его без повторной загрузки.'
       end
-      decision = authorize_call(tool.name, input, description: tool.description, effect: tool.effect,
+      native_read = @user_initiated && name == 'knowledge_search' && HindsightMemory.fact_search?(@chat_id)
+      decision = authorize_call(tool.name, input, description: tool.description, effect: native_read ? :read : tool.effect,
                                 uses_audio: tool.uses_audio, context: effective_ctx)
       if name == 'google_search' && decision.allowed && input['media_type'] == 'photo' &&
          (compound_photo_search_edit? || decision.image_reference_required) && !decision.image_show_results
@@ -1849,6 +1857,11 @@ module Agent
       return yield(tool, input, effective_ctx, decision) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
       @batch_history_photo_lookup = true if name == 'load_messages' && input['photos_only'] == true
+      if native_read
+        # The socket is local. Only a failed read can require an external embedding.
+        fallback = -> { authorize_call(name, input, description: tool.description, effect: :external_read).allowed }
+        effective_ctx = effective_ctx.merge(authorize_embedding: fallback)
+      end
       if name == 'knowledge_search' && HindsightMemory.fact_search?(@chat_id)
         effective_ctx = effective_ctx.merge(record_fact_search: ->(refs) { @fact_lookup_refs["#{name} #{input.to_json}"] = refs })
       end
@@ -2038,9 +2051,15 @@ module Agent
     end
 
     def use_search_synthesis?(text)
+      # An unavailable sibling should not replace a grounded answer with a list of raw facts.
+      if @parallel_evidence.keys.all? { |name, _| name == 'knowledge_search' } &&
+         @parallel_evidence.values.any? { |result| !result.failed && result.evidence.present? }
+        return text.present? && !integrity_violation?(text)
+      end
       return false if @opened_search_pages.empty? || text.blank? || integrity_violation?(text)
       return false unless @parallel_evidence.keys.all? do |name, args|
-        name == 'google_search' || (name == 'fetch_page' && @search_queries_by_url.key?(args['url']) &&
+        (name == 'knowledge_search' && @parallel_evidence[[name, args]].failed) ||
+          name == 'google_search' || (name == 'fetch_page' && @search_queries_by_url.key?(args['url']) &&
           !referenced_urls.include?(args['url']))
       end
 
@@ -2153,7 +2172,8 @@ module Agent
 
     def local_fact_search?
       @local_chat_lookup && HindsightMemory.fact_search?(@chat_id) &&
-        !private_proof_followup? && !quote_request?(@text) && !attribution_request?(@text)
+        !proof_followup? && !@text.match?(EXPLICIT_RESEARCH) &&
+        !quote_request?(@text) && !attribution_request?(@text)
     end
 
     def proof_followup?
