@@ -77,7 +77,7 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, visual_preview: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
       @progress = progress if user_initiated
       @text       = text
       @context    = context
@@ -86,6 +86,7 @@ module Agent
       @public_nickname_search = public_nickname_search
       @photo_source_present = photo_source_present || !image.nil?
       @image      = image if image.is_a?(Hash) && image[:data].to_s != ''
+      @visual_preview = visual_preview if !@image && visual_preview.is_a?(Hash) && !visual_preview[:data].to_s.empty?
       @phrase     = phrase
       @audio      = audio
       @radio      = radio
@@ -123,7 +124,7 @@ module Agent
       # that haven't defined an `agent_vision` setting.
       @setting   = pick_setting
       @api_type  = GptMaster.resolve_setting(@setting)[:api_type]
-      @vision_image = @setting == 'agent_vision' ? @image : nil
+      @vision_image = @setting == 'agent_vision' ? (@image || @visual_preview) : nil
       @pixels_available = !@vision_image.nil?
       @explicit_photo_ids = explicit_photo_message_ids
       @current_photo_required = referenced_attached_photo?
@@ -189,7 +190,7 @@ module Agent
     end
 
     def pick_setting
-      return 'agent' unless @image
+      return 'agent' unless @image || @visual_preview
       has_vision = Settings.chat_gpt&.dig('settings')&.key?('agent_vision')
       has_vision ? 'agent_vision' : 'agent'
     end
@@ -214,7 +215,15 @@ module Agent
     def run
       @deferred_recall_receipt = nil
       reset_turn_metrics
-      result = run_inner
+      @progress.open_corrections if @progress.respond_to?(:open_corrections)
+      result = catch(:telegram_answer_corrected) { run_inner }
+      result = finish_turn_corrections(result)
+      if @answering_correction
+        @turn_status = classify_turn_status(result)
+        return HindsightMemory::MISS if stale_inline_recall?
+
+        return with_search_fallback_links(result)
+      end
       result = SongRevision::OFFER if @offer_song_revision && !trusted_simple_acknowledgement
       if @last_status_display && !status_only_request? && !result.to_s.empty?
         status = sanitize_telegram_identity_links(@last_status_display)
@@ -241,7 +250,7 @@ module Agent
       if @public_nickname_search && !public_nickname_web?
         result = [result, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'].join("\n\n")
       end
-      return HindsightMemory::MISS if @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
+      return HindsightMemory::MISS if stale_inline_recall?
       with_search_fallback_links(result)
     rescue GptMaster::RefusalError
       @turn_status = 'provider_refusal'
@@ -260,6 +269,8 @@ module Agent
     end
 
     def run_inner
+      return 'Сейчас недоступна модель для просмотра вложения.' if @visual_preview && !@vision_image
+
       personal_event_context?
       if @personal_event_unresolved
         return 'Ты спрашиваешь о событии с участником чата или хочешь общую информацию о болезни?'
@@ -280,6 +291,7 @@ module Agent
       end
       system_prompt, user_content = build_initial_content
       messages = build_initial_messages(user_content)
+      @correction_context = [messages, system_prompt] if @progress.respond_to?(:finish_corrections)
       tools    = if @tools_enabled
         exclusions = @excluded_tools.dup
         exclusions |= HindsightMemory::TOOLS unless @user_initiated && HindsightMemory.available_for_lookup?(@chat_id)
@@ -626,6 +638,7 @@ module Agent
           end
         end
 
+        interrupt_for_correction!
         return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
         if compound_image_reply? && tool_calls.any? { |call| call[:name] == 'generate_image' }
           draft = extract_text(raw).to_s.strip
@@ -912,6 +925,58 @@ module Agent
     end
 
     def request_model(messages, system_prompt, tools, live_answer: false)
+      interrupt_for_correction!
+      response = if @progress.respond_to?(:during_provider_request)
+        @progress.during_provider_request { call_model(messages, system_prompt, tools, live_answer: live_answer) }
+      else
+        call_model(messages, system_prompt, tools, live_answer: live_answer)
+      end
+      interrupt_for_correction!
+      response
+    end
+
+    def interrupt_for_correction!
+      throw :telegram_answer_corrected if @progress.respond_to?(:correction_pending?) && @progress.correction_pending?
+    end
+
+    def stale_inline_recall?
+      @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
+    end
+
+    def finish_turn_corrections(result)
+      return result unless @progress.respond_to?(:finish_corrections)
+
+      while (corrections = @progress.finish_corrections).any?
+        if @correction_context
+          messages, system_prompt = @correction_context
+        else
+          system_prompt, content = build_initial_content
+          messages = build_initial_messages(content)
+          @correction_context = [messages, system_prompt]
+        end
+        @answering_correction = true
+        guidance = 'Учти уточнение и уже полученные результаты. Новые инструменты недоступны. ' \
+                   'Если данных для уточнения не хватает, скажи об этом.'
+        append_user_nudge(messages, "Уточнение автора к текущему ответу: #{corrections.to_json}\n#{guidance}")
+        raw = catch(:telegram_answer_corrected) { request_model(messages, system_prompt, []) }
+        next unless raw && extract_tool_calls(raw).empty?
+
+        corrected = extract_text(raw).to_s.strip
+        next if corrected.empty?
+
+        result = finalize_output(corrected, messages: messages, system_prompt: system_prompt,
+                                tools: [], iteration: MAX_ITERATIONS, correction_allowed: false)
+      end
+      return result unless @answering_correction
+
+      receipt = deterministic_action_fallback
+      receipts = (@compound_image_receipts + [receipt]).compact.uniq
+      return result.presence || SAFE_FAILURE_REPLY if receipts.empty?
+
+      receipts.reduce(result) { |reply, notice| join_image_reply(reply, notice) }
+    end
+
+    def call_model(messages, system_prompt, tools, live_answer:)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       statistic_ready = statistic_answer_ready?
       if statistic_ready
@@ -994,6 +1059,10 @@ module Agent
         content += "\n[Для ответа по памяти с проверкой источников доступен hindsight_recall. Если одна часть вопроса о прошлом чата, а другая о независимом публичном источнике, предпочитай hindsight_recall и текстовый google_search в одном ходе: результаты обоих придут сюда. knowledge_search подходит для просмотра отдельных строк базы. В публичный поиск передавай только публичный предмет запроса.]"
       end
       content += "\n\n#{audio_hint}" if @audio
+      if @visual_preview
+        kind = @visual_preview[:kind] == :animation ? 'GIF' : 'стикера'
+        content += "\n[Приложен #{@visual_preview[:thumbnail] ? 'один кадр' : 'рисунок'} #{kind}. Опирайся на видимое; не угадывай движение или звук.]"
+      end
       if exact_quote_request?
         if quote_explanation_requested?
           content += "\n[Дай цитату первой. Объяснение её смысла вынеси в отдельный абзац с пометкой «Пояснение:».]"
@@ -1182,6 +1251,7 @@ module Agent
         outputs[job.id] = ToolAuthorization::DENIAL
         true
       end
+      interrupt_for_correction! unless jobs.empty?
       outcomes = ParallelReads.run(jobs, progress: @progress, seconds: recall_requests.empty? ? ParallelReads::BATCH_SECONDS : HindsightMemory::INLINE_SECONDS)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       jobs.each do |job|
@@ -1232,6 +1302,9 @@ module Agent
       return @compound_image_acknowledgement if name == 'generate_image' && @compound_image_acknowledgement
 
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
+      if @progress.respond_to?(:correction_pending?) && @progress.correction_pending?
+        return 'Действие не выполнено: автор прислал уточнение к запросу.'
+      end
       @web_tool_seen = true if %w[fetch_page google_search].include?(name)
       @turn_tool_calls += 1 if @turn_metrics_active
       unless @tools_enabled
@@ -1479,7 +1552,7 @@ module Agent
           end
           return [retry_message, @read_dependencies.missing].compact.join("\n")
         end
-        return ReadDependencies::RETRY if prerequisite == 'read' && @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
+        return ReadDependencies::RETRY if prerequisite == 'read' && stale_inline_recall?
         effective_ctx = effective_ctx.merge(verified_sources: citations, verified_kind: prerequisite)
         @pending_prerequisites.delete(name)
       end
@@ -1520,7 +1593,10 @@ module Agent
       return yield(tool, input, effective_ctx, decision) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
       @web_read_executed = true if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
-      result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
+      result = with_tool_progress(tool.name) do
+        interrupt_for_correction!
+        tool.handler.call(input, effective_ctx)
+      end
       @read_dependencies.record(:read, "#{name} #{input.to_json}", result) if %i[read external_read].include?(tool.effect) &&
         !%w[google_search fetch_page calculate].include?(name) && result.is_a?(String) &&
         (name != 'load_messages' || result.start_with?('[{')) && !ParallelReads.failed?(name, result)
@@ -1974,7 +2050,8 @@ module Agent
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement if acknowledgement
       end
-      if @user_initiated && @last_action_tool == 'generate_image' && @latest_evidence.one? && image_only_request?
+      if !@answering_correction && @user_initiated && @last_action_tool == 'generate_image' &&
+         @latest_evidence.one? && image_only_request?
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement if acknowledgement
       end

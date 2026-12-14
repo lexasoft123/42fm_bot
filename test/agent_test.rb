@@ -79,6 +79,7 @@ class FakeGptMaster
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
                  system_prompt: @system_prompt, method: :call_raw }
     response = @@responses.shift
+    response = response.call if response.respond_to?(:call)
     raise response if response.is_a?(Exception)
     response
   end
@@ -334,6 +335,22 @@ class RunnerTest < BotTest
     Object.send(:remove_const, :GptMaster)
     Object.const_set(:GptMaster, @original_gpt_master)
     super
+  end
+
+  def test_animation_preview_is_for_vision_and_not_available_as_an_edit_source
+    Settings.chat_gpt['settings']['agent_vision'] = Settings.chat_gpt['settings']['agent']
+    FakeGptMaster.enqueue(anthropic_text('На кадре кот.'))
+    preview = { data: 'pixels', media_type: 'image/jpeg', kind: :animation, thumbnail: true }
+    runner = build_runner(text: 'Кто на GIF?', user: @user, visual_preview: preview)
+
+    assert_equal 'На кадре кот.', runner.run
+    model_call = FakeGptMaster.calls.find { |call| call[:method] == :call_raw }
+    assert_equal 'agent_vision', model_call[:setting]
+    blocks = model_call[:messages].first[:content]
+    assert_equal 'pixels', blocks.first.dig(:source, :data)
+    assert_includes blocks.last[:text], 'один кадр GIF'
+    refute runner.send(:source_image_available?)
+    refute runner.instance_variable_get(:@tool_ctx)[:photo_source_present]
   end
 
   # API returns text-only response — Runner returns it directly
@@ -2808,6 +2825,82 @@ class RunnerTest < BotTest
 
       assert_includes build_runner(text: request, user: @user).run, 'Серебро на хвосте, море на листе.', request
     end
+  end
+
+  def test_mid_turn_correction_keeps_a_queued_action_without_running_another_tool
+    require_relative '../lib/telegram_reply_progress'
+    turn = TelegramReplyControls::Turn.new(nil)
+    progress = TelegramReplyProgress.new(api: nil, chat_id: 100, message_id: 15, thread_id: nil, turn: turn)
+    calls = 0
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) {
+      calls += 1
+      turn.correct('Опиши одним предложением, что будет на картинке', force: false)
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 23,
+                               task_type: 'image_generate', user_text: 'В очереди')
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'рыба' }),
+                          anthropic_text('На картинке будет серебристая рыба.'))
+
+    result = build_runner(text: 'Сгенерируй картинку с рыбой', user: @user, progress: progress).run
+
+    assert_includes result, 'На картинке будет серебристая рыба.'
+    assert_includes result, 'Задача #23'
+    assert_equal 1, calls
+    assert_empty FakeGptMaster.calls.last.fetch(:tools)
+    assert_includes FakeGptMaster.calls.last.fetch(:messages).to_json, 'Опиши одним предложением'
+  end
+
+  def test_force_correction_during_authorization_prevents_the_image_job_from_starting
+    require_relative '../lib/telegram_reply_progress'
+    turn = TelegramReplyControls::Turn.new(nil)
+    progress = TelegramReplyProgress.new(api: nil, chat_id: 100, message_id: 15, thread_id: nil, turn: turn)
+    jobs = []
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) { jobs << :queued })
+    FakeGptMaster.tool_decision = ->(_) do
+      assert_equal :accepted, turn.correct('Не запускай генерацию', force: true)
+      { allow: true, source: nil, omit_flags: [] }
+    end
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'рыба' }),
+                          anthropic_text('Генерация не запущена.'))
+
+    result = build_runner(text: 'Сгенерируй картинку с рыбой', user: @user, progress: progress).run
+
+    assert_equal 'Генерация не запущена.', result
+    assert_empty jobs
+  end
+
+  def test_corrected_reply_rejects_recalled_facts_removed_during_the_correction
+    require_relative '../lib/telegram_reply_progress'
+    turn = TelegramReplyControls::Turn.new(nil)
+    progress = TelegramReplyProgress.new(api: nil, chat_id: 100, message_id: 15, thread_id: nil, turn: turn)
+    question = 'Which nickname did we choose?'
+    fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Amber Badger', source: 'manual')
+    request = HindsightMemory::InlineRequest.new(100, { 'mode' => 'recall', 'question' => question })
+    recall = JSON.generate(chat_id: 100, status: 'ok', sources: [[fact.id, Digest::SHA256.hexdigest("name\0Amber Badger")]], answer: fact.content)
+    Agent::ToolRegistry.register(name: 'hindsight_recall', effect: :paid, description: 'memory', handler: ->(*) { flunk 'queued async recall' })
+    original_response = -> do
+      assert_equal :accepted, turn.correct('Ответь короче', force: false)
+      anthropic_text(fact.content)
+    end
+    corrected_response = -> do
+      fact.destroy!
+      anthropic_text(fact.content)
+    end
+    FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', { 'target' => 'question_subject' }),
+                          original_response, corrected_response)
+
+    HindsightMemory.stub(:available_for_lookup?, true) do
+      HindsightMemory.stub(:inline_available?, true) do
+        HindsightMemory.stub(:inline_request, request) do
+          HindsightMemory.stub(:inline_read, recall) do
+            result = build_runner(text: question, user: @user, message_id: 15, progress: progress).run
+            assert_equal HindsightMemory::MISS, result
+          end
+        end
+      end
+    end
+    assert_includes FakeGptMaster.calls.last.fetch(:messages).to_json, 'Ответь короче'
+    assert_includes FakeGptMaster.calls.last.fetch(:messages).to_json, 'Amber Badger'
   end
 
   def test_casual_time_references_do_not_trigger_a_search_or_replace_the_reply

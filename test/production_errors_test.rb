@@ -817,6 +817,50 @@ class MessageResponderCaptionTest < BotTest
     assert_equal "бот привет", text
   end
 
+  def test_captionless_sticker_is_stored_but_only_addressed_turns_reach_vision
+    require_relative '../lib/message_responder'
+
+    fake_bot = OpenStruct.new(api: Object.new)
+    sender = { id: @user.uid, first_name: 'Member', is_bot: false }
+    bot_sender = { id: 123456, first_name: 'Bot', is_bot: true }
+    private_chat = { id: @user.uid, type: 'private' }
+    group = { id: -1001, type: 'supergroup' }
+    sticker = { file_id: 'static', file_unique_id: 'sticker', width: 100, height: 100,
+                type: 'regular', is_animated: false, is_video: false }
+    sent_at = Time.now.to_i
+    private_message = Telegram::Bot::Types::Message.new(
+      message_id: 21, date: sent_at, chat: private_chat, from: sender, sticker: sticker
+    )
+    group_message = Telegram::Bot::Types::Message.new(
+      message_id: 22, date: sent_at, chat: group, from: sender, sticker: sticker
+    )
+    group_reply = Telegram::Bot::Types::Message.new(
+      message_id: 23, date: sent_at, chat: group, from: sender, sticker: sticker,
+      reply_to_message: { message_id: 20, date: sent_at, chat: group, from: bot_sender, text: 'Привет' }
+    )
+    dispatched = []
+    new_command = Commands::GptChat.method(:new)
+    capture = lambda do |context|
+      command = new_command.call(context)
+      command.define_singleton_method(:execute) do
+        dispatched << [context.message.message_id, context.cmd]
+        CommandResult.none
+      end
+      command
+    end
+
+    Commands::GptChat.stub(:new, capture) do
+      [private_message, group_message, group_reply].each do |message|
+        MessageResponder.new(bot: fake_bot, message: message, radio: nil).respond
+      end
+    end
+
+    assert_equal [[21, TelegramVisualAttachment::DEFAULT_PROMPT], [23, TelegramVisualAttachment::DEFAULT_PROMPT]], dispatched
+    saved = Message.where(role: 'user', message_id: [21, 22, 23]).order(:message_id)
+    assert_equal [[21, '[Стикер]'], [22, '[Стикер]'], [23, '[Стикер]']], saved.pluck(:message_id, :body)
+    assert saved.all? { |row| row.attachment_photo_file_id.nil? }
+  end
+
   # save_message uses caption for photo messages
   def test_save_message_stores_caption
     msg = OpenStruct.new(

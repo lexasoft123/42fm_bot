@@ -26,10 +26,11 @@ RUN bundle config set --local without development \
 # ---- Runtime: slim image with only what's needed at run time ----
 FROM ruby:4.0-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     sox \
     libsox-fmt-mp3 \
     opus-tools \
+    tzdata \
     libopenblas0-pthread \
     liblapacke \
     && rm -rf /var/lib/apt/lists/*

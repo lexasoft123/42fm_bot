@@ -6,6 +6,8 @@ require 'unicode_utils'
 require './lib/message_sender'
 require_relative 'telegram_reply_receipts'
 require_relative 'telegram_reply_controls'
+require_relative 'telegram_group_mentions'
+require_relative 'telegram_quiet_hours'
 require_relative 'image_job_status'
 require './lib/telegram_file'
 require './lib/reply_master'
@@ -86,19 +88,27 @@ class MessageResponder
   end
 
   def respond
-    return if !message.edit_date && TelegramReplyReceipts.pending?(@chat_id, message.message_id)
+    pending = TelegramReplyReceipts.pending?(@chat_id, message.message_id)
+    return if pending && !message.edit_date
+
+    @bot_mention = TelegramGroupMentions.prompt(message, bot&.api)
     already_saved = previously_saved?
     save_message unless already_saved
 
-    return if message.edit_date
-    return if stale_after_restart?
+    return if message.edit_date && (!@dispatch_mention_edit || pending)
+    return if !message.edit_date && stale_after_restart?
     return if TelegramReplyProgress.delivering?(@chat_id, message.message_id)
-    return if already_saved && already_answered?
+    return if (already_saved || message.edit_date) && already_answered?
     return if acknowledge_replayed_media
-    return if maybe_handle_admin_input
-    process_voice_message if message.voice && !super_admin_awaiting_input?
+    unless message.edit_date
+      return if maybe_handle_admin_input
+      process_voice_message if message.voice && !super_admin_awaiting_input?
+    end
 
     text = message.text || message.caption
+    if text.nil? && TelegramVisualAttachment.present?(message) && Commands::GptChat.addressed?(message)
+      text = TelegramVisualAttachment::DEFAULT_PROMPT
+    end
     return run_pending_audio_followup unless text
 
     cmd = UnicodeUtils.downcase(text)
@@ -110,7 +120,8 @@ class MessageResponder
       chat_id: @chat_id,
       radio: @radio,
       reply_master: @reply_master,
-      cmd: cmd
+      cmd: cmd,
+      bot_mention: @bot_mention
     )
 
     deliver_response(dispatch(ctx))
@@ -157,7 +168,7 @@ class MessageResponder
   # `/admin`, `жзяцля правила`, …) still get it.
   def error_notice_wanted?
     return @matched_command != Commands::FallbackReply if @matched_command
-    Commands::GptChat.addressed?(message)
+    !!@bot_mention || Commands::GptChat.addressed?(message)
   rescue => e
     LOGGER.warn "[chat=#{@chat_id}] #{self.class.name}#error_notice_wanted?: #{e.class}: #{e.message}"
     false
@@ -260,9 +271,12 @@ class MessageResponder
   end
 
   def dispatch(ctx)
-    Commands::REGISTRY.each do |klass|
+    registry = @dispatch_mention_edit ? [Commands::GptChat] : Commands::REGISTRY
+    registry.each do |klass|
       command = klass.new(ctx)
       if command.match?
+        return if [Commands::GptChat, Commands::FallbackReply].include?(klass) && TelegramQuietHours.quiet?(message)
+
         LOGGER.info "[chat=#{@chat_id}] #{self.class.name}#dispatch: matched #{klass.name}"
         @matched_command = klass
         return enqueue_answer(command) if @async_ai && klass == Commands::GptChat
@@ -390,6 +404,7 @@ class MessageResponder
     audio_src = message.audio || message.voice ||
                 (message.document if message.document&.mime_type&.start_with?('audio/'))
     photo_file_id = photo_attachment_file_id
+    body ||= TelegramVisualAttachment.history_label(message)
     # Persist media-only messages too (no caption) so `Commands::GptChat`
     # can walk back through recent rows to find an earlier audio upload, and
     # the agent's `view_image` tool can fetch an earlier photo. Body for a
@@ -399,12 +414,8 @@ class MessageResponder
     body ||= audio_src ? '[аудио]' : '[фото]'
 
     begin
-      if message.edit_date
-        existing = Message.find_by(chat_id: @chat_id, message_id: message.message_id)
-        if existing
-          existing.update(body: body, edited_at: Time.at(message.edit_date))
-          return
-        end
+      if message.edit_date && update_edited_message(body)
+        return
       end
 
       Message.create(
@@ -414,6 +425,7 @@ class MessageResponder
         message_thread_id: message.message_thread_id,
         forwarded: !message.forward_origin.nil?,
         edited_at: (message.edit_date ? Time.at(message.edit_date) : nil),
+        telegram_mention_seen: !!@bot_mention,
         attachment_file_id:   audio_src&.file_id,
         attachment_mime_type: (audio_src.respond_to?(:mime_type) ? audio_src.mime_type : nil),
         attachment_title:     attachment_title_from(audio_src),
@@ -434,6 +446,27 @@ class MessageResponder
     # `count % extract_every` cadence so real-text extraction fires on the
     # wrong message. Skip.
     maybe_extract_knowledge unless message.edit_date || media_only
+  end
+
+  def update_edited_message(body)
+    scope = Message.where(chat_id: @chat_id, message_id: message.message_id, role: 'user')
+    existing = scope.first
+    return false unless existing
+
+    scope = scope.where(id: existing.id).where('edited_at IS NULL OR edited_at <= ?', Time.at(message.edit_date))
+    attrs = { body: body, edited_at: Time.at(message.edit_date) }
+    seen = existing.telegram_mention_seen
+    if @bot_mention && !seen &&
+       !(seen.nil? && TelegramGroupMentions.mentioned_in_legacy_text?(existing.body, bot&.api))
+      # Claim against the same stored message and edit timestamp before dispatch.
+      # The marker survives duplicate delivery, later edits, and bot restarts.
+      @dispatch_mention_edit = scope.where(telegram_mention_seen: [false, nil])
+                                    .update_all(**attrs, telegram_mention_seen: true).positive?
+      return true if @dispatch_mention_edit
+    end
+    attrs[:telegram_mention_seen] = true if @bot_mention
+    scope.update_all(attrs)
+    true
   end
 
   # Pick the photo size whose file_id we persist for later `view_image`

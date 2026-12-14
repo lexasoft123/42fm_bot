@@ -4,6 +4,7 @@ require_relative 'telegram_rich_client'
 require_relative 'telegram_live_reply'
 require_relative 'telegram_tool_activity'
 require_relative 'telegram_reply_controls'
+require_relative 'telegram_pinned_activity'
 
 # Shows Telegram progress during generation and schedules
 # the reveal of the finalized reply off the update listener.
@@ -74,6 +75,8 @@ class TelegramReplyProgress
   def track
     checkpoint!
     @started_at = @clock.call
+    @pinned_activity = TelegramPinnedActivity.for(api: @api, chat_id: @target[:chat_id],
+                                                 thread_id: @target[:message_thread_id]) if @turn && !@private_chat
     call(:thinking)
     heartbeat = Concurrent::TimerTask.new(execution_interval: HEARTBEAT_TICK) { call }
     heartbeat.execute
@@ -84,6 +87,7 @@ class TelegramReplyProgress
     heartbeat&.shutdown
     # Finish any generation status update before the answer draft starts.
     @progress_lock.synchronize { @finished = true }
+    @pinned_activity&.finish
     if @turn&.interrupted?
       @live_reply.close
     elsif !completed
@@ -104,6 +108,28 @@ class TelegramReplyProgress
 
   def checkpoint!
     @turn&.checkpoint!
+    if @provider_stream_thread == Thread.current && @turn&.correction_pending?(force_only: true)
+      throw :telegram_answer_corrected
+    end
+  end
+
+  def open_corrections
+    @turn&.open_corrections
+  end
+
+  def correction_pending?
+    @turn&.correction_pending?
+  end
+
+  def finish_corrections
+    @turn&.finish_corrections || []
+  end
+
+  def during_provider_request
+    @provider_stream_thread = Thread.current
+    yield
+  ensure
+    @provider_stream_thread = nil
   end
 
   def tool_started(name, id: name)
@@ -125,16 +151,15 @@ class TelegramReplyProgress
       can_draft = draft_available? && !busy
       rich = !busy && rich_preview_enabled?
       now = @clock.call
+      status = @activity.status
       if can_draft || rich
         if phase
           return if @live_reply.message_id || @live_reply.preview_pending?
         else
-          status = @activity.status
           thinking = rich && !@thinking_draft_visible && @started_at && now - @started_at >= THINKING_MESSAGE_DELAY
           return if @live_reply.flush(drafts: can_draft, rich: rich, thinking: thinking, status: status.text)
         end
       end
-      status ||= @activity.status
       return if @last_update && now - @last_update < heartbeat_interval(status)
 
       @last_update = now
@@ -145,6 +170,7 @@ class TelegramReplyProgress
     rescue StandardError => e
       LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram typing failed: #{e.class}"
     ensure
+      @pinned_activity&.update(status.headline, now: now) if status
       @progress_lock.unlock
     end
   end

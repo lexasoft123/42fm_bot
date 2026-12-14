@@ -163,9 +163,9 @@ class GptChatExecuteTest < BotTest
     )
   end
 
-  def command(text, type: 'private', bot: nil)
+  def command(text, type: 'private', bot: nil, message: nil)
     ctx = CommandContext.new(
-      bot: bot, message: msg(text, type: type), user: @user,
+      bot: bot, message: message || msg(text, type: type), user: @user,
       chat_id: -100123, radio: nil, reply_master: nil, cmd: text.downcase
     )
     c = Commands::GptChat.new(ctx)
@@ -190,6 +190,68 @@ class GptChatExecuteTest < BotTest
     assert_equal 'ok', command('!Бот, А что с Эфиром?', type: 'supergroup').execute.payload
     assert_equal 'А что с Эфиром?', Agent::Runner.last_kwargs[:text]
     assert_equal '!Бот, А что с Эфиром?', Agent::Runner.last_kwargs[:original_request_text]
+  end
+
+  def test_sticker_only_uses_original_static_sticker_without_exposing_a_photo_source
+    source = msg(nil, type: 'private')
+    source.sticker = OpenStruct.new(file_id: 'static-webp', is_animated: false, is_video: false,
+                                    thumbnail: OpenStruct.new(file_id: 'smaller-thumb'))
+    pixels = { data: 'dm9jYWw=', media_type: 'image/webp' }
+    fetch = lambda do |_api, file_id, chat_id:|
+      assert_equal 'static-webp', file_id
+      assert_equal -100123, chat_id
+      pixels
+    end
+
+    TelegramFile.stub(:download_visual_preview, fetch) do
+      assert_equal 'ok', command(TelegramVisualAttachment::DEFAULT_PROMPT, message: source).execute.payload
+    end
+
+    args = Agent::Runner.last_kwargs
+    assert_equal TelegramVisualAttachment::DEFAULT_PROMPT, args[:text]
+    assert_equal pixels.merge(kind: :sticker, thumbnail: false), args[:visual_preview]
+    assert_nil args[:image]
+    refute args[:photo_source_present]
+  end
+
+  def test_reply_to_a_gif_uses_only_its_thumbnail_in_the_same_forum_topic
+    source = msg('бот что здесь?', type: 'supergroup')
+    source.chat.is_forum = true
+    source.message_thread_id = 5
+    source.reply_to_message = OpenStruct.new(
+      message_id: 99, chat: source.chat, message_thread_id: 5,
+      animation: OpenStruct.new(file_id: 'animation-mp4', thumbnail: OpenStruct.new(file_id: 'gif-frame'))
+    )
+    pixels = { data: 'dm9jYWw=', media_type: 'image/jpeg' }
+    fetch = lambda do |_api, file_id, chat_id:|
+      assert_equal 'gif-frame', file_id
+      assert_equal -100123, chat_id
+      pixels
+    end
+
+    TelegramFile.stub(:download_visual_preview, fetch) do
+      assert_equal 'ok', command(source.text, message: source).execute.payload
+    end
+    assert_equal pixels.merge(kind: :animation, thumbnail: true), Agent::Runner.last_kwargs[:visual_preview]
+    refute Agent::Runner.last_kwargs[:photo_source_present]
+
+    source.reply_to_message.message_thread_id = 6
+    TelegramFile.stub(:download_visual_preview, ->(*) { flunk 'downloaded a preview from another topic' }) do
+      command(source.text, message: source).execute
+    end
+    assert_nil Agent::Runner.last_kwargs[:visual_preview]
+  end
+
+  def test_animated_sticker_without_a_thumbnail_has_a_visible_fallback
+    source = msg(nil, type: 'private')
+    source.sticker = OpenStruct.new(file_id: 'sticker-tgs', is_animated: true, is_video: false)
+
+    TelegramFile.stub(:download_visual_preview, ->(*) { flunk 'downloaded the full animation' }) do
+      result = command(TelegramVisualAttachment::DEFAULT_PROMPT, message: source).execute
+      assert_equal TelegramVisualAttachment::UNAVAILABLE_REPLY, result.payload
+    end
+
+    assert_nil Agent::Runner.last_kwargs
   end
 
   def test_wordplay_questions_deliver_the_agent_answer

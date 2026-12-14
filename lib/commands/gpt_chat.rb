@@ -1,6 +1,7 @@
 require 'base64'
 require 'unicode_utils'
 require_relative '../telegram_file'
+require_relative '../telegram_visual_attachment'
 require_relative '../audio_attachment'
 require_relative '../pending_audio_request'
 require_relative '../chat_history_window'
@@ -19,6 +20,7 @@ module Commands
     # MessageResponder asks it when an error fires before dispatch.
     def self.addressed?(message)
       text = message.text || message.caption
+      text ||= TelegramVisualAttachment::DEFAULT_PROMPT if TelegramVisualAttachment.present?(message)
       addressed_cmd?(message, text && UnicodeUtils.downcase(text))
     end
 
@@ -47,7 +49,7 @@ module Commands
     end
 
     def match?
-      self.class.addressed_cmd?(message, cmd)
+      !@ctx.bot_mention.nil? || self.class.addressed_cmd?(message, cmd)
     end
 
     def execute(turn: nil)
@@ -55,19 +57,23 @@ module Commands
       # a track shared after "бот погода" must not replay an old cover request.
       PendingAudioRequest.clear(chat_id, user.uid) if user
 
-      if cmd&.match?(SUMMON)
+      original = message.text || message.caption || cmd
+      addressed_text = @ctx.bot_mention || original
+      if addressed_text == '' && (TelegramVisualAttachment.present?(message) || message.photo.present?)
+        addressed_text = TelegramVisualAttachment::DEFAULT_PROMPT
+      end
+      if cmd&.match?(SUMMON) || addressed_text == ''
         return CommandResult.text('Я здесь. Чем помочь?', reply_to_message_id: message.message_id)
       end
 
       m = cmd&.match(PATTERN)
-      original = message.text || message.caption || cmd
-      original_match = original&.match(PATTERN)
-      text = original_match ? original_match[:text] : original
+      original_match = addressed_text&.match(PATTERN)
+      text = original_match ? original_match[:text] : addressed_text
 
       # Phrase harvesting stays gated on explicit addressing (prefix or
       # reply-to-bot) — bare DM small talk («ты молодец») must not feed
       # the Phrase collection.
-      explicitly_addressed = !m.nil? || reply_to_bot?
+      explicitly_addressed = !m.nil? || !@ctx.bot_mention.nil? || reply_to_bot?
       phrase = explicitly_addressed ? maybe_save_phrase(text) : nil
       forum_chat = AudioAttachment.forum?(message)
       thread_id = message.message_thread_id if forum_chat
@@ -77,10 +83,17 @@ module Commands
 
       photo_message, file_id = photo_source(thread_id, forum_chat: forum_chat)
       replied_image = download_photo(file_id) if file_id
+      visual_message = visual_source(forum_chat: forum_chat) unless photo_message
+      if visual_message
+        visual_preview = TelegramVisualAttachment.preview(bot&.api, visual_message, chat_id: chat_id)
+        unless visual_preview
+          return CommandResult.text(TelegramVisualAttachment::UNAVAILABLE_REPLY, reply_to_message_id: message.message_id)
+        end
+      end
       audio = attached_audio
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
       history = context_with_live_reply(get_chat_context, reply_source)
-      history = context_with_linked_photo(history, reply_source, thread_id, forum_chat: forum_chat) unless photo_message
+      history = context_with_linked_photo(history, reply_source, thread_id, forum_chat: forum_chat) unless photo_message || visual_message
       local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
       if local_lookup&.clarify
         return CommandResult.text('Раздели запрос на то, что искать в истории и фактах чата, и отдельный запрос для интернета.',
@@ -95,7 +108,7 @@ module Commands
           local_chat_lookup: !local_lookup.nil?,
           public_nickname_search: local_lookup&.public_search,
           radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,
-          image: replied_image, phrase: phrase, audio: audio,
+          image: replied_image, visual_preview: visual_preview, phrase: phrase, audio: audio,
           photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,
           reply_to_message_id: message.reply_to_message&.message_id,
           message_id: message.message_id,
@@ -219,7 +232,19 @@ module Commands
       text
     end
 
+    def visual_source(forum_chat:)
+      topic_scoped = forum_chat || message.chat&.type == 'private'
+      [message, message.reply_to_message].compact.find do |candidate|
+        next if candidate.chat && candidate.chat.id != chat_id
+        next if topic_scoped && candidate.message_thread_id != message.message_thread_id
+
+        TelegramVisualAttachment.present?(candidate)
+      end
+    end
+
     def photo_source(thread_id, forum_chat: false)
+      return if TelegramVisualAttachment.present?(message)
+
       [message, message.reply_to_message].compact.each do |candidate|
         next if forum_chat && candidate.message_thread_id != thread_id
 

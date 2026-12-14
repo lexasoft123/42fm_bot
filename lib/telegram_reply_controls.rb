@@ -15,6 +15,9 @@ module TelegramReplyControls
       @source = source
       @draft_id = SecureRandom.random_number(2**31 - 1) + 1
       @state = Concurrent::AtomicReference.new(:running)
+      @correction_lock = Mutex.new
+      @corrections = []
+      @correction_count = 0
     end
 
     def stop!
@@ -39,6 +42,38 @@ module TelegramReplyControls
 
     def interrupted?
       @state.get == :interrupted
+    end
+
+    def open_corrections
+      @correction_lock.synchronize { @accepting_corrections = running? }
+    end
+
+    def correct(text, force:)
+      @correction_lock.synchronize do
+        return :inactive unless @accepting_corrections && running?
+        return :limit if @correction_count >= 5
+
+        @corrections << text
+        @force_correction ||= force
+        @correction_count += 1
+        :accepted
+      end
+    end
+
+    def correction_pending?(force_only: false)
+      @correction_lock.synchronize do
+        running? && (force_only ? @force_correction : @corrections.any?)
+      end
+    end
+
+    # Close acceptance atomically when there is nothing left to incorporate.
+    def finish_corrections
+      @correction_lock.synchronize do
+        pending, @corrections = @corrections, []
+        @force_correction = false
+        @accepting_corrections = false if pending.empty?
+        pending
+      end
     end
 
     def checkpoint!
@@ -109,6 +144,15 @@ module TelegramReplyControls
       end
     rescue StandardError => e
       LOGGER.error "Telegram interrupted reply recovery failed: #{e.class}"
+    end
+  end
+
+  def correct(message, text, force:)
+    @lock.synchronize do
+      turn = @active[scope(message)]
+      return :inactive unless turn && turn.source.from.id == message.from.id
+
+      turn.correct(text, force: force)
     end
   end
 
