@@ -86,6 +86,7 @@ end
 
 Agent::ToolRegistry.register(
   name: 'compose_song', effect: :paid,
+  evidence_arguments: %w[theme lyrics chorus music_requirements revision_feedback title artist genre instrumental negative_tags],
   description: 'Генерирует песню через Suno AI. Заполни тему и передай точные музыкальные требования отдельным полем. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
@@ -151,6 +152,8 @@ Agent::ToolRegistry.register(
     }
     if ctx[:verified_sources]
       brief[:verified_sources] = ctx[:verified_sources]
+      brief[:verified_fact_refs] = ctx[:verified_fact_refs] if ctx[:verified_fact_refs]
+      brief[:verified_request] = ctx[:verified_request] if ctx[:verified_request]
       brief[:verified_kind] = ctx[:verified_kind]
     end
     if !revision_key && (source_id = ctx[:song_brief_id])

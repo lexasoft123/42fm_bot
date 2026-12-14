@@ -77,7 +77,7 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, visual_preview: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
       @progress = progress if user_initiated
       @text       = text
       @context    = context
@@ -86,6 +86,7 @@ module Agent
       @public_nickname_search = public_nickname_search
       @photo_source_present = photo_source_present || !image.nil?
       @image      = image if image.is_a?(Hash) && image[:data].to_s != ''
+      @visual_preview = visual_preview if !@image && visual_preview.is_a?(Hash) && !visual_preview[:data].to_s.empty?
       @phrase     = phrase
       @audio      = audio
       @radio      = radio
@@ -123,7 +124,7 @@ module Agent
       # that haven't defined an `agent_vision` setting.
       @setting   = pick_setting
       @api_type  = GptMaster.resolve_setting(@setting)[:api_type]
-      @vision_image = @setting == 'agent_vision' ? @image : nil
+      @vision_image = @setting == 'agent_vision' ? (@image || @visual_preview) : nil
       @pixels_available = !@vision_image.nil?
       @explicit_photo_ids = explicit_photo_message_ids
       @current_photo_required = referenced_attached_photo?
@@ -149,7 +150,11 @@ module Agent
       @text_search_covered = []
       @text_search_sources = []
       @read_dependencies = ReadDependencies.new
+      @batch_read_kinds = Set.new
+      @action_prerequisites = {}
+      @action_deliverables = {}
       @pending_prerequisites = {}
+      @dependent_action_receipts = {}
       @loaded_quote_rows = []
       @search_fallback_links = []
       @weather_city_coverage = Hash.new { |hash, key| hash[key] = [] }
@@ -189,7 +194,7 @@ module Agent
     end
 
     def pick_setting
-      return 'agent' unless @image
+      return 'agent' unless @image || @visual_preview
       has_vision = Settings.chat_gpt&.dig('settings')&.key?('agent_vision')
       has_vision ? 'agent_vision' : 'agent'
     end
@@ -214,17 +219,25 @@ module Agent
     def run
       @deferred_recall_receipt = nil
       reset_turn_metrics
-      result = run_inner
+      @progress.open_corrections if @progress.respond_to?(:open_corrections)
+      result = catch(:telegram_answer_corrected) { run_inner }
+      result = finish_turn_corrections(result)
+      if @answering_correction
+        result = discard_stale_recall(result)
+        @turn_status = classify_turn_status(result)
+        return with_search_fallback_links(result)
+      end
       result = SongRevision::OFFER if @offer_song_revision && !trusted_simple_acknowledgement
       if @last_status_display && !status_only_request? && !result.to_s.empty?
         status = sanitize_telegram_identity_links(@last_status_display)
         result = "#{status}\n#{result}" unless result.include?(status)
       end
+      image_pending = @pending_prerequisites.keys.any? { |key| key.first == 'generate_image' }
       if compound_image_reply?
         notice = if @compound_image_receipts.any?
           @compound_image_receipts.join("\n")
-        elsif @pending_prerequisites.key?('generate_image')
-          ReadDependencies::UNAVAILABLE
+        elsif image_pending
+          'Для иллюстрации нужны подтверждённые данные. Задача не запущена.'
         else
           @image_failure_notice || (@last_action_tool == 'generate_image' && deterministic_action_fallback) || 'Иллюстрация не запущена.'
         end
@@ -234,15 +247,17 @@ module Agent
         end
         notices = @compound_image_receipts.presence || [notice]
         result = notices.reduce(result) { |reply, message| join_image_reply(reply, message) }
-      elsif @pending_prerequisites.any?
-        result = [deterministic_action_fallback, ReadDependencies::UNAVAILABLE].compact.join("\n")
+      end
+      if @pending_prerequisites.any? && !(compound_image_reply? && image_pending && @compound_image_receipts.empty? &&
+                                         @pending_prerequisites.keys.all? { |key| key.first == 'generate_image' })
+        result = join_image_reply(result, deterministic_action_fallback(include_unverified: false))
+        result = join_image_reply(result, ReadDependencies::UNAVAILABLE)
       end
       @turn_status = classify_turn_status(result)
       if @public_nickname_search && !public_nickname_web?
         result = [result, 'Для поиска фото в интернете укажи публичное имя или пришли ссылку.'].join("\n\n")
       end
-      return HindsightMemory::MISS if @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
-      with_search_fallback_links(result)
+      with_search_fallback_links(discard_stale_recall(result))
     rescue GptMaster::RefusalError
       @turn_status = 'provider_refusal'
       reply = deterministic_status_fallback || deterministic_action_fallback || (@user_initiated ? 'Провайдер модели отклонил запрос.' : '')
@@ -260,6 +275,8 @@ module Agent
     end
 
     def run_inner
+      return 'Сейчас недоступна модель для просмотра вложения.' if @visual_preview && !@vision_image
+
       personal_event_context?
       if @personal_event_unresolved
         return 'Ты спрашиваешь о событии с участником чата или хочешь общую информацию о болезни?'
@@ -280,6 +297,7 @@ module Agent
       end
       system_prompt, user_content = build_initial_content
       messages = build_initial_messages(user_content)
+      @correction_context = [messages, system_prompt] if @progress.respond_to?(:finish_corrections)
       tools    = if @tools_enabled
         exclusions = @excluded_tools.dup
         exclusions |= HindsightMemory::TOOLS unless @user_initiated && HindsightMemory.available_for_lookup?(@chat_id)
@@ -586,6 +604,7 @@ module Agent
            tool_calls.any? { |call| call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text' }
           @compound_recall = true
         end
+        @batch_read_kinds.clear
         if parallel_read_batch?(tool_calls) || (tool_calls.one? && inline_recall_call?(tool_calls.first))
           append_parallel_reads(messages, tool_calls)
           next
@@ -601,22 +620,18 @@ module Agent
         # Resolve web reads before a same-batch action. A rejected search has
         # no evidence to wait for and must not suppress a separately authorized action.
         reads, others = ordered_calls.partition do |call|
-          inline_recall_call?(call) || call[:name] == 'fetch_page' || (call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text')
+          inline_recall_call?(call) || call[:name] == 'fetch_page' ||
+            (!duplicate_lookup && %w[knowledge_search load_messages].include?(call[:name])) ||
+            (call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text')
         end
-        @web_read_executed = false
         (reads + others).each do |tc|
-          if @web_read_executed && !reads.include?(tc) && !%i[read external_read].include?(ToolRegistry.find(tc[:name])&.effect)
-            messages << build_tool_result_message(tc[:id], 'Действие ещё не выполнено. Прочитай результаты поиска и затем вызови его отдельно, если требуется.')
-            next
-          end
           if inline_recall_call?(tc)
             append_parallel_reads(messages, [tc])
-            @web_read_executed = true
             next
           end
           generate_image_called = true if tc[:name] == 'generate_image'
           tool_t0  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          result   = execute_tool(tc[:name], tc[:input])
+          result   = execute_tool(tc[:name], tc[:input], same_batch: !reads.include?(tc))
           sqlite_evidence << result.to_s[0, 4000] if tc[:name] == 'knowledge_search' && sqlite_evidence.size < 3
           tool_ms  = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - tool_t0) * 1000).round
           alog :info, "  #{tc[:name]} took=#{tool_ms}ms result_chars=#{result.length}"
@@ -626,6 +641,7 @@ module Agent
           end
         end
 
+        interrupt_for_correction!
         return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
         if compound_image_reply? && tool_calls.any? { |call| call[:name] == 'generate_image' }
           draft = extract_text(raw).to_s.strip
@@ -912,6 +928,74 @@ module Agent
     end
 
     def request_model(messages, system_prompt, tools, live_answer: false)
+      interrupt_for_correction!
+      response = if @progress.respond_to?(:during_provider_request)
+        @progress.during_provider_request { call_model(messages, system_prompt, tools, live_answer: live_answer) }
+      else
+        call_model(messages, system_prompt, tools, live_answer: live_answer)
+      end
+      interrupt_for_correction!
+      response
+    end
+
+    def interrupt_for_correction!
+      throw :telegram_answer_corrected if @progress.respond_to?(:correction_pending?) && @progress.correction_pending?
+    end
+
+    def finish_turn_corrections(result)
+      return result unless @progress.respond_to?(:finish_corrections)
+
+      while (corrections = @progress.finish_corrections).any?
+        if @correction_context
+          messages, system_prompt = @correction_context
+          complete_interrupted_tool_turn(messages)
+        else
+          system_prompt, content = build_initial_content
+          messages = build_initial_messages(content)
+          @correction_context = [messages, system_prompt]
+        end
+        @answering_correction = true
+        guidance = 'Учти уточнение и уже полученные результаты. Новые инструменты недоступны. ' \
+                   'Если данных для уточнения не хватает, скажи об этом.'
+        append_user_nudge(messages, "Уточнение автора к текущему ответу: #{corrections.to_json}\n#{guidance}")
+        raw = catch(:telegram_answer_corrected) { request_model(messages, system_prompt, []) }
+        next unless raw && extract_tool_calls(raw).empty?
+
+        corrected = extract_text(raw).to_s.strip
+        next if corrected.empty?
+
+        result = finalize_output(corrected, messages: messages, system_prompt: system_prompt,
+                                tools: [], iteration: MAX_ITERATIONS, correction_allowed: false)
+      end
+      return result unless @answering_correction
+
+      receipt = deterministic_action_fallback
+      receipts = (@compound_image_receipts + [receipt]).compact.uniq
+      return result.presence || SAFE_FAILURE_REPLY if receipts.empty?
+
+      receipts.reduce(result) { |reply, notice| join_image_reply(reply, notice) }
+    end
+
+    def complete_interrupted_tool_turn(messages)
+      index = messages.rindex { |message| (message[:role] || message['role']) == 'assistant' }
+      return unless index
+
+      assistant = messages.fetch(index).with_indifferent_access
+      if anthropic?
+        ids = Array(assistant[:content]).filter_map { |block| block[:id] if block.is_a?(Hash) && block[:type] == 'tool_use' }
+        sent = messages.drop(index + 1).flat_map do |message|
+          Array(message[:content]).filter_map { |block| block[:tool_use_id] if block.is_a?(Hash) && block[:type] == 'tool_result' }
+        end
+      else
+        ids = Array(assistant[:tool_calls]).map { |call| call[:id] }
+        sent = messages.drop(index + 1).filter_map { |message| message[:tool_call_id] || message['tool_call_id'] }
+      end
+      (ids - sent).each do |id|
+        messages << build_tool_result_message(id, 'Вызов прерван уточнением пользователя до получения результата.')
+      end
+    end
+
+    def call_model(messages, system_prompt, tools, live_answer:)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       statistic_ready = statistic_answer_ready?
       if statistic_ready
@@ -994,6 +1078,10 @@ module Agent
         content += "\n[Для ответа по памяти с проверкой источников доступен hindsight_recall. Если одна часть вопроса о прошлом чата, а другая о независимом публичном источнике, предпочитай hindsight_recall и текстовый google_search в одном ходе: результаты обоих придут сюда. knowledge_search подходит для просмотра отдельных строк базы. В публичный поиск передавай только публичный предмет запроса.]"
       end
       content += "\n\n#{audio_hint}" if @audio
+      if @visual_preview
+        kind = @visual_preview[:kind] == :animation ? 'GIF' : 'стикера'
+        content += "\n[Приложен #{@visual_preview[:thumbnail] ? 'один кадр' : 'рисунок'} #{kind}. Опирайся на видимое; не угадывай движение или звук.]"
+      end
       if exact_quote_request?
         if quote_explanation_requested?
           content += "\n[Дай цитату первой. Объяснение её смысла вынеси в отдельный абзац с пометкой «Пояснение:».]"
@@ -1182,6 +1270,7 @@ module Agent
         outputs[job.id] = ToolAuthorization::DENIAL
         true
       end
+      interrupt_for_correction! unless jobs.empty?
       outcomes = ParallelReads.run(jobs, progress: @progress, seconds: recall_requests.empty? ? ParallelReads::BATCH_SECONDS : HindsightMemory::INLINE_SECONDS)
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
       jobs.each do |job|
@@ -1189,15 +1278,15 @@ module Agent
         if (request = recall_requests[job.id]) && !result.failed
           raw = JSON.parse(result.text) rescue nil
           rendered = HindsightMemory.render(request, raw)
-          @inline_recall_results << [request, raw, rendered]
+          @inline_recall_results << [request, raw, rendered, "#{job.name} #{job.args.to_json}"]
           result = result.with(text: rendered, failed: rendered == HindsightMemory::OFFLINE || raw['sources'].blank? || rendered == HindsightMemory::MISS)
         end
         text = result.text
         @inline_recall_reply = text if job.name == 'hindsight_recall'
         @parallel_evidence[[job.name, job.args]] = result
         @read_dependencies.record(:read, "#{job.name} #{job.args.to_json}", text) if %w[weather hindsight_recall].include?(job.name) && !result.failed
+        @batch_read_kinds.add(%w[google_search fetch_page].include?(job.name) ? :web : :read)
         if job.name == 'google_search'
-          @web_read_executed = true
           record_search_discovery(*result.evidence) if result.evidence
           outputs[job.id] = if statistic_search_ids.include?(job.id)
             statistic_search_output(text, result.evidence&.last)
@@ -1207,7 +1296,6 @@ module Agent
         elsif job.name == 'fetch_page'
           url = job.args.fetch('url')
           @pages_attempted << url
-          @web_read_executed = true
           record_page(*result.evidence) if result.evidence
           @failed_direct_page = result.failed || text == WebSearch::PAGE_UNAVAILABLE if url == preferred_page_url
           outputs[job.id] = text.first(16_000)
@@ -1228,10 +1316,13 @@ module Agent
       definitions.any? { |definition| (definition[:name] || definition.dig(:function, :name)) == name }
     end
 
-    def execute_tool(name, input)
+    def execute_tool(name, input, same_batch: false)
       return @compound_image_acknowledgement if name == 'generate_image' && @compound_image_acknowledgement
 
       @progress.checkpoint! if @progress.respond_to?(:checkpoint!)
+      if @progress.respond_to?(:correction_pending?) && @progress.correction_pending?
+        return 'Действие не выполнено: автор прислал уточнение к запросу.'
+      end
       @web_tool_seen = true if %w[fetch_page google_search].include?(name)
       @turn_tool_calls += 1 if @turn_metrics_active
       unless @tools_enabled
@@ -1382,7 +1473,7 @@ module Agent
 
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && factual_search_required?
         query = input['query'].to_s.strip.downcase.gsub(/\s+/, ' ')
-        limit = @pending_prerequisites.value?('web') ? 3 : 2
+        limit = @pending_prerequisites.values.any? { |kind| kind != 'read' } ? 3 : 2
         if query.empty? || @text_search_queries.size >= limit || @text_search_queries.include?(query)
           return 'Поисковый лимит исчерпан или запрос повторяется; сообщи, что проверить не удалось.'
         end
@@ -1457,31 +1548,40 @@ module Agent
         @timed_out_proposal = nil
         @action_timeout_reply = nil
       end
-      prerequisite = @pending_prerequisites[name] || decision.prerequisite
-      if %w[web read].include?(prerequisite)
-        @pending_prerequisites[name] = prerequisite
-        consumed = name == 'generate_image' ? input.slice('prompt') : input.slice(*tool.parameters.keys.map(&:to_s))
-        citations = @read_dependencies.verify(prerequisite, @text, tool.name, consumed) do |payload, instruction|
-          seconds = prerequisite == 'web' ? 50 : 25
-          web_inventory = [ReadDependencies::WEB_VERIFY, ReadDependencies::ILLUSTRATION_WEB_VERIFY].include?(instruction)
-          illustration_audit = name == 'generate_image' && instruction == ReadDependencies::WEB_AUDIT
+      input = input.merge(decision.omit_flags.to_h { |key| [key, false] }) if name != 'generate_image' && decision.omit_flags.any?
+      scope = dependency_scope(name, decision)
+      return 'Укажи, какой из запрошенных результатов создаёт этот вызов.' unless scope
+      return @dependent_action_receipts.fetch(scope) if @dependent_action_receipts.key?(scope)
+
+      if ReadDependencies::KINDS.key?(decision.prerequisite)
+        @action_prerequisites[scope] ||= {
+          kind: decision.prerequisite, request: dependency_instruction(decision, scope), condition: decision.lookup_condition
+        }
+      end
+      if (dependency = @action_prerequisites[scope])
+        prerequisite = dependency.fetch(:kind)
+        @pending_prerequisites[scope] = prerequisite
+        if same_batch && @batch_read_kinds.intersect?(ReadDependencies::KINDS.fetch(prerequisite))
+          return 'Действие ещё не выполнено. Используй результаты нужного поиска или чтения и повтори только этот вызов.'
+        end
+        consumed = input.slice(*(tool.evidence_arguments || tool.parameters.keys.map(&:to_s)))
+        consumed = consumed.merge('condition' => dependency[:condition]) if dependency[:condition]
+        citations = @read_dependencies.verify(prerequisite, dependency.fetch(:request), tool.name, consumed) do |payload, instruction|
+          seconds = prerequisite == 'read' ? 25 : 50
           Timeout.timeout(seconds) do
-            new_gpt([{ role: 'user', content: payload }], instruction,
-                    extended_thinking: !(web_inventory || illustration_audit)).call
+            new_gpt([{ role: 'user', content: payload }], instruction, extended_thinking: false).call
           end
         end
-        unless citations
-          retry_message = if name == 'generate_image' && prerequisite == 'web' &&
-                             compound_image_reply? && @opened_search_pages.any?
-            ReadDependencies::ILLUSTRATION_RETRY
-          else
-            ReadDependencies::RETRY
-          end
-          return [retry_message, @read_dependencies.missing].compact.join("\n")
-        end
-        return ReadDependencies::RETRY if prerequisite == 'read' && @inline_recall_results.any? { |request, raw, original| HindsightMemory.render(request, raw) != original }
-        effective_ctx = effective_ctx.merge(verified_sources: citations, verified_kind: prerequisite)
-        @pending_prerequisites.delete(name)
+        return [ReadDependencies::RETRY, @read_dependencies.missing].compact.join("\n") unless citations
+
+        cited_sources = citations.map { |citation| citation.fetch('source') }
+        cited_recalls = @inline_recall_results.select { |_, _, _, source| cited_sources.include?(source) }
+        return ReadDependencies::RETRY if cited_recalls.any? { |request, raw, original, _| HindsightMemory.render(request, raw) != original }
+
+        fact_refs = cited_recalls.flat_map { |_, raw, _, _| raw.fetch('sources') }.uniq
+        effective_ctx = effective_ctx.merge(verified_sources: citations, verified_kind: prerequisite,
+                                            verified_request: dependency.fetch(:request), verified_fact_refs: fact_refs.presence)
+        @pending_prerequisites.delete(scope)
       end
       if name == 'google_search'
         return 'Поисковый запрос пуст или слишком длинный.' unless input.is_a?(Hash) && valid_search_query?(input['query'])
@@ -1499,28 +1599,33 @@ module Agent
       end
       @photo_search_attempted = true if compound_photo
       @text_search_queries << query if query
-      if name != 'generate_image' && decision.omit_flags.any?
-        input = input.merge(decision.omit_flags.to_h { |key| [key, false] })
-      end
+      multiple_outputs = scope.length > 1 || decision.multiple_instances
       if name == 'compose_song' && @user_initiated
         revision = SongRevision.lookup(@tool_ctx, @text)
         source = decision.source
         effective_ctx = effective_ctx.merge(song_revision: revision, request_text: source ? source.fetch('msg') : @text,
-          song_brief_id: (source&.fetch('id') || @message_id unless decision.multiple_instances))
-        @single_song = decision.single_result
+          song_brief_id: (source&.fetch('id') || @message_id unless multiple_outputs))
+        @single_song = decision.single_result && !multiple_outputs
       end
 
       if name == 'generate_image'
         cache_key = image_effective_cache_key(input, effective_ctx)
-        cache_key = [cache_key, input['prompt']] if decision.multiple_instances && citations.present?
+        cache_key = [cache_key, scope] if scope.length > 1
       end
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
       return yield(tool, input, effective_ctx, decision) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
-      @web_read_executed = true if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
-      result = with_tool_progress(tool.name) { tool.handler.call(input, effective_ctx) }
+      if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
+        @batch_read_kinds.add(:web)
+      elsif %i[read external_read].include?(tool.effect) || HindsightMemory::TOOLS.include?(name)
+        @batch_read_kinds.add(:read)
+      end
+      result = with_tool_progress(tool.name) do
+        interrupt_for_correction!
+        tool.handler.call(input, effective_ctx)
+      end
       @read_dependencies.record(:read, "#{name} #{input.to_json}", result) if %i[read external_read].include?(tool.effect) &&
         !%w[google_search fetch_page calculate].include?(name) && result.is_a?(String) &&
         (name != 'load_messages' || result.start_with?('[{')) && !ParallelReads.failed?(name, result)
@@ -1544,7 +1649,7 @@ module Agent
       @local_radio_resolved = true if local_intent && @text.to_s.match?(local_intent)
       if result.is_a?(Agent::ToolResult) && result.action?
         @last_action_tool = name
-        @grounded_single_artifact = decision.single_result && citations.present? && result.action_status == 'queued' &&
+        @grounded_single_artifact = decision.single_result && !multiple_outputs && citations.present? && result.action_status == 'queued' &&
           %w[compose_song generate_image].include?(name) && !(name == 'generate_image' && compound_image_reply?)
       end
       if name == 'task_status' && result.is_a?(Agent::ToolResult) && result.action?
@@ -1556,10 +1661,13 @@ module Agent
         @unavailable_view = true if !result.is_a?(Agent::ToolResult) || !result.image?
       end
       materialized = materialize_result(result)
+      if (scope.length > 1 || citations.present?) && result.is_a?(Agent::ToolResult) && result.action? && %w[queued sent].include?(result.action_status)
+        @dependent_action_receipts[scope] = materialized
+      end
       if name == 'generate_image' && result.is_a?(Agent::ToolResult) && result.action_status == 'queued' &&
          (receipt = trusted_simple_acknowledgement)
         @compound_image_receipts |= [receipt]
-        @compound_image_acknowledgement = receipt if compound_image_reply? && !decision.multiple_instances
+        @compound_image_acknowledgement = receipt if compound_image_reply? && !multiple_outputs
       end
       @current_view_id = nil
       record_task_status_evidence(materialized) if name == 'task_status'
@@ -1593,6 +1701,34 @@ module Agent
         @photo_search_outcome = failure
       end
       failure
+    end
+
+    def dependency_scope(name, decision)
+      if decision.deliverables
+        return if @action_prerequisites.key?([name])
+
+        @action_deliverables[name] ||= decision.deliverables
+      end
+      outputs = @action_deliverables[name]
+      return [name] unless outputs
+      return unless outputs.include?(decision.deliverable)
+
+      [name, *decision.deliverable]
+    end
+
+    def dependency_instruction(decision, scope)
+      adopted = decision.source&.fetch('msg', nil).presence
+      _, origin, span = scope
+      instruction = origin ? adopted : @text
+      deliverable = instruction[span] if span
+      [adopted, @text, ("Requested output being checked: #{deliverable}" if deliverable)].compact.uniq.join("\n\n")
+    end
+
+    def discard_stale_recall(result)
+      return result unless @inline_recall_results.any? { |request, raw, original, _| HindsightMemory.render(request, raw) != original }
+
+      receipts = @compound_image_receipts + [deterministic_action_fallback(include_unverified: false)]
+      ([HindsightMemory::MISS] + receipts.compact).uniq.join("\n\n")
     end
 
     def with_tool_progress(name, queueing: false)
@@ -1970,11 +2106,12 @@ module Agent
       # A confirmed image-only action needs the queue receipt that the
       # responder can fold into the live job status. The draw watchdog only
       # recognizes requests it can safely dispatch without a model tool call.
-      if @grounded_single_artifact
+      if @grounded_single_artifact && !@answering_correction
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement if acknowledgement
       end
-      if @user_initiated && @last_action_tool == 'generate_image' && @latest_evidence.one? && image_only_request?
+      if !@answering_correction && @user_initiated && @last_action_tool == 'generate_image' &&
+         @latest_evidence.one? && image_only_request?
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement if acknowledgement
       end
@@ -2245,7 +2382,7 @@ module Agent
       proposal = { name: name, effect: effect, description: description, arguments: args,
                    optional_flags: flags,
                    uses_audio: uses_audio }
-      proposal[:check_dependency] = true if @user_initiated && !%i[read external_read].include?(effect) && !HindsightMemory::TOOLS.include?(name)
+      proposal[:check_dependency] = true if @user_initiated && ToolRegistry.find(name)&.evidence_arguments
       proposal[:public_query_required] = true if @compound_recall && name == 'google_search'
       if name == 'generate_image'
         @image_step_proposed = true
@@ -2819,7 +2956,7 @@ module Agent
       end
       return 'silence' if result.to_s.empty?
       return 'fallback' if result == SAFE_FAILURE_REPLY
-      return 'dependency_unavailable' if result.to_s.include?(ReadDependencies::UNAVAILABLE)
+      return 'dependency_unavailable' if @pending_prerequisites.any? || result.to_s.include?(ReadDependencies::UNAVAILABLE)
       return 'authorization_timeout' if result == ToolAuthorization::TIMEOUT_REPLY
       return 'authorization_denied' if result == IMAGE_AUTHORIZATION_DENIED || @image_failure_notice == IMAGE_AUTHORIZATION_DENIED
       return 'authorization_timeout' if @image_failure_notice == ToolAuthorization::TIMEOUT_REPLY

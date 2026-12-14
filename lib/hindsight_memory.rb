@@ -153,17 +153,24 @@ module HindsightMemory
        task.params_hash['question'].to_s.match?(/(?:что (?:такое|значит|означает)|дай определение|объясни (?:слово|термин)|what does .+ mean)/i)
       return 'В фактах чата определения нет. В какой фразе встретилось это слово?'
     end
-    return MISS unless refs.is_a?(Array) && refs.size.between?(1, 64)
-    return MISS unless refs.all? { |r| r.is_a?(Array) && r.size == 2 && r.first.is_a?(Integer) && r.last.is_a?(String) }
-    scope = Knowledge.live.where(chat_id: task.chat_id)
-    rows = scope.where(id: refs.map(&:first)).index_by(&:id)
-    facts = refs.map do |id, hash|
-      row = rows[id]
-      return MISS unless row && Digest::SHA256.hexdigest(row.topic + "\0" + row.content) == hash
-      row
-    end
+    return MISS unless refs.is_a?(Array) && refs.size <= 64
+
+    facts = live_source_rows(task.chat_id, refs)
+    return MISS unless facts
     answer = result['answer'].to_s.strip
     return MISS if answer.empty?
     "#{answer[0, 1800]}\n\nФакты чата: #{facts.first(8).map { |f| "##{f.id}" }.join(', ')}"
+  end
+
+  def self.live_source_rows(chat_id, refs)
+    return unless refs.is_a?(Array) && refs.size.between?(1, 512)
+    return unless refs.all? { |r| r.is_a?(Array) && r.size == 2 && r.first.is_a?(Integer) && r.last.is_a?(String) }
+    scope = Knowledge.live.where(chat_id: chat_id)
+    rows = scope.where(id: refs.map(&:first)).index_by(&:id)
+    refs.map do |id, hash|
+      row = rows[id]
+      return unless row && Digest::SHA256.hexdigest(row.topic + "\0" + row.content) == hash
+      row
+    end
   end
 end

@@ -6,5 +6,6 @@ CommandContext = Struct.new(
   :radio,
   :reply_master,
   :cmd,
+  :bot_mention,
   keyword_init: true
 )

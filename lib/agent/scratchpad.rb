@@ -24,6 +24,7 @@ module Agent
     MAX_RULES        = 20   # per-chat backstop (one-rule-per-citizen is primary)
     RULE_CONTENT_MAX = 200  # chars — rules render into every agent prompt
     CHALLENGE_HOUR_CAP = 6  # dice trials per chat per hour
+    WRITE_LOCK = Mutex.new
 
     module_function
 
@@ -82,9 +83,7 @@ module Agent
       # 'rules' is deliberately NOT addressable here — the game store is
       # written only via add_rule (one-rule-per-citizen, caps, r- ids).
       raise ArgumentError, "unknown category #{category}" unless EVICTABLE_CATEGORIES.include?(category.to_s)
-      ActiveRecord::Base.connection_pool.with_connection do
-        row = ChatState.find_or_initialize_by(chat_id: chat_id)
-        data = parse(row.scratchpad)
+      mutate(chat_id) do |data|
         entry = {
           'id' => next_id(data),
           'content' => content.to_s,
@@ -96,9 +95,6 @@ module Agent
         data[category.to_s] << entry
         prune_expired(data)
         evict_until_under_cap(data)
-        row.scratchpad = data.to_json
-        row.updated_at = Time.now
-        row.save!
         entry['id']
       end
     end
@@ -107,22 +103,15 @@ module Agent
     # removed. Rules are NOT removable here (the `forget` tool must not
     # bypass the game) — use repeal_rule_entry / pop_expired_rules.
     def remove(chat_id, id)
-      ActiveRecord::Base.connection_pool.with_connection do
-        row = ChatState.where(chat_id: chat_id).first
-        return false unless row
-        data = parse(row.scratchpad)
+      mutate(chat_id, create: false) do |data|
         removed = false
         EVICTABLE_CATEGORIES.each do |cat|
           before = Array(data[cat]).size
           data[cat] = Array(data[cat]).reject { |e| e['id'] == id }
           removed ||= data[cat].size < before
         end
-        return false unless removed
-        row.scratchpad = data.to_json
-        row.updated_at = Time.now
-        row.save!
-        true
-      end
+        removed
+      end || false
     end
 
     # Mutates data in place. Removes entries whose expires_at has passed.
@@ -138,10 +127,7 @@ module Agent
     # Compact a chat's scratchpad: drop expired entries and entries older than
     # max_age_days. Returns a stats hash. Pure-Ruby; no LLM calls.
     def compact(chat_id, max_age_days: 30)
-      ActiveRecord::Base.connection_pool.with_connection do
-        row = ChatState.where(chat_id: chat_id).first
-        return { removed: 0, kept: 0 } unless row
-        data = parse(row.scratchpad)
+      mutate(chat_id, create: false) do |data|
         before = EVICTABLE_CATEGORIES.sum { |cat| Array(data[cat]).size }
         prune_expired(data)
         cutoff = (Time.now.utc - max_age_days * 86400).iso8601
@@ -149,11 +135,8 @@ module Agent
           Array(data[cat]).reject! { |e| e['created_at'] && e['created_at'] < cutoff }
         end
         after = EVICTABLE_CATEGORIES.sum { |cat| Array(data[cat]).size }
-        row.scratchpad = data.to_json
-        row.updated_at = Time.now
-        row.save!
         { removed: before - after, kept: after }
-      end
+      end || { removed: 0, kept: 0 }
     end
 
     # Find intentions whose due_at has passed and which haven't been acted on
@@ -168,10 +151,7 @@ module Agent
     def mark_acted(chat_id, ids)
       ids = Array(ids).map(&:to_s)
       return 0 if ids.empty?
-      ActiveRecord::Base.connection_pool.with_connection do
-        row = ChatState.where(chat_id: chat_id).first
-        return 0 unless row
-        data = parse(row.scratchpad)
+      mutate(chat_id, create: false) do |data|
         marked = 0
         Array(data['intentions']).each do |e|
           if ids.include?(e['id'])
@@ -179,11 +159,8 @@ module Agent
             marked += 1
           end
         end
-        row.scratchpad = data.to_json
-        row.updated_at = Time.now
-        row.save!
         marked
-      end
+      end || 0
     end
 
     def parse(json)
@@ -231,7 +208,7 @@ module Agent
     def add_rule(chat_id, content:, set_by:, set_by_name: nil, target: nil, hours: 24, court: false)
       mutate(chat_id) do |data|
         rules = (data['rules'] ||= [])
-        new_id = next_rule_id(data) # before deletions — never reuse an id
+        new_id = next_rule_id(data)
         prior = court ? rules.find { |r| r['court'] } :
                         rules.find { |r| r['set_by'] == set_by && !r['court'] }
         rules.delete(prior) if prior
@@ -243,7 +220,7 @@ module Agent
           'set_by'              => set_by,
           'set_by_name'         => set_by_name,
           'target'              => target,
-          'created_at'          => Time.now.utc.iso8601,
+          'created_at'          => Time.now.utc.iso8601(6),
           'expires_at'          => (Time.now.utc + hours.to_f * 3600).iso8601,
           'challenges_survived' => 0,
         }
@@ -336,21 +313,37 @@ module Agent
     end
 
     def next_rule_id(data)
-      n = Array(data['rules']).map { |r| r['id'].to_s[/\d+$/].to_i }.max.to_i + 1
+      n = last_rule_number(data) + 1
+      data['last_rule_number'] = n
       "r-#{n.to_s.rjust(3, '0')}"
     end
 
-    # Shared read-modify-write for the rules/challenge_log paths. The block
-    # mutates `data` and its return value is passed through.
-    def mutate(chat_id)
-      ActiveRecord::Base.connection_pool.with_connection do
-        row = ChatState.find_or_initialize_by(chat_id: chat_id)
-        data = parse(row.scratchpad)
-        result = yield(data)
-        row.scratchpad = data.to_json
-        row.updated_at = Time.now
-        row.save!
-        result
+    def last_rule_number(data)
+      active_max = Array(data['rules']).map { |r| r['id'].to_s[/\d+$/].to_i }.max.to_i
+      [data['last_rule_number'].to_i, active_max].max
+    end
+
+    # Serialize threads before entering SQLite's busy handler. Take the DB
+    # write lock before reading the JSON so separate processes serialize too.
+    def mutate(chat_id, create: true)
+      ChatState.with_connection do |connection|
+        WRITE_LOCK.synchronize do
+          connection.transaction do
+            scope = ChatState.where(chat_id: chat_id)
+            scope.update_all('chat_id = chat_id')
+            row = scope.first
+            next unless row || create
+
+            row ||= ChatState.new(chat_id: chat_id)
+            data = parse(row.scratchpad)
+            previous_rule_number = last_rule_number(data)
+            result = yield(data)
+            data['last_rule_number'] = previous_rule_number if previous_rule_number > data['last_rule_number'].to_i
+            row.scratchpad = data.to_json
+            row.save! if row.changed?
+            result
+          end
+        end
       end
     end
   end

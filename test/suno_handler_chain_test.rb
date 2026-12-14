@@ -10,6 +10,7 @@ require_relative '../lib/media_download'
 require_relative '../lib/chat_context'
 require_relative '../lib/task_runner'
 require_relative '../lib/task_handlers/agent_event_emitter'
+require_relative '../lib/task_handlers/failure_notice_handler'
 require_relative '../lib/gpt_master'
 require_relative '../lib/suno_client'
 require_relative '../lib/task_handlers/suno_handler'
@@ -57,39 +58,161 @@ class SunoHandlerChainTest < BotTest
 
   def test_grounded_song_checks_composed_lyrics_before_submission_and_reuses_checkpoint
     task = make_song_task(with_cover_art: false, external_id: nil)
-    refs = %w[https://radio.example/bio https://magazine.example/profile].map { |url| { 'source' => url, 'quote' => 'restores tape decks' } }
+    refs = [{ 'source' => 'https://radio.example/bio', 'quote' => 'hosts the station midnight show' },
+            { 'source' => 'hindsight:host', 'quote' => 'restores tape decks' }]
+    original_request = 'Sing about our host using the station bio and facts from the chat'
     task.update!(params: task.params_hash.merge('verified_sources' => refs, 'request' => 'Sing about our host',
-      'genre' => 'rock', 'model' => 'V5').to_json)
+      'verified_kind' => 'mixed', 'verified_request' => original_request, 'prompt_context' => '', 'genre' => 'rock',
+      'model' => 'V5', 'negative_tags' => 'spoken word').to_json)
     task = BackgroundTask.find(task.id)
-    songs = [['is an astronaut', 'rock'], ['restores tape decks', 'rock']]
+    approved_lyrics = 'hosts the station midnight show and restores tape decks'
+    songs = ['is an astronaut', approved_lyrics]
     submissions = []
     client = Object.new
     client.define_singleton_method(:submit) do |**payload|
       submissions << payload
-      raise IOError, 'temporary failure' if submissions.one?
+      raise Net::OpenTimeout, 'connection did not open' if submissions.one?
       'accepted'
     end
-    verdict = lambda do |messages, system_prompt:, **_|
-      args = JSON.parse(messages.first.fetch(:content)).fetch('arguments')
-      answer = if system_prompt == Agent::ReadDependencies::WEB_AUDIT
-        { supported: args['lyrics'] == 'restores tape decks', checks: [{ claim: 1, references: [1, 2] }] }
+    verified = []
+    model = lambda do |messages, purpose:, **options|
+      content = messages.first.fetch(:content)
+      if purpose == 'suno_compose'
+        assert_includes content, 'restores tape decks', 'the fact exists only in verified_sources'
+        assert_includes content, original_request
+        lyrics = songs.shift || flunk('recomposed on retry')
+        outcome = GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>#{lyrics}</lyrics><tags>rock</tags>")
+        next Struct.new(:call_with_outcome).new(outcome)
+      end
+
+      assert_equal Agent::ReadDependencies::VERIFY, options.fetch(:system_prompt)
+      verification = JSON.parse(content)
+      assert_equal original_request, verification.fetch('request')
+      assert_equal 'mixed', verification.fetch('kind')
+      assert_equal refs.map { |ref| ref['source'] }, verification.fetch('source_spans').map { |span| span['source'] }
+      args = verification.fetch('arguments').transform_keys(&:to_sym)
+      verified << args
+      answer = if args[:lyrics] == approved_lyrics
+        { ready: true, citations: refs }
       else
-        { ready: true, claims: [args['lyrics']], citations: refs }
+        { ready: false, missing: 'The subject is not an astronaut.' }
       end
       Struct.new(:call).new(answer.to_json)
     end
-    @handler.stub(:compose_lyrics_and_tags, ->(*) { songs.shift || flunk('recomposed on retry') }) do
-      GptMaster.stub(:new, verdict) do
+    @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+      GptMaster.stub(:new, model) do
         SunoClient.stub(:new, client) do
           assert_raises(RuntimeError) { @handler.send(:compose_and_submit_generate, task, nil) }
           assert_empty submissions
-          assert_raises(IOError) { @handler.send(:compose_and_submit_generate, BackgroundTask.find(task.id), nil) }
+          assert_raises(Net::OpenTimeout) { @handler.send(:compose_and_submit_generate, BackgroundTask.find(task.id), nil) }
           assert_equal :pending, @handler.send(:compose_and_submit_generate, BackgroundTask.find(task.id), nil)
         end
       end
     end
-    assert_equal ['Тестовая', 'restores tape decks', 'rock'], submissions.first.values_at(:title, :lyrics, :tags)
+    assert_equal ['is an astronaut', approved_lyrics], verified.map { |payload| payload[:lyrics] }
+    assert_equal ['Тестовая', approved_lyrics, 'rock', 'spoken word', false, 'V5'],
+                 submissions.first.values_at(:title, :lyrics, :tags, :negative_tags, :instrumental, :model)
+    assert_equal verified.last, submissions.first
     assert_equal submissions.first, submissions.last
+  end
+
+  def test_song_submission_timeout_never_resubmits_or_prompts_for_a_retry
+    task = make_song_task(with_cover_art: false, external_id: nil, forum_thread_id: 35)
+    task.update!(params: task.params_hash.merge('song_prepared' => true, 'lyrics' => 'A song', 'tags' => 'rock').to_json)
+    submissions = []
+    client = Object.new
+    client.define_singleton_method(:submit) do |**payload|
+      submissions << payload
+      raise Net::ReadTimeout
+    end
+
+    api = DeliveryApi.new
+    connection_errors = [Net::OpenTimeout.new('Telegram connection did not open')]
+    api.define_singleton_method(:sendMessage) do |**payload|
+      raise connection_errors.shift if connection_errors.any?
+
+      super(**payload)
+    end
+    runner = TaskRunner.new(api)
+    SunoClient.stub(:new, client) do
+      2.times { runner.process_one(task.id) }
+
+      notice = BackgroundTask.find_by!(task_type: 'failure_notice', parent_task_id: task.id)
+      runner.process_one(notice.id)
+      assert_equal 'pending', notice.reload.status
+      assert_empty api.messages
+
+      2.times { TaskRunner.new(api).process_one(notice.id) }
+      assert_equal 'done', notice.reload.status
+      assert_equal 'delivered', notice.delivery_status
+      assert_equal notice.id, Agent::ErrorReporter.report_task_failure(task).id
+    end
+
+    failed = BackgroundTask.find(task.id)
+    assert_equal 1, submissions.size
+    assert_nil failed.external_id
+    assert_equal 'unknown', failed.delivery_status
+    assert_equal 'submit_outcome_unknown', failed.result_hash.fetch('error')
+    assert_equal 1, BackgroundTask.where(task_type: 'failure_notice', parent_task_id: task.id).count
+    assert_nil last_event
+    assert_equal 1, api.messages.size
+    assert_equal 35, api.messages.first.fetch(:message_thread_id)
+    assert_includes api.messages.first.fetch(:text), 'Повторный запуск может списать кредиты'
+    assert_equal api.messages.first.fetch(:text), Message.find_by!(chat_id: CHAT, message_id: 9_999).body
+  end
+
+  def test_song_stops_before_composing_if_a_verified_fact_is_gone
+    task = make_song_task(with_cover_art: false, external_id: nil)
+    fact = Knowledge.create!(chat_id: CHAT, topic: 'Radio host', content: 'Repairs tapes', deleted_at: Time.now)
+    refs = [[fact.id, Digest::SHA256.hexdigest("#{fact.topic}\0#{fact.content}")]]
+    task.update!(params: task.params_hash.merge('verified_fact_refs' => refs).to_json)
+    api = DeliveryApi.new
+
+    @handler.stub(:prepare_song, ->(*) { flunk 'composed using a removed fact' }) do
+      SunoClient.stub(:new, -> { flunk 'paid job started' }) do
+        assert_equal :failed, @handler.call(BackgroundTask.find(task.id), api)
+      end
+    end
+
+    failed = BackgroundTask.find(task.id)
+    assert_equal 'memory_sources_changed', failed.result_hash.fetch('error')
+    notice = BackgroundTask.find_by!(task_type: 'failure_notice', parent_task_id: task.id)
+    assert_equal notice.id, Agent::ErrorReporter.report_task_failure(failed).id
+    assert_nil last_event
+    assert_empty api.messages
+    TaskRunner.new(api).process_one(notice.id)
+    assert_equal 1, api.messages.size
+    assert_includes api.messages.first.fetch(:text), 'Песня не запущена'
+  end
+
+  def test_song_rechecks_verified_facts_after_composition_before_submitting
+    task = make_song_task(with_cover_art: false, external_id: nil)
+    fact = Knowledge.create!(chat_id: CHAT, topic: 'Radio host', content: 'Repairs tapes')
+    refs = [[fact.id, Digest::SHA256.hexdigest("#{fact.topic}\0#{fact.content}")]]
+    task.update!(params: task.params_hash.merge('verified_fact_refs' => refs).to_json)
+    submissions = []
+    client = Object.new
+    client.define_singleton_method(:submit) { |**payload| submissions << payload; 'job-id' }
+
+    @handler.stub(:prepare_song, ->(*) { fact.update!(content: 'Repairs amplifiers') }) do
+      SunoClient.stub(:new, client) do
+        assert_equal :failed, @handler.call(BackgroundTask.find(task.id), DeliveryApi.new)
+      end
+    end
+
+    assert_empty submissions
+    assert_equal 'Repairs amplifiers', fact.reload.content
+    assert_equal 'memory_sources_changed', BackgroundTask.find(task.id).result_hash.fetch('error')
+  end
+
+  def test_reloaded_song_with_a_submission_in_flight_does_not_submit
+    task = make_song_task(with_cover_art: false, external_id: nil)
+    task.update!(params: task.params_hash.merge('submit_in_flight' => true).to_json)
+
+    SunoClient.stub(:new, -> { flunk 'resubmitted a song without an acceptance result' }) do
+      assert_equal :failed, @handler.call(BackgroundTask.find(task.id), silent_api)
+    end
+    assert_equal 'submit_outcome_unknown', BackgroundTask.find(task.id).result_hash.fetch('error')
   end
 
   def test_chain_creates_cover_art_task_when_flag_true
@@ -796,7 +919,7 @@ class SunoHandlerChainTest < BotTest
     client = Object.new
     client.define_singleton_method(:submit) do |**kwargs|
       submits << kwargs
-      raise 'temporary submission failure' if submits.length == 1
+      raise 'Suno /api/v1/generate failed: code=430 call frequency too high' if submits.length == 1
       "suno-submission-#{submits.length}"
     end
     client.define_singleton_method(:poll_once) { |_| :retry }

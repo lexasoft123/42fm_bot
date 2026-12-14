@@ -12,6 +12,7 @@ require_relative '../lib/command_context'
 require_relative '../lib/agent/tool_registry'
 require_relative '../lib/agent/runner'
 require_relative '../lib/agent/tools/task_status'
+require_relative '../lib/agent/tools/rules'
 require_relative '../lib/rate_limiter'
 require_relative '../lib/agent/tools/image_gen'
 require_relative '../lib/commands/base'
@@ -79,6 +80,7 @@ class FakeGptMaster
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
                  system_prompt: @system_prompt, method: :call_raw }
     response = @@responses.shift
+    response = response.call if response.respond_to?(:call)
     raise response if response.is_a?(Exception)
     response
   end
@@ -334,6 +336,22 @@ class RunnerTest < BotTest
     Object.send(:remove_const, :GptMaster)
     Object.const_set(:GptMaster, @original_gpt_master)
     super
+  end
+
+  def test_animation_preview_is_for_vision_and_not_available_as_an_edit_source
+    Settings.chat_gpt['settings']['agent_vision'] = Settings.chat_gpt['settings']['agent']
+    FakeGptMaster.enqueue(anthropic_text('На кадре кот.'))
+    preview = { data: 'pixels', media_type: 'image/jpeg', kind: :animation, thumbnail: true }
+    runner = build_runner(text: 'Кто на GIF?', user: @user, visual_preview: preview)
+
+    assert_equal 'На кадре кот.', runner.run
+    model_call = FakeGptMaster.calls.find { |call| call[:method] == :call_raw }
+    assert_equal 'agent_vision', model_call[:setting]
+    blocks = model_call[:messages].first[:content]
+    assert_equal 'pixels', blocks.first.dig(:source, :data)
+    assert_includes blocks.last[:text], 'один кадр GIF'
+    refute runner.send(:source_image_available?)
+    refute runner.instance_variable_get(:@tool_ctx)[:photo_source_present]
   end
 
   # API returns text-only response — Runner returns it directly
@@ -1043,11 +1061,24 @@ class RunnerTest < BotTest
     tracks = []
     Agent::ToolRegistry.register(name: 'radio_request', description: 'queue a radio track',
                                  handler: ->(args, _) { tracks << args['query']; 'Добавлено' })
+    question = 'Погугли новый сингл и поставь его на радио'
+    FakeGptMaster.tool_decision = ->(call) {
+      if call['name'] == 'radio_request'
+        { allow: true, source: nil, omit_flags: [], prerequisite: 'web', lookup_condition: question }
+      else
+        { allow: true, source: nil, omit_flags: [] }
+      end
+    }
+    url = 'https://label.example/release'
+    runner = build_runner(text: question, user: @user)
+    runner.send(:record_page, url, 'Новый сингл — выбранная запись.')
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'radio', name: 'radio_request', input: { 'query' => 'непроверенная запись' } },
       { id: 'search', name: 'google_search', input: { 'query' => 'новый сингл', 'media_type' => 'text' } }
-    ]), anthropic_tool_call('radio_request', { 'query' => 'выбранная запись' }), anthropic_text('Добавлено.'))
-    build_runner(text: 'Погугли новый сингл и поставь его на радио', user: @user).run
+    ]), anthropic_tool_call('radio_request', { 'query' => 'выбранная запись' }),
+      JSON.generate(ready: true, citations: [{ source: url, quote: 'Новый сингл — выбранная запись.' }]),
+      anthropic_text('Добавлено.'))
+    runner.run
     assert_equal ['новый сингл'], queries
     assert_equal ['выбранная запись'], tracks
     assert_includes FakeGptMaster.calls.select { |c| c[:method] == :call_raw }[1][:messages].inspect, 'Результаты из открытых источников.'
@@ -1212,7 +1243,8 @@ class RunnerTest < BotTest
 
   def test_dependent_write_waits_for_matching_tool_evidence
     calls = []
-    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', parameters: { 'text' => { type: 'string' } },
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', evidence_arguments: %w[text],
+                                 parameters: { 'text' => { type: 'string' } },
                                  handler: ->(args, ctx) { calls << [args, ctx[:verified_sources]]; 'published' })
     FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'web' }
     runner = build_runner(text: 'Read the release announcement and publish its launch date', user: @user)
@@ -1229,39 +1261,78 @@ class RunnerTest < BotTest
     assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
     assert_empty calls
     refs = [{ 'source' => url, 'quote' => 'The launch was on Friday.' }]
-    retrieved = JSON.generate(ready: true, citations: refs, claims: [args['text']])
-    FakeGptMaster.enqueue(retrieved, JSON.generate(supported: false, missing: 'Only a rehearsal was completed.'))
+    FakeGptMaster.enqueue(JSON.generate(ready: false, missing: 'Only a rehearsal was completed.'))
     assert_includes runner.send(:execute_tool, 'publish_brief', args), 'Only a rehearsal'
-    FakeGptMaster.enqueue(retrieved, JSON.generate(supported: true, checks: [{ claim: 1, references: [2] }]))
-    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
-    FakeGptMaster.enqueue(JSON.generate(ready: true, citations: refs, claims: ['launch', 'Friday']),
-                          JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
+    FakeGptMaster.enqueue(JSON.generate(ready: true, citation_ids: [2]))
     assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
     assert_empty calls
-    FakeGptMaster.enqueue(retrieved, JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
-    assert_includes runner.send(:execute_tool, 'publish_brief', args), 'независимый источник'
-    mirror_url = 'https://news.example.org/copy'
-    runner.send(:record_page, mirror_url, 'The launch was on Friday.')
-    duplicates = refs + [refs.first.merge('source' => mirror_url)]
-    FakeGptMaster.enqueue(JSON.generate(ready: true, claims: [args['text']], citations: duplicates),
-                          JSON.generate(supported: true, checks: [{ claim: 1, references: [1, 2] }]))
-    assert_includes runner.send(:execute_tool, 'publish_brief', args), 'независимый источник'
-    incidental = { 'text' => 'The example.org team launched on Friday.' }
-    FakeGptMaster.enqueue(JSON.generate(ready: true, claims: [incidental['text']], citations: refs),
-                          JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
-    assert_includes runner.send(:execute_tool, 'publish_brief', incidental), 'независимый источник'
-    attributed = { 'text' => 'According to example.org, the launch was on Friday.' }
-    FakeGptMaster.enqueue(JSON.generate(ready: true, claims: [attributed['text']], citations: refs),
-                          JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
-    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', attributed)
-    assert_equal [[attributed, refs]], calls
+    FakeGptMaster.enqueue(JSON.generate(ready: true, citations: refs))
+    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', args)
+    assert_equal [[args, refs]], calls
+  end
+
+  def test_explicit_native_rule_target_does_not_require_research
+    rule = Agent::Scratchpad.add_rule(100, content: 'Keep topics tidy', set_by: @user.uid).fetch(:rule)
+    other = Agent::Scratchpad.add_rule(100, content: 'Use plain text', set_by: @user.uid + 1).fetch(:rule)
+    tool = @saved_tools.find { |entry| entry.name == 'repeal_rule' }
+    Agent::ToolRegistry.register(name: tool.name, effect: tool.effect, description: tool.description,
+                                 parameters: tool.parameters, resolve_target: tool.resolve_target, handler: tool.handler)
+    FakeGptMaster.tool_decision = ->(call) {
+      assert_equal rule.fetch('id'), call.dig('arguments', 'id')
+      refute call['check_dependency']
+      { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
+    }
+    FakeGptMaster.enqueue(anthropic_tool_call('repeal_rule', { 'id' => other.fetch('id') }),
+                          anthropic_text('Правило отменено.'))
+
+    assert_equal 'Правило отменено.', build_runner(text: "Отмени #{rule.fetch('id')}", user: @user).run
+    assert_equal [other.fetch('id')], Agent::Scratchpad.rules(100).map { |entry| entry.fetch('id') }
+  end
+
+  def test_retry_cannot_drop_one_outputs_dependency_or_block_the_other_output
+    calls = []
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :paid, description: 'publish',
+                                 evidence_arguments: %w[text],
+                                 handler: ->(args, _) { calls << args['text']; 'published' })
+    researched = 'Publish the verified exhibition date'
+    independent = 'publish a fictional cat story'
+    runner = build_runner(text: "#{researched} and #{independent}.", user: @user)
+    FakeGptMaster.tool_decision = ->(call) {
+      text = call.dig('arguments', 'text')
+      deliverable = { 'cat' => independent, 'new slot' => 'exhibition date' }.fetch(text, researched)
+      { allow: true, source: nil, omit_flags: [], multiple_instances: true,
+        deliverables: [text == 'new slot' ? deliverable : researched, independent],
+        deliverable: deliverable, prerequisite: text == 'Friday?' ? 'web' : 'none' }
+    }
+
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => 'Friday?' })
+    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', { 'text' => 'cat' })
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => 'Definitely Friday' })
+    assert_includes runner.send(:execute_tool, 'publish_brief', { 'text' => 'new slot' }), 'Укажи'
+    assert_equal ['cat'], calls
+  end
+
+  def test_ready_web_action_is_not_deferred_behind_an_unrelated_chat_read
+    calls = []
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :paid, description: 'publish',
+                                 evidence_arguments: %w[text], handler: ->(*) { calls << :publish; 'published' })
+    Agent::ToolRegistry.register(name: 'knowledge_search', effect: :read, description: 'read',
+                                 handler: ->(*) { 'The chat has a mascot.' })
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'web' }
+    runner = build_runner(text: 'Use the press release to publish the date and tell me our mascot.', user: @user)
+    runner.send(:record_page, 'https://museum.example/report', 'The exhibition opened Friday.')
+    runner.send(:execute_tool, 'knowledge_search', { 'query' => 'mascot' })
+    FakeGptMaster.enqueue(JSON.generate(ready: true, citation_ids: [1]))
+    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', { 'text' => 'Friday' }, same_batch: true)
+    assert_equal [:publish], calls
   end
 
   def test_sequential_recall_supplies_a_dependent_action_inside_the_turn
     calls = []
     Agent::ToolRegistry.register(name: 'hindsight_recall', effect: :paid, description: 'memory', handler: ->(*) { flunk 'queued async recall' })
-    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', parameters: { 'text' => { type: 'string' } },
-                                 handler: ->(args, ctx) { calls << ctx[:verified_sources]; 'published' })
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', evidence_arguments: %w[text],
+                                 parameters: { 'text' => { type: 'string' } },
+                                 handler: ->(args, ctx) { calls << [ctx[:verified_sources], ctx[:verified_fact_refs]]; 'published' })
     question = 'Look up our mascot and use it in the brief.'
     args = { 'target' => 'question_subject' }
     fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Amber Badger', source: 'manual')
@@ -1278,7 +1349,7 @@ class RunnerTest < BotTest
         end
       end
     end
-    assert_equal [refs], calls
+    assert_equal [[refs, [[fact.id, Digest::SHA256.hexdigest("name\0Amber Badger")]]]], calls
     assert_empty BackgroundTask.where(chat_id: 100)
   end
 
@@ -1292,7 +1363,7 @@ class RunnerTest < BotTest
   end
 
   def test_deletion_during_argument_verification_blocks_the_action
-    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish',
+    Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', evidence_arguments: %w[text],
       parameters: { 'text' => { type: 'string' } }, handler: ->(*) { flunk 'dispatched stale fact' })
     runner = build_runner(text: 'Read the fact and publish it', user: @user)
     fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Amber Badger', source: 'manual')
@@ -1301,7 +1372,7 @@ class RunnerTest < BotTest
     raw = JSON.parse(raw)
     original = HindsightMemory.render(request, raw)
     assert_includes original, fact.content
-    runner.instance_variable_get(:@inline_recall_results) << [request, raw, original]
+    runner.instance_variable_get(:@inline_recall_results) << [request, raw, original, 'memory']
     ledger = runner.instance_variable_get(:@read_dependencies)
     FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
     ledger.stub(:verify, ->(*) { fact.soft_delete!('admin'); [{ 'source' => 'memory', 'quote' => fact.content }] }) do
@@ -1315,8 +1386,8 @@ class RunnerTest < BotTest
     calls = %w[Paris Oslo].map { |city| { id: city, name: 'weather', input: { 'city' => city } } }
     runner = build_runner(text: 'Compare the two forecasts', user: @user)
     runner.send(:append_parallel_reads, [], calls)
-    verified = runner.instance_variable_get(:@read_dependencies).verify('read', 'compare', 'publish', {}) do |payload|
-      sources = JSON.parse(payload).fetch('sources')
+    verified = runner.instance_variable_get(:@read_dependencies).verify('read', 'compare', 'publish', { 'text' => 'Cold in Paris and Oslo' }) do |payload|
+      sources = JSON.parse(payload).fetch('source_spans').to_h { |span| span.values_at('source', 'quote') }
       assert_equal ['Cold in Paris', 'Cold in Oslo'], sources.values
       JSON.generate(ready: true, citations: sources.map { |key, value| { source: key, quote: value } })
     end
@@ -2156,7 +2227,7 @@ class RunnerTest < BotTest
     parse = ->(ctx, text, proposal, &_model) do
       judge.call(ctx, text, proposal) { FakeGptMaster.tool_decision.to_json }
     end
-    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid,
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid, evidence_arguments: %w[prompt],
                                  handler: ->(*args) { started << args; 'queued' })
     runner = build_runner(text: 'Проанализируй доклад и нарисуй иллюстрацию.', user: @user)
     url = 'https://museum-example.org/report'
@@ -2166,8 +2237,7 @@ class RunnerTest < BotTest
       assert_empty started
       runner.send(:record_page, url, 'Выставка открылась в пятницу.')
       citations = [{ 'source' => url, 'quote' => 'Выставка открылась в пятницу.' }]
-      FakeGptMaster.enqueue(JSON.generate(ready: true, citations: citations, claims: [fact]),
-                            JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]))
+      FakeGptMaster.enqueue(JSON.generate(ready: true, citations: citations))
       assert_equal 'queued', runner.send(:execute_tool, 'generate_image', { 'prompt' => fact })
       assert_equal citations, started.first.last.fetch(:verified_sources)
     end
@@ -2177,7 +2247,7 @@ class RunnerTest < BotTest
   def test_illustration_with_echoed_dependency_queues_a_new_image_and_keeps_analysis
     stub_settings!(auth: { 'rate_limits' => {} })
     image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
-    Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect,
+    Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect, evidence_arguments: image_tool.evidence_arguments,
                                  description: image_tool.description, handler: image_tool.handler)
     judge = Agent::ToolAuthorization.method(:decide)
     decide = ->(ctx, text, proposal, &_model) do
@@ -2195,8 +2265,7 @@ class RunnerTest < BotTest
     runner.send(:record_page, url, 'Выставка открылась в пятницу.')
     FakeGptMaster.enqueue(
       anthropic_tool_call('generate_image', { 'prompt' => fact }),
-      JSON.generate(ready: true, claim_ids: [1], citation_ids: [1]),
-      JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }]),
+      JSON.generate(ready: true, citation_ids: [1]),
       anthropic_text(answer)
     )
     reply = Agent::ToolAuthorization.stub(:decide, decide) { runner.run }
@@ -2318,12 +2387,39 @@ class RunnerTest < BotTest
     refute task.params_hash.key?('input_images')
   end
 
-  def test_multiple_illustration_receipts_survive_another_action
+  def test_each_requested_ordinary_image_queues_once_even_if_verdict_flags_change
     stub_settings!(auth: { 'rate_limits' => { 'image' => { 'max' => 3, 'window_minutes' => 20 } } })
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], multiple_instances: true,
-                                   image_mode: 'create', image_text_deliverable: true, prerequisite: 'web' }
+    cat = 'нарисуй рыжего кота'
+    dog = 'нарисуй белого пса'
     image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
     Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect,
+                                 evidence_arguments: image_tool.evidence_arguments,
+                                 description: image_tool.description, handler: image_tool.handler)
+    FakeGptMaster.tool_decision = ->(call) {
+      first = call.dig('arguments', 'prompt') == 'Рыжий кот'
+      { allow: true, source: nil, omit_flags: [], image_mode: 'create', prerequisite: 'none',
+        multiple_instances: first, single_result: !first, deliverables: [cat, dog], deliverable: first ? cat : dog }
+    }
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'one', name: 'generate_image', input: { 'prompt' => 'Рыжий кот' } },
+      { id: 'two', name: 'generate_image', input: { 'prompt' => 'Белый пёс' } }
+    ]), anthropic_tool_call('generate_image', { 'prompt' => 'Белый пёс' }), anthropic_text('Обе задачи запущены.'))
+
+    build_runner(text: "#{cat} и #{dog}.", user: @user, message_id: 79).run
+    assert_equal 2, BackgroundTask.where(chat_id: 100, task_type: 'image_generate').count
+  end
+
+  def test_multiple_illustration_receipts_survive_another_action
+    stub_settings!(auth: { 'rate_limits' => { 'image' => { 'max' => 3, 'window_minutes' => 20 } } })
+    first = 'нарисуй открытие выставки'
+    second = 'нарисуй бесплатный вход'
+    FakeGptMaster.tool_decision = ->(call) {
+      deliverable = call.dig('arguments', 'prompt').include?('пятницу') ? first : second
+      { allow: true, source: nil, omit_flags: [], multiple_instances: true, deliverables: [first, second], deliverable: deliverable,
+        image_mode: 'create', image_text_deliverable: true, prerequisite: 'web' }
+    }
+    image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
+    Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect, evidence_arguments: image_tool.evidence_arguments,
                                  description: image_tool.description, handler: image_tool.handler)
     Agent::ToolRegistry.register(name: 'task_status', description: 'status', effect: :read,
       handler: ->(*) do
@@ -2332,14 +2428,13 @@ class RunnerTest < BotTest
       end)
     briefs = ['По данным museum-example.org, выставка открылась в пятницу.',
               'По данным museum-example.org, вход на выставку бесплатный.']
-    evidence = [JSON.generate(ready: true, claim_ids: [1], citation_ids: [1]),
-                JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }])]
+    evidence = [JSON.generate(ready: true, citation_ids: [1])]
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'one', name: 'generate_image', input: { 'prompt' => briefs.first } },
       { id: 'two', name: 'generate_image', input: { 'prompt' => briefs.last } },
       { id: 'status', name: 'task_status', input: { 'task_id' => 77 } }
     ]), *(evidence * briefs.size), anthropic_text('Открылась выставка.'))
-    runner = build_runner(text: 'Объясни новость, нарисуй две разные иллюстрации и проверь задачу #77.', user: @user, message_id: 79)
+    runner = build_runner(text: "Объясни новость, #{first}, #{second} и проверь задачу #77.", user: @user, message_id: 79)
     runner.send(:record_page, 'https://museum-example.org/report', 'Выставка открылась в пятницу. Вход бесплатный.')
 
     reply = runner.run
@@ -2808,6 +2903,114 @@ class RunnerTest < BotTest
 
       assert_includes build_runner(text: request, user: @user).run, 'Серебро на хвосте, море на листе.', request
     end
+  end
+
+  def test_mid_turn_correction_keeps_a_queued_action_without_running_another_tool
+    require_relative '../lib/telegram_reply_progress'
+    turn = TelegramReplyControls::Turn.new(nil)
+    progress = TelegramReplyProgress.new(api: nil, chat_id: 100, message_id: 15, thread_id: nil, turn: turn)
+    calls = 0
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) {
+      calls += 1
+      turn.correct('Опиши одним предложением, что будет на картинке', force: false)
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 23,
+                               task_type: 'image_generate', user_text: 'В очереди')
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'рыба' }),
+                          anthropic_text('На картинке будет серебристая рыба.'))
+
+    result = build_runner(text: 'Сгенерируй картинку с рыбой', user: @user, progress: progress).run
+
+    assert_includes result, 'На картинке будет серебристая рыба.'
+    assert_includes result, 'Задача #23'
+    assert_equal 1, calls
+    assert_empty FakeGptMaster.calls.last.fetch(:tools)
+    assert_includes FakeGptMaster.calls.last.fetch(:messages).to_json, 'Опиши одним предложением'
+  end
+
+  def test_force_correction_during_authorization_prevents_the_image_job_from_starting
+    require_relative '../lib/telegram_reply_progress'
+    turn = TelegramReplyControls::Turn.new(nil)
+    progress = TelegramReplyProgress.new(api: nil, chat_id: 100, message_id: 15, thread_id: nil, turn: turn)
+    jobs = []
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) { jobs << :queued })
+    Agent::ToolRegistry.register(name: 'radio_current_track', effect: :read, description: 'current track',
+                                 handler: ->(*) { 'Сейчас играет «Пятница».' })
+    FakeGptMaster.tool_decision = ->(_) do
+      assert_equal :accepted, turn.correct('Не запускай генерацию', force: true)
+      { allow: true, source: nil, omit_flags: [] }
+    end
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'track', name: 'radio_current_track', input: {} },
+      { id: 'image', name: 'generate_image', input: { 'prompt' => 'рыба' } }
+    ]), anthropic_text('Генерация не запущена.'))
+
+    result = build_runner(text: 'Сгенерируй картинку с рыбой', user: @user, progress: progress).run
+
+    assert_equal 'Генерация не запущена.', result
+    assert_empty jobs
+    correction_messages = FakeGptMaster.calls.last.fetch(:messages)
+    assistant_index = correction_messages.rindex { |message| message[:role] == 'assistant' }
+    results = correction_messages.drop(assistant_index + 1).flat_map { |message| message.fetch(:content) }
+                                 .select { |block| block[:type] == 'tool_result' }
+                                 .to_h { |block| block.values_at(:tool_use_id, :content) }
+    assert_equal %w[track image], results.keys
+    assert_equal 'Сейчас играет «Пятница».', results.fetch('track')
+    assert_includes results.fetch('image'), 'Вызов прерван'
+  end
+
+  def test_correction_after_grounded_image_keeps_corrected_text_and_queue_receipt
+    turn = TelegramReplyControls::Turn.new(nil)
+    progress = TelegramReplyProgress.new(api: nil, chat_id: 100, message_id: 15, thread_id: nil, turn: turn)
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', effect: :paid,
+                                 evidence_arguments: %w[prompt], handler: ->(*) do
+      assert_equal :accepted, turn.correct('Скажи, когда открылась выставка.', force: false)
+      Agent::ToolResult.action(status: 'queued', action: 'generate_image', task_id: 17,
+                               task_type: 'image_generate', delivery: 'pending', user_text: 'Иллюстрация в очереди.')
+    end)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'web', single_result: true }
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'The exhibition opened Friday.' }),
+                          JSON.generate(ready: true, citation_ids: [1]), anthropic_text('Открылась в пятницу.'))
+    runner = build_runner(text: 'Research the exhibition and draw it', user: @user, message_id: 15, progress: progress)
+    runner.send(:record_page, 'https://museum.example/report', 'The exhibition opened Friday.')
+
+    reply = runner.run
+    assert_includes reply, 'Открылась в пятницу.'
+    assert_includes reply, 'Задача #17 поставлена в очередь.'
+  end
+
+  def test_corrected_reply_rejects_recalled_facts_removed_during_the_correction
+    require_relative '../lib/telegram_reply_progress'
+    turn = TelegramReplyControls::Turn.new(nil)
+    progress = TelegramReplyProgress.new(api: nil, chat_id: 100, message_id: 15, thread_id: nil, turn: turn)
+    question = 'Which nickname did we choose?'
+    fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Amber Badger', source: 'manual')
+    request = HindsightMemory::InlineRequest.new(100, { 'mode' => 'recall', 'question' => question })
+    recall = JSON.generate(chat_id: 100, status: 'ok', sources: [[fact.id, Digest::SHA256.hexdigest("name\0Amber Badger")]], answer: fact.content)
+    Agent::ToolRegistry.register(name: 'hindsight_recall', effect: :paid, description: 'memory', handler: ->(*) { flunk 'queued async recall' })
+    original_response = -> do
+      assert_equal :accepted, turn.correct('Ответь короче', force: false)
+      anthropic_text(fact.content)
+    end
+    corrected_response = -> do
+      fact.destroy!
+      anthropic_text(fact.content)
+    end
+    FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', { 'target' => 'question_subject' }),
+                          original_response, corrected_response)
+
+    HindsightMemory.stub(:available_for_lookup?, true) do
+      HindsightMemory.stub(:inline_available?, true) do
+        HindsightMemory.stub(:inline_request, request) do
+          HindsightMemory.stub(:inline_read, recall) do
+            result = build_runner(text: question, user: @user, message_id: 15, progress: progress).run
+            assert_equal HindsightMemory::MISS, result
+          end
+        end
+      end
+    end
+    assert_includes FakeGptMaster.calls.last.fetch(:messages).to_json, 'Ответь короче'
+    assert_includes FakeGptMaster.calls.last.fetch(:messages).to_json, 'Amber Badger'
   end
 
   def test_casual_time_references_do_not_trigger_a_search_or_replace_the_reply

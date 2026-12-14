@@ -1,4 +1,5 @@
 require_relative 'test_helper'
+require 'minitest/mock'
 LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
 
 require_relative '../lib/chat_context'
@@ -6,6 +7,7 @@ require_relative '../lib/telegram_file'
 require_relative '../lib/image_gen'
 require_relative '../lib/task_runner'
 require_relative '../lib/task_handlers/agent_event_emitter'
+require_relative '../lib/task_handlers/failure_notice_handler'
 require_relative '../lib/task_handlers/image_gen_handler'
 
 # ImageGenTaskHandler poll-error handling: a persistently-erroring status
@@ -80,5 +82,66 @@ class ImageGenPollErrorTest < BotTest
     out = with_adapter(:pending) { @handler.call(task, @api) } # a real 200 "processing" poll
     assert_equal :pending, out
     assert_equal 0, BackgroundTask.find(task.id).params_hash['poll_errors'], 'streak reset on healthy poll'
+  end
+
+  def test_verified_brief_reaches_the_provider_unchanged
+    brief = "A radio tower against a blue background.\nCaption: The station resumed broadcasting on Monday."
+    task = BackgroundTask.create!(task_type: 'image_generate', chat_id: CHAT, max_attempts: 60,
+      params: { request: 'Draw a scene based on the station update', verified_brief: brief,
+                verified_sources: [{ source: 'https://radio.example/update', quote: 'Broadcasting resumed on Monday.' }],
+                prompt_context: '', prompt_knowledge: '' }.to_json)
+    submissions = []
+    adapter = FakeAdapter.new(:pending)
+    adapter.define_singleton_method(:synchronous?) { false }
+    adapter.define_singleton_method(:submit) do |**payload|
+      submissions << payload
+      'verified-image-job'
+    end
+    ImageGen::Catalog.stub(:default_key, nil) do
+      ImageGen.stub(:current_adapter, adapter) do
+        ImageGen.stub(:adapter_for, adapter) do
+          @handler.stub(:compose_image_prompt, ->(*) { flunk 'the verified brief needs no further composition' }) do
+            assert_equal :pending, @handler.call(task, @api)
+            assert_equal :pending, @handler.call(BackgroundTask.find(task.id), @api)
+          end
+        end
+      end
+    end
+
+    assert_equal [brief], submissions.map { |payload| payload.fetch(:prompt) }
+    assert_equal 'verified-image-job', task.reload.external_id
+  end
+
+  def test_removed_verified_fact_stops_image_submission_and_queues_one_plain_notice
+    fact = Knowledge.create!(chat_id: CHAT, topic: 'Radio host', content: 'Repairs tapes', deleted_at: Time.now)
+    refs = [[fact.id, Digest::SHA256.hexdigest("#{fact.topic}\0#{fact.content}")]]
+    task = BackgroundTask.create!(task_type: 'image_generate', chat_id: CHAT, max_attempts: 60,
+      params: { request: 'Draw the host', verified_brief: 'Host at a radio studio',
+                verified_fact_refs: refs, forum_thread_id: 35 }.to_json)
+    adapter = FakeAdapter.new(:pending)
+    submissions = []
+    adapter.define_singleton_method(:submit) { |**payload| submissions << payload; 'job-id' }
+
+    ImageGen::Catalog.stub(:default_key, nil) do
+      ImageGen.stub(:current_adapter, adapter) do
+        assert_equal :failed, @handler.call(task, @api)
+      end
+    end
+
+    failed = BackgroundTask.find(task.id)
+    assert_empty submissions
+    assert_nil failed.external_id
+    assert_equal 'memory_sources_changed', failed.result_hash.fetch('error')
+    notices = BackgroundTask.where(parent_task_id: task.id).to_a
+    assert_equal ['failure_notice'], notices.map(&:task_type)
+    notice = notices.first
+    assert_equal 35, notice.params_hash.fetch('forum_thread_id')
+    assert_equal notice.id, Agent::ErrorReporter.report_task_failure(failed).id
+    assert_equal :done, FailureNoticeHandler.new.call(notice, @api)
+    assert_equal 1, @api.sent.size
+    text = @api.sent.first.fetch(:text)
+    assert_equal ImageJobStatus.status_text(failed), text
+    assert_includes text, 'Генерация изображения не запущена'
+    assert_includes text, 'факты из памяти чата изменились'
   end
 end

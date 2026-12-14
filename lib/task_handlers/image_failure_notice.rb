@@ -4,6 +4,7 @@ module ImageFailureNotice
   EVENT_TEXT = {
     'image_failed' => 'Картинку не удалось сгенерировать',
     'image_failed_after_retries' => 'Картинку не удалось сгенерировать после повторных попыток',
+    'image_memory_sources_changed' => 'Генерация изображения не запущена',
     'image_delivery_failed' => 'Картинка создана, но Telegram не подтвердил доставку',
     'image_persistence_failed' => 'Telegram принял картинку, но бот не смог сохранить подтверждение доставки',
   }.freeze
@@ -29,6 +30,7 @@ module ImageFailureNotice
     'drawing_context_unavailable' => 'не удалось подготовить описание по сообщению, на которое вы ответили',
     'prompt_unavailable' => 'не удалось подготовить описание',
     'model_unavailable' => 'запрошенная модель сейчас недоступна',
+    'memory_sources_changed' => 'факты из памяти чата изменились до отправки провайдеру',
     'unknown' => nil,
   }.freeze
 
@@ -42,6 +44,7 @@ module ImageFailureNotice
     'edit_sources_unavailable' => 'Пришлите изображение ещё раз или ответьте на сообщение с исходником.',
     'drawing_context_unavailable' => 'Напишите, что именно нужно нарисовать, в самом запросе.',
     'model_unavailable' => 'Выберите модель, которая сейчас доступна.',
+    'memory_sources_changed' => 'Повторите запрос, чтобы поискать сведения заново.',
     'submit_outcome_unknown' => 'Запрос мог быть принят, и повтор может создать ещё одну генерацию или списать оплату повторно. Явно попросите повторить только если согласны с этим риском.',
   }.freeze
 

@@ -1,5 +1,6 @@
 require 'json'
 require 'timeout'
+require_relative 'read_dependencies'
 
 module Agent
   module ToolAuthorization
@@ -18,14 +19,23 @@ module Agent
       If the user adopts an earlier concrete brief or accepts a specific offer, return its linked
       message ID in source. Replies are ordered newest first. Only the current speaker grants intent.
       If proposed_call.check_dependency=true, the response field is prerequisite, with one of
-      "web", "read" or "none". Never put check_dependency in the response. It is an input flag only.
+      "web", "read", "mixed" or "none". Never put check_dependency in the response. It is an input flag only.
       Example for a freshly requested text answer and a new illustration that requires public research:
       {"allow":true,"source":null,"single_result":false,"multiple_instances":false,"omit_flags":[],"image_mode":"create","image_text_deliverable":true,"prerequisite":"web"}.
       Classify from the USER'S request, independently of whether the arguments sound complete or a lookup has run.
-      "web" means the action's content or target must come from external factual research (including current events).
+      If several outputs of this tool were requested, return deliverables as an array of the separate,
+      nonoverlapping exact phrases for all requested outputs of this tool, from the current request
+      or adopted source. Include each action and its source requirements. Set deliverable to the
+      phrase for this proposal. Use the same phrases when revising arguments.
+      If check_dependency was not requested, ordinary actions and native target resolution need no prerequisite.
+      When the user explicitly requires an external lookup to choose the action's target or establish a
+      condition, return lookup_condition as that verbatim requirement from the request or adopted source,
+      and prerequisite as "web", "read" or "mixed". Never return lookup_condition just to validate a native ID or permission.
+      "web" means the proposed output must use external factual research (including current events).
       "read" covers chat knowledge, information about chat members, saved facts, prior messages, radio library, or another internal lookup. A request to use existing knowledge about a person calls for "read". Use "web" only when public Internet research is called for. An independent lookup plus a separately
       requested action is "none". Already supplied user material, ordinary creative choices and attachment handling
-      are "none". The speaker is addressing the assistant. For an original creation about the assistant itself,
+      are "none". Use "mixed" only when one output requires both public research and internal lookup.
+      The speaker is addressing the assistant. For an original creation about the assistant itself,
       its configured identity, role and freely chosen design are already available to it ("none").
       Use "read" if the request depends on chat history or internal records to recover an existing design,
       a past conversation, a saved fact or a chat member's identity. External factual research remains "web". A reference to the assistant alone requires no retrieval.
@@ -75,9 +85,9 @@ module Agent
     TEXT
     DENIAL = 'Вызов остановлен до запуска инструмента. Провайдер не вызывался. Ответь на вопрос пользователя; если для действия нужно уточнение, задай один короткий вопрос.'.freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil)
-    DENIED = Decision.new(false, nil, false, false, [].freeze, :proposal, nil, nil, false, nil, nil)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil)
+    DENIED = LOCAL_READ.with(allowed: false, denial_reason: :proposal)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
     TIMED_OUT = DENIED.with(denial_reason: :timeout)
@@ -119,19 +129,57 @@ module Agent
         public_query = value['public_query']
         return DENIED unless public_query.is_a?(String) && public_query.strip.length.between?(2, 600) && text.include?(public_query)
       end
+      instruction = source&.fetch('msg', nil).presence || text
+      condition = value['lookup_condition']
+      if condition && !%i[read external_read].include?(proposal[:effect])
+        return DENIED unless (instruction_span(text, condition) || instruction_span(instruction, condition)) &&
+                             ReadDependencies::KINDS.key?(value['prerequisite'])
+
+        prerequisite = value['prerequisite']
+      else
+        condition = nil
+      end
       if proposal[:check_dependency]
         prerequisite = value.fetch('prerequisite') { value['check_dependency'] }
-        return DENIED unless %w[none web read].include?(prerequisite)
+        return DENIED unless (prerequisite == 'none' || ReadDependencies::KINDS.key?(prerequisite))
         return DENIED if value.key?('check_dependency') && value['check_dependency'] != prerequisite
+      end
+      unless %i[read external_read].include?(proposal[:effect])
+        deliverable = output_location(text, source, value['deliverable'])
+        if value['multiple_instances'] == true && (proposal[:check_dependency] || condition || value.key?('deliverables'))
+          quotes = value['deliverables']
+          return DENIED unless quotes.is_a?(Array) && quotes.size.between?(2, 8)
+
+          deliverables = quotes.map { |quote| output_location(text, source, quote) }
+          return DENIED unless deliverables.include?(deliverable) && deliverable && deliverables.all?
+          return DENIED if deliverables.combination(2).any? { |(a, x), (b, y)| a == b && x.overlap?(y) }
+        end
       end
       single_statistic = proposal[:name] == 'google_search' && proposal.dig(:arguments, 'media_type') == 'text' &&
         source.nil? && !proposal[:public_query_required] && value['single_public_statistic'] == true
       Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true,
-                   flags, nil, public_query, prerequisite, single_statistic, image_mode, image_text)
+                   flags, nil, public_query, prerequisite, single_statistic, image_mode, image_text, deliverable, deliverables, condition)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError
       DENIED
+    end
+
+    def output_location(text, source, quote)
+      span = instruction_span(text, quote)
+      return [nil, span] if span
+      return unless source && (span = instruction_span(source.fetch('msg', '').to_s, quote))
+
+      [source.fetch('id'), span]
+    end
+
+    def instruction_span(instruction, quote)
+      return unless quote.is_a?(String) && quote.strip.length >= 4
+
+      start = instruction.index(quote)
+      return unless start && !instruction.index(quote, start + 1)
+
+      start...(start + quote.length)
     end
 
     def linked_replies(ctx)

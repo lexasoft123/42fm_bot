@@ -1,6 +1,7 @@
 require_relative 'agent_event_emitter'
 require_relative 'task_delivery_errors'
 require_relative '../image_job_status'
+require_relative '../hindsight_memory'
 require_relative '../telegram_file'
 require_relative '../model_provider_client'
 require 'faraday'
@@ -170,6 +171,11 @@ class ImageGenTaskHandler
       mark_failed_and_notify(task, api, 'image_model_unavailable')
       return :failed
     end
+    refs = p['verified_fact_refs']
+    if refs.present? && HindsightMemory.live_source_rows(task.chat_id, refs).nil?
+      mark_failed_and_notify(task, api, 'memory_sources_changed', delivery_status: 'failed')
+      return :failed
+    end
     # Durable before POST: a crash or transport exception cannot safely tell us
     # whether the provider accepted a paid request. No adapter has idempotency.
     p['submit_in_flight'] = true
@@ -237,8 +243,16 @@ class ImageGenTaskHandler
   COUNT_PATTERN = /(?<![[:alnum:]])(\d{1,2}|#{COUNT_VALUES.keys.join('|')})\s+([[:alpha:]]{3,})/i
 
   def prepare_prompt(task, api, params, adapter, model_key, images)
-    request = (params['verified_brief'] || params['request']).to_s
     editing = images.any?
+    if params['verified_brief'].present?
+      params['prompt'] = params['verified_brief']
+      params['composer'] = { 'status' => 'skipped', 'prompt_usage' => 'verified_brief',
+                             'mode' => editing ? 'edit' : 'text_to_image', 'source_count' => images.size }
+      save_prompt_result(task, params, model_key)
+      return true
+    end
+
+    request = params['request'].to_s
     exact_edit = editing && ImageGen::EditIntent.exact_text_change?(request)
     contextual_draw = !editing && BARE_DRAW_REQUEST.match?(request)
     literal_design = !contextual_draw && !editing && ImageGen::PromptTemplates.precise_design?(request)
@@ -263,7 +277,7 @@ class ImageGenTaskHandler
       get_relevant_knowledge(request, task.chat_id)
     end
     visual_brief = params['visual_brief'].to_s.strip
-    if !visual_brief.empty? && !editing && !contextual_draw && params['verified_brief'].blank?
+    if !visual_brief.empty? && !editing && !contextual_draw
       combined = with_original_directive(visual_brief, request, params)
       agent_prompt = combined unless unsafe_composed_prompt?(combined, request, params)
     end
@@ -294,9 +308,7 @@ class ImageGenTaskHandler
       return false
     end
 
-    prompt, usage = if params['verified_brief'].present?
-      [request, 'verified_brief']
-    elsif exact_edit
+    prompt, usage = if exact_edit
       ["#{request.strip}\nЗамени только запрошенную надпись на приложенном исходнике. Сохрани остальной текст, композицию и оформление без изменений.", 'literal']
     elsif agent_prompt && status == :ok
       [agent_prompt, 'agent_brief']
@@ -794,6 +806,12 @@ class ImageGenTaskHandler
           mark_failed_sanitized!(current_parent, reason, failure_stage, failure_reason,
                                  terminal_transition['delivery_status']) if current_status == 'pending'
           if %w[pending failed].include?(current_status) && !existing
+            if reason == 'memory_sources_changed'
+              enqueue_failure_notice(current_parent, user_text, forum_thread_id, event_type: event_type,
+                                     failure_stage: failure_stage, failure_reason: failure_reason)
+              next
+            end
+
             event = begin
               BackgroundTask.transaction(requires_new: true) do
                 emit_agent_event(current_parent, event_type, summary: summary, user_notified: false,
@@ -866,7 +884,9 @@ class ImageGenTaskHandler
   def build_terminal_failure_transition(task, reason, user_text:, provider_reason:,
                                         structured_reason:, delivery_status:)
     failure_stage, failure_reason = classify_failure(reason, provider_reason, structured_reason)
-    event_type = if reason.to_s == 'image_delivery_failed'
+    event_type = if reason.to_s == 'memory_sources_changed'
+      'image_memory_sources_changed'
+    elsif reason.to_s == 'image_delivery_failed'
       'image_delivery_failed'
     elsif reason.to_s == 'image_persistence_failed'
       'image_persistence_failed'
@@ -905,6 +925,7 @@ class ImageGenTaskHandler
     return ['submit', 'drawing_context_unavailable'] if reason == 'drawing_context_unavailable'
     return ['submit', 'provider_rejected'] if reason == 'submit_rejected'
     return ['submit', 'submit_outcome_unknown'] if reason == 'submit_outcome_unknown'
+    return [nil, 'memory_sources_changed'] if reason == 'memory_sources_changed'
     return ['poll', 'timeout'] if reason == 'poll_timeout'
     return ['submit', 'timeout'] if reason == 'submit_timeout'
     return ['poll', 'provider_unavailable'] if reason == 'poll_unavailable'

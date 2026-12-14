@@ -1,5 +1,7 @@
 require_relative 'agent/error_reporter'
 require_relative 'telegram_reply_controls'
+require_relative 'telegram_quiet_hours'
+require_relative 'telegram_turn_commands'
 
 module BotDispatcher
   module_function
@@ -13,7 +15,9 @@ module BotDispatcher
     when Telegram::Bot::Types::MessageReactionCountUpdated
       handle_reaction_count(update)
     when Telegram::Bot::Types::MessageReactionUpdated
-      handle_reaction(update)
+      # The polling client advances offset before yielding this update.
+      offset = bot.options[:offset] if bot.respond_to?(:options)
+      handle_reaction(update, update_id: [offset.to_i - 1, 0].max)
     else
       LOGGER.debug "[BotDispatcher] ignored update class #{update.class}"
     end
@@ -53,16 +57,15 @@ module BotDispatcher
   # Per-user delta (needs the bot to be a group admin to be delivered).
   # new_reaction/old_reaction are the user's FULL current/previous reaction
   # sets (Telegram coalesces), so the size diff is the per-user delta:
-  # swap 👍→❤️ = 0, add a 2nd = +1, remove all = -size. `user` can be nil
-  # (anonymous actor_chat) — we only need the delta, not the identity.
-  # Best-effort, never authoritative; reconciled by handle_reaction_count.
-  def handle_reaction(update)
+  # swap 👍→❤️ = 0, add a 2nd = +1, remove all = -size. The count is
+  # best-effort; per-actor snapshots record emoji swaps and removals too.
+  def handle_reaction(update, update_id: 0)
     return unless reaction_authorized?(update)
     delta = update.new_reaction.to_a.size - update.old_reaction.to_a.size
-    return if delta.zero?
     ActiveRecord::Base.connection_pool.with_connection do
-      Message.where(chat_id: update.chat.id, message_id: update.message_id)
-             .update_all(['reactions_count = MAX(0, reactions_count + ?)', delta])
+      messages = Message.where(chat_id: update.chat.id, message_id: update.message_id)
+      messages.update_all(['reactions_count = MAX(0, reactions_count + ?)', delta]) unless delta.zero?
+      MessageReaction.capture(update, messages: messages, update_id: update_id)
     end
   rescue => e
     LOGGER.warn "[chat=#{update.chat.id rescue '?'}] handle_reaction: #{e.class}: #{e.message}"
@@ -108,6 +111,9 @@ module BotDispatcher
     # title, only first/last name + username — without this their rows
     # never get a usable label in the admin menu.
     Chat.touch_seen(chat_id, title: Chat.label_from_telegram(message.chat), type: message.chat.type) rescue nil
+    return if TelegramQuietHours.handle(bot, message)
+    return if TelegramTurnCommands.handle(bot, message)
+
     if !message.edit_date && TelegramReplyControls.enabled? && msg_text.to_s.match?(/\A\/stop\s*\z/i)
       topic = TelegramReplyControls.topic(message)
       # The listener serializes incoming updates. Claim the command durably

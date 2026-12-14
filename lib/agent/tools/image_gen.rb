@@ -24,7 +24,7 @@ module ImageGen
 end
 
 Agent::ToolRegistry.register(
-  name: 'generate_image', effect: :paid,
+  name: 'generate_image', effect: :paid, evidence_arguments: %w[prompt],
   description: 'Создаёт картинку через AI image generator. Два режима:
 1) Text-to-image (по умолчанию) — генерация с нуля по тексту. Иллюстрация к обсуждаемому тексту или анализу — новое изображение. Не передавай edit_source и source_message_ids, если пользователь не просил изменить или использовать существующую картинку.
 2) Image editing — если пользователь просит изменить картинку, включая замену надписи или заголовка, укажи edit_source=true. Используй прикреплённый или указанный исходник. Для однозначной правки надписи без ссылки инструмент может сам найти недавнюю картинку в этой теме. Можно дополнительно подтянуть картинки из истории чата через source_message_ids (например, объединить с фото, присланным раньше другим участником).
@@ -154,6 +154,7 @@ Agent::ToolRegistry.register(
     params[:visual_brief] = visual_brief unless visual_brief.empty?
     if ctx[:verified_sources]
       params[:verified_sources] = ctx[:verified_sources]
+      params[:verified_fact_refs] = ctx[:verified_fact_refs] if ctx[:verified_fact_refs]
       params[:verified_brief] = args.fetch('prompt')
     end
     params[:prompt_reply_to_message_id] = ctx[:reply_to_message_id] if ctx[:reply_to_message_id].to_i.positive?

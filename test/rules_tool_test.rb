@@ -164,4 +164,95 @@ class RulesToolTest < BotTest
     tool('repeal_rule').handler.call({ 'id' => id }, ctx(user: admin))
     assert_empty Agent::Scratchpad.rules(CHAT)
   end
+
+  def test_explicit_repeal_id_wins_over_conflicting_ids_in_the_reply
+    requested = make_rule(set_by: @user.uid)
+    guessed = make_rule
+    receipt = Message.create!(chat_id: CHAT, message_id: 50, role: 'bot',
+                             body: "Правила [#{requested['id']}] и [#{guessed['id']}]")
+    context = ctx.merge(original_request_text: "Отмени #{requested['id'].upcase}", reply_to_message_id: receipt.message_id)
+    repeal = tool('repeal_rule')
+    args = repeal.resolve_target.call({ 'id' => guessed['id'] }, context)
+
+    assert_equal requested['id'], args.fetch('id')
+    assert_includes repeal.handler.call(args, context), 'отменено'
+    assert_equal [guessed['id']], Agent::Scratchpad.rules(CHAT).map { |rule| rule['id'] }
+  end
+
+  def test_unique_linked_receipt_binds_the_challenge_in_its_topic
+    rule = make_rule
+    unrelated = make_rule(set_by: 201)
+    receipt = Message.create!(chat_id: CHAT, message_id: 50, message_thread_id: 20,
+                             role: 'bot', body: "Правило [#{rule['id']}] принято.")
+    context = ctx.merge(request_text: 'Оспорь это', reply_to_message_id: receipt.message_id, forum_thread_id: 20)
+    challenge = tool('challenge_rule')
+
+    assert_equal rule['id'], challenge.resolve_target.call({ 'id' => unrelated['id'] }, context).fetch('id')
+    out = challenge.resolve_target.call({ 'id' => unrelated['id'] }, context.merge(forum_thread_id: 21))
+    assert_includes out.user_text, 'Укажи ID'
+  end
+
+  def test_ambiguous_linked_receipt_requires_one_rule_id
+    ids = [make_rule, make_rule(set_by: 201)].map { |rule| rule['id'] }
+    receipt = Message.create!(chat_id: CHAT, message_id: 50, role: 'bot', body: ids.join(', '))
+    context = ctx.merge(request_text: 'Отмени это', reply_to_message_id: receipt.message_id)
+    result = tool('repeal_rule').resolve_target.call({ 'id' => ids.first }, context)
+
+    assert_includes result.user_text, 'Укажи один ID'
+    assert_equal ids, Agent::Scratchpad.rules(CHAT).map { |rule| rule['id'] }
+  end
+
+  def test_legacy_reused_id_does_not_bind_to_a_same_second_receipt
+    replacement = make_rule(set_by: @user.uid)
+    time = Time.at(Time.now.to_i - 60).utc
+    # Legacy data could reuse an ID and only stored creation at second precision.
+    state = ChatState.find(CHAT)
+    data = JSON.parse(state.scratchpad)
+    data['rules'].first['created_at'] = time.iso8601
+    state.update!(scratchpad: data.to_json)
+    receipt = Message.create!(chat_id: CHAT, message_id: 50, role: 'bot',
+                             body: "Старое правило [#{replacement['id']}] принято.", created_at: time + 0.1)
+
+    context = ctx.merge(request_text: 'Отмени', reply_to_message_id: receipt.message_id)
+    result = tool('repeal_rule').resolve_target.call({ 'id' => replacement['id'] }, context)
+    assert_includes result.user_text, 'устарела'
+  end
+
+  def test_subsecond_rule_creation_distinguishes_new_and_stale_receipts
+    rule = make_rule(set_by: @user.uid)
+    creation = Time.iso8601(rule['created_at'])
+    stale = Message.create!(chat_id: CHAT, message_id: 50, role: 'bot',
+                           body: "Правило [#{rule['id']}] принято.", created_at: creation - 0.000001)
+    current = Message.create!(chat_id: CHAT, message_id: 51, role: 'bot',
+                             body: "Правило [#{rule['id']}] принято.", created_at: creation + 0.000001)
+    context = ctx.merge(request_text: 'Оспорь это')
+    challenge = tool('challenge_rule')
+
+    assert_includes challenge.resolve_target.call({}, context.merge(reply_to_message_id: stale.message_id)).user_text, 'устарела'
+    assert_equal rule['id'], challenge.resolve_target.call({}, context.merge(reply_to_message_id: current.message_id)).fetch('id')
+  end
+
+  def test_unrelated_reply_chain_does_not_replace_a_named_target
+    earlier = make_rule
+    selected = make_rule(set_by: 201)
+    receipt = Message.create!(chat_id: CHAT, message_id: 50, role: 'bot',
+                             body: "Правило [#{earlier['id']}] принято.")
+    Message.create!(chat_id: CHAT, message_id: 51, role: 'bot',
+                    reply_to_message_id: receipt.message_id, body: 'Вот ответ на вопрос о группе.')
+    context = ctx.merge(request_text: 'Оспорь правило второго автора', reply_to_message_id: 51)
+
+    assert_equal selected['id'], tool('challenge_rule').resolve_target.call({ 'id' => selected['id'] }, context).fetch('id')
+  end
+
+  def test_bound_rule_still_requires_authority_to_repeal
+    owned = make_rule(set_by: @user.uid)
+    other = make_rule
+    context = ctx.merge(request_text: "Отмени #{other['id']}")
+    repeal = tool('repeal_rule')
+    args = repeal.resolve_target.call({ 'id' => owned['id'] }, context)
+
+    assert_equal other['id'], args.fetch('id')
+    assert_includes repeal.handler.call(args, context), 'Отменить может только автор'
+    assert_equal 2, Agent::Scratchpad.rules(CHAT).size
+  end
 end

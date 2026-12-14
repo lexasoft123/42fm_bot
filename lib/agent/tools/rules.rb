@@ -6,12 +6,58 @@
 
 module Agent
   module RulesTools
+    RULE_ID = /(?<![[:alnum:]_-])r-[0-9]{3,}(?![[:alnum:]_-])/i
+
     module_function
 
     def author_display(user)
       return 'кто-то' unless user
       name = user.name.to_s.strip
       name.empty? ? (user.first_name.to_s.strip.empty? ? "uid#{user.uid}" : user.first_name) : "@#{name}"
+    end
+
+    def resolve_target(args, ctx)
+      ids = rule_ids(ctx[:original_request_text] || ctx[:request_text])
+      if ids.empty? && ctx[:reply_to_message_id]
+        scope = Message.where(chat_id: ctx[:chat_id], message_id: ctx[:reply_to_message_id])
+        topic = ctx[:forum_thread_id]
+        scope = scope.where(message_thread_id: topic) if ctx[:forum_chat] || !topic.nil?
+        reply = scope.first
+        return ToolResult.text('Укажи ID правила из устава этого чата.') unless reply
+
+        if reply.role == 'bot'
+          ids = rule_ids(reply.body)
+          receipt = reply if ids.one?
+        end
+      end
+      return ToolResult.text('Укажи один ID правила, например r-001.') if ids.size > 1
+
+      id = ids.first || args['id'].to_s.strip.downcase
+      return ToolResult.text('Укажи ID правила, например r-001.') unless rule_ids(id) == [id]
+
+      rule = Scratchpad.find_rule(ctx[:chat_id], id)
+      if !rule
+        return ToolResult.text("Правило #{id} из запроса больше не действует в этом чате. Проверь «бот правила».")
+      end
+      if receipt && !current_receipt?(rule, receipt)
+        return ToolResult.text("Ссылка на правило #{id} устарела. Проверь «бот правила» и укажи действующий ID.")
+      end
+
+      args.merge('id' => id)
+    end
+
+    def rule_ids(text)
+      text.to_s.scan(RULE_ID).map(&:downcase).uniq
+    end
+
+    def current_receipt?(rule, receipt)
+      # Older scratchpads could reuse an ID and only stored whole seconds.
+      # A receipt in that same second cannot distinguish the two rules.
+      timestamp = rule['created_at'].to_s
+      created_at = Time.iso8601(timestamp)
+      timestamp.include?('.') ? created_at <= receipt.created_at : created_at.to_i < receipt.created_at.to_i
+    rescue ArgumentError
+      false
     end
 
     # Roll the public Telegram dice. Returns [value, public] where public
@@ -55,7 +101,7 @@ Agent::ToolRegistry.register(
 )
 
 Agent::ToolRegistry.register(
-  name: 'repeal_rule', effect: :write,
+  name: 'repeal_rule', effect: :write, resolve_target: Agent::RulesTools.method(:resolve_target),
   description: 'Отменяет правило по id (r-NNN). Разрешено только автору правила или админу; судебные правила отменяет только админ. Остальным предложи апелляцию: challenge_rule (бросок кости).',
   parameters: { 'id' => { type: 'string', description: 'ID правила, например "r-003"' } },
   handler: ->(args, ctx) {
@@ -73,7 +119,7 @@ Agent::ToolRegistry.register(
 )
 
 Agent::ToolRegistry.register(
-  name: 'challenge_rule', effect: :write,
+  name: 'challenge_rule', effect: :write, resolve_target: Agent::RulesTools.method(:resolve_target),
   description: 'Апелляция против правила: публичный суд с броском НАСТОЯЩЕЙ кости 🎲 в чат. 4–6 — правило отменено; 2–3 — правило выстояло и продлено на 6ч («за неуважение к суду»); 1 — критический провал: правило продлено И суд вводит встречное правило против заявителя (тебе скажут вызвать court_rule). Используй когда пользователь говорит «оспорь», «обжалуй», «апелляция». Результат озвучь театрально: суд, приговор, апелляция отклонена.',
   parameters: { 'id' => { type: 'string', description: 'ID оспариваемого правила, например "r-003"' } },
   handler: ->(args, ctx) {

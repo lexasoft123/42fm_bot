@@ -16,122 +16,101 @@ class AgentFactualGroundingTest < Minitest::Test
     @dependencies.record(:read, SOURCE_KEY, QUOTE)
   end
 
-  def test_audit_can_reject_invented_appearance_even_when_brief_mentions_a_supported_hobby
+  def test_rejects_an_unsupported_appearance_in_the_actual_brief
     brief = 'A bald Marla wearing glasses works on a cassette deck.'
     calls = []
     actual = @dependencies.verify('read', 'Draw a comic about Marla using chat facts.',
                                   'generate_image', { 'prompt' => brief }) do |payload, instruction|
       calls << instruction
       assert_equal brief, JSON.parse(payload).fetch('arguments').fetch('prompt')
-      if instruction == Agent::ReadDependencies::IMAGE_READ_VERIFY
-        evidence_inventory('Marla wearing glasses', 'works on a cassette deck')
-      else
-        JSON.generate(supported: false, missing: 'The source does not establish her appearance.')
-      end
+      JSON.generate(ready: false, missing: 'The source does not establish her appearance.')
     end
 
     assert_nil actual
     assert_equal 'The source does not establish her appearance.', @dependencies.missing
-    assert_equal [Agent::ReadDependencies::IMAGE_READ_VERIFY, Agent::ReadDependencies::IMAGE_READ_AUDIT], calls
+    assert_equal [Agent::ReadDependencies::VERIFY], calls
   end
 
-  def test_missing_claim_check_cannot_authorize_an_image
-    actual = @dependencies.verify('read', 'Draw Marla using chat facts.', 'generate_image',
-                                  { 'prompt' => 'Marla restores old cassette decks and wears glasses.' }) do |_, instruction|
-      if instruction == Agent::ReadDependencies::IMAGE_READ_VERIFY
-        evidence_inventory('restores old cassette decks', 'wears glasses')
-      else
-        JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }])
-      end
-    end
-
-    assert_nil actual
-  end
-
-  def test_confirmed_hobby_and_user_supplied_design_can_be_used_with_fictional_staging
-    request = 'Draw Marla using chat facts and give her round red glasses.'
-    brief = 'Draw Marla fixing an old cassette deck, wearing round red glasses, on a stage floating above clouds.'
-    actual = @dependencies.verify('read', request, 'generate_image', { 'prompt' => brief }) do |_, instruction|
-      if instruction == Agent::ReadDependencies::IMAGE_READ_VERIFY
-        evidence_inventory('fixing an old cassette deck', 'wearing round red glasses', 'a stage floating above clouds')
-      else
-        JSON.generate(supported: true, checks: [
-          { claim: 1, references: [1] },
-          { claim: 2, references: [], user_quote: 'give her round red glasses' },
-          { claim: 3, references: [], illustrative: true }
-        ])
-      end
-    end
-
-    assert_equal [{ 'source' => SOURCE_KEY, 'quote' => QUOTE }], actual
-  end
-
-  def test_image_brief_must_use_at_least_one_retrieved_fact
+  def test_approval_requires_evidence_even_with_supplied_creative_details
     request = 'Draw Marla using chat facts and give her round red glasses.'
     brief = 'Draw a neutral silhouette with round red glasses.'
-    actual = @dependencies.verify('read', request, 'generate_image', { 'prompt' => brief }) do |_, instruction|
-      if instruction == Agent::ReadDependencies::IMAGE_READ_VERIFY
-        evidence_inventory('round red glasses', 'a neutral silhouette')
-      else
-        JSON.generate(supported: true, checks: [
-          { claim: 1, references: [], user_quote: 'give her round red glasses' },
-          { claim: 2, references: [], illustrative: true }
-        ])
-      end
+    actual = @dependencies.verify('read', request, 'generate_image', { 'prompt' => brief }) do
+      JSON.generate(ready: true, citation_ids: [])
     end
-
     assert_nil actual
   end
 
-  def test_web_illustration_can_select_exact_passages_and_claims_by_index
+  def test_checks_exact_request_and_final_payload_against_opened_sources_once
     source = 'https://museum-example.org/report'
+    conflicting_source = 'https://museum-example.org/statement'
     quote = 'The exhibition opened on Friday.'
-    claim = 'По данным museum-example.org, выставка открылась в пятницу.'
-    brief = "Сделай редакционную карточку с подписью «#{claim}»."
+    clarification = 'The preview occurred on Wednesday, but the public opening was on Friday.'
+    brief = "Редакционная карточка с подписью «Выставка открылась в пятницу». Чёрный шрифт на белом фоне."
+    request = 'Нарисуй иллюстрацию про открытие выставки по публикации музея.'
     @dependencies.record(:web, source, quote)
-    actual = @dependencies.verify('web', 'Нарисуй иллюстрацию к докладу.', 'generate_image', { 'prompt' => brief }) do |payload, instruction|
+    @dependencies.record(:web, conflicting_source, clarification)
+    calls = 0
+
+    actual = @dependencies.verify('web', request, 'generate_image', { 'prompt' => brief }) do |payload, instruction|
+      calls += 1
       data = JSON.parse(payload)
-      if instruction == Agent::ReadDependencies::ILLUSTRATION_WEB_VERIFY
-        assert_equal({ 'id' => 1, 'text' => claim }, data.fetch('argument_spans').first)
-        assert_equal({ 'id' => 1, 'source' => source, 'quote' => quote }, data.fetch('source_spans').first)
-        JSON.generate(ready: true, claim_ids: [1, 2], citation_ids: [1])
-      else
-        assert_equal brief, data.fetch('arguments').fetch('prompt')
-        assert_equal [claim], data.fetch('claims')
-        JSON.generate(supported: true, checks: [{ claim: 1, references: [1] }])
-      end
+      assert_equal Agent::ReadDependencies::VERIFY, instruction
+      assert_equal request, data.fetch('request')
+      assert_equal 'generate_image', data.fetch('tool')
+      assert_equal 'web', data.fetch('kind')
+      assert_equal brief, data.fetch('arguments').fetch('prompt')
+      assert_equal [
+        { 'id' => 1, 'source' => source, 'quote' => quote },
+        { 'id' => 2, 'source' => conflicting_source, 'quote' => clarification }
+      ], data.fetch('source_spans')
+      JSON.generate(ready: true, citation_ids: [1])
     end
+
+    assert_equal 1, calls
     assert_equal [{ 'source' => source, 'quote' => quote }], actual
   end
 
-  def test_web_illustration_rejects_an_index_outside_the_opened_sources
-    @dependencies.record(:web, 'https://example.org/report', 'The exhibition opened on Friday.')
-    actual = @dependencies.verify('web', 'Draw an illustration.', 'generate_image', { 'prompt' => 'The exhibition opened on Friday.' }) do |_, instruction|
-      assert_equal Agent::ReadDependencies::ILLUSTRATION_WEB_VERIFY, instruction
-      JSON.generate(ready: true, claim_ids: [1], citation_ids: [2])
+  def test_out_of_turn_source_and_invented_quote_cannot_verify_a_local_action
+    outcomes = [
+      { ready: true, citations: [{ source: 'old turn', quote: QUOTE }] },
+      { ready: true, citations: [{ source: SOURCE_KEY, quote: 'Marla plays in a jazz quartet.' }] },
+      { ready: true, citation_ids: [2] }
+    ]
+    outcomes.each do |outcome|
+      actual = @dependencies.verify('read', 'Use the saved fact about Marla.', 'set_rule', { 'content' => QUOTE }) do
+        JSON.generate(outcome)
+      end
+      assert_nil actual
+    end
+  end
+
+  def test_factual_gate_uses_only_the_current_prerequisite_scope
+    @dependencies.record(:web, SOURCE_KEY, QUOTE)
+    actual = @dependencies.verify('web', 'Make a comic about news.', 'generate_image', { 'prompt' => 'The exhibition opened' }) do
+      flunk 'a current web request must not use chat memory as web evidence'
+    end
+    assert_nil actual
+
+    actual = Agent::ReadDependencies.new.verify('read', 'Draw Marla using chat facts.', 'generate_image', { 'prompt' => QUOTE }) do
+      flunk 'a new turn must not inherit evidence'
     end
     assert_nil actual
   end
 
-  def test_web_illustration_does_not_require_a_citation_for_typography
-    source = 'https://museum-example.org/report'
-    quote = 'The exhibition opened on Friday.'
-    claim = 'По данным museum-example.org, выставка открылась в пятницу.'
-    brief = "#{claim}\nЧёрный шрифт на белом фоне."
-    @dependencies.record(:web, source, quote)
+  def test_mixed_dependency_requires_a_citation_from_each_kind
+    url = 'https://museum.example/report'
+    @dependencies.record(:web, url, 'The exhibition opened Friday.')
+    verify = ->(&verdict) { @dependencies.verify('mixed', 'Use the news and chat fact.', 'generate_image', { 'prompt' => QUOTE }, &verdict) }
 
-    [true, false].each do |fact_has_reference|
-      actual = @dependencies.verify('web', 'Нарисуй иллюстрацию.', 'generate_image', { 'prompt' => brief }) do |_, instruction|
-        if instruction == Agent::ReadDependencies::ILLUSTRATION_WEB_VERIFY
-          JSON.generate(ready: true, claim_ids: [1, 2], citation_ids: [1])
-        else
-          fact_check = fact_has_reference ? { claim: 1, references: [1] } : { claim: 1, references: [], illustrative: true }
-          JSON.generate(supported: true, checks: [fact_check, { claim: 2, references: [], illustrative: true }])
-        end
-      end
-      assert_equal [{ 'source' => source, 'quote' => quote }], actual if fact_has_reference
-      assert_nil actual unless fact_has_reference
+    assert_nil verify.call { JSON.generate(ready: true, citation_ids: [1]) }
+    assert_equal [url, SOURCE_KEY], verify.call { JSON.generate(ready: true, citation_ids: [1, 2]) }.map { |ref| ref.fetch('source') }
+  end
+
+  def test_generic_read_action_retains_exact_citation_support
+    actual = @dependencies.verify('read', 'Use the saved fact about Marla.', 'set_rule', { 'content' => QUOTE }) do
+      JSON.generate(ready: true, citations: [{ source: SOURCE_KEY, quote: QUOTE }])
     end
+    assert_equal [{ 'source' => SOURCE_KEY, 'quote' => QUOTE }], actual
   end
 
   def test_calculator_converts_before_comparing_and_supports_exact_decimal_totals
@@ -144,9 +123,4 @@ class AgentFactualGroundingTest < Minitest::Test
     assert_match(/Ошибка вычисления/, calculator.handler.call({ 'operation' => 'add', 'operands' => ['1+1', 2] }, {}))
   end
 
-  private
-
-  def evidence_inventory(*claims)
-    JSON.generate(ready: true, claims: claims, citations: [{ source: SOURCE_KEY, quote: QUOTE }])
-  end
 end

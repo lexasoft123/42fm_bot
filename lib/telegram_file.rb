@@ -1,8 +1,12 @@
 require 'httparty'
 require 'base64'
+require 'timeout'
 require_relative 'task_handlers/task_delivery_errors'
 
 module TelegramFile
+  MAX_PREVIEW_BYTES = 1_048_576
+  PREVIEW_SECONDS = 8
+
   # Resolve a Telegram file_id to a publicly-fetchable URL via getFile.
   # Returns nil on failure.
   #
@@ -41,6 +45,28 @@ module TelegramFile
     { data: Base64.strict_encode64(response.body), media_type: image_mime_type(response.body) || 'image/jpeg' }
   rescue => e
     LOGGER.warn "[chat=#{chat_id}] TelegramFile.download_image failed: #{e.class}" if defined?(LOGGER)
+    nil
+  end
+
+  def self.download_visual_preview(api, file_id, chat_id:)
+    Timeout.timeout(PREVIEW_SECONDS) do
+      url = public_url(api, file_id, chat_id: chat_id)
+      return nil unless url
+
+      bytes = +''.b
+      response = HTTParty.get(url, timeout: PREVIEW_SECONDS, stream_body: true, no_follow: true) do |fragment|
+        return nil if bytes.bytesize + fragment.bytesize > MAX_PREVIEW_BYTES
+
+        bytes << fragment.b
+      end
+      return nil unless response.code == 200
+
+      mime = image_mime_type(bytes)
+      return { data: Base64.strict_encode64(bytes), media_type: mime } if %w[image/jpeg image/png image/webp].include?(mime)
+    end
+    nil
+  rescue => e
+    LOGGER.warn "[chat=#{chat_id}] TelegramFile.download_visual_preview failed: #{e.class}" if defined?(LOGGER)
     nil
   end
 

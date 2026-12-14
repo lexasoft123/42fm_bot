@@ -160,8 +160,15 @@ class ScratchpadTest < BotTest
 
   def test_rule_ids_never_reused_after_repeal
     first = add_rule(content: 'старое')
-    res   = add_rule(content: 'новое')
-    refute_equal first[:rule]['id'], res[:rule]['id']
+    Agent::Scratchpad.repeal_rule_entry(CHAT, first[:rule]['id'])
+    assert_equal 'r-002', add_rule(content: 'новое')[:rule]['id']
+  end
+
+  def test_clearing_legacy_rules_preserves_the_highest_rule_number
+    ChatState.create!(chat_id: CHAT, scratchpad: { 'rules' => [{ 'id' => 'r-017' }] }.to_json)
+
+    assert_equal 1, Agent::Scratchpad.clear_rules(CHAT)
+    assert_equal 'r-018', add_rule[:rule]['id']
   end
 
   def test_court_rule_does_not_consume_citizen_slot_and_replaces_prior_court
