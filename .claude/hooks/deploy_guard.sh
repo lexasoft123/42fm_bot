@@ -11,7 +11,7 @@ if echo "$cmd" | grep -qE "$pattern" \
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
       permissionDecision: "ask",
-      permissionDecisionReason: "deploy-guard: deploy/push commands always re-prompt — confirm only if the user has explicitly authorized this deploy in the current turn."
+      permissionDecisionReason: "deploy-guard: approve this command only within the authorized release scope. See the repository release rules."
     }
   }'
 fi

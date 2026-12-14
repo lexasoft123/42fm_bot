@@ -413,6 +413,14 @@ module Agent
 
         if tool_calls.empty?
           text = extract_text(raw)
+          if @video_mode_retry
+            if !@video_mode_nudged && i < MAX_ITERATIONS - 1 && tool_offered?(tools, 'generate_video')
+              @video_mode_nudged = true
+              append_user_nudge(messages, @video_mode_retry)
+              next
+            end
+            return 'Не удалось согласовать режим видео. Задача не запущена.'
+          end
           return deterministic_status_fallback if text.to_s.strip.empty? && deterministic_status_fallback
           if text.to_s.strip.empty? && (acknowledgement = deterministic_action_fallback)
             return acknowledgement
@@ -1060,7 +1068,7 @@ module Agent
     end
 
     def live_answer_allowed?
-      @user_initiated && @pending_prerequisites.empty? && @inline_recall_results.empty? && !incomplete_parallel_reads? && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
+      @user_initiated && !@video_mode_retry && @pending_prerequisites.empty? && @inline_recall_results.empty? && !incomplete_parallel_reads? && !@failed_direct_page && !pending_direct_page && !@public_nickname_search && !local_search_only? && !personal_event_context? &&
         !factual_search_required? && !medical_factual_request? && !exact_quote_request? &&
         !attribution_request?(@text) && !proof_followup? && !private_proof_followup? &&
         !task_status_request_args && !operational_followup_request? && !image_request_unanswered? &&
@@ -1370,6 +1378,7 @@ module Agent
         return JSON.generate(status: 'error', source: "tool.#{name}",
                              message: 'tools are disabled for this turn')
       end
+      return @video_receipt if name == 'generate_video' && @video_receipt
 
       if name == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && @statistic_search_this_iteration
         return DEFERRED_STATISTIC_SEARCH
@@ -1539,8 +1548,12 @@ module Agent
          (compound_photo_search_edit? || decision.image_reference_required) && !decision.image_show_results
         return 'Для генерации ищи референсы с media_type=reference. Отправляй найденные фото отдельно только по просьбе пользователя.'
       end
-      if name == 'generate_video' && decision.allowed && decision.video_mode != input['mode']
-        return "Повтори вызов с mode=#{decision.video_mode}. Сохрани запрошенные исходники."
+      if name == 'generate_video'
+        if decision.video_mode && decision.video_mode != input['mode'] && decision.denial_reason != :tool
+          @video_mode_retry = "Повтори generate_video с mode=#{decision.video_mode}. Сохрани запрошенные исходники."
+          return @video_mode_retry
+        end
+        @video_mode_retry = nil
       end
       if name == 'generate_video' && decision.allowed && same_batch && input['source_message_ids'].present? &&
          (@batch_history_photo_lookup || @batch_history_video_lookup)
@@ -1768,6 +1781,9 @@ module Agent
         @unavailable_view = true if !result.is_a?(Agent::ToolResult) || !result.image?
       end
       materialized = materialize_result(result)
+      if name == 'generate_video' && result.is_a?(Agent::ToolResult) && result.task_id && %w[queued sent].include?(result.action_status)
+        @video_receipt = materialized
+      end
       if (scope.length > 1 || citations.present?) && result.is_a?(Agent::ToolResult) && result.action? && %w[queued sent].include?(result.action_status)
         @dependent_action_receipts[scope] = materialized
       end
@@ -3116,7 +3132,7 @@ module Agent
     end
 
     def classify_turn_status(result)
-      if @last_action_tool == 'generate_image' && @last_action_payload&.fetch(:status, nil) == 'queued'
+      if %w[generate_image generate_video].include?(@last_action_tool) && @last_action_payload&.fetch(:status, nil) == 'queued'
         return 'queued'
       end
       return 'silence' if result.to_s.empty?

@@ -2731,6 +2731,50 @@ class RunnerTest < BotTest
     assert_includes reply, "##{job.id}"
   end
 
+  def test_video_recovers_correct_mode_when_original_proposal_is_denied
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    checked_modes = []
+    FakeGptMaster.tool_decision = ->(proposal) {
+      checked_modes << proposal.dig('arguments', 'mode')
+      allowed = checked_modes.last == 'reference'
+      { allow: allowed, source: nil, omit_flags: [], denial_scope: 'proposal', video_mode: 'reference' }
+    }
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('generate_video', { 'mode' => 'image', 'prompt' => 'A group plays on stage',
+                                             'source_message_ids' => [41] }, id: 'wrong-mode'),
+      -> {
+        assert_empty BackgroundTask.where(task_type: 'video_generate')
+        assert_includes JSON.generate(FakeGptMaster.calls.last.fetch(:messages)), 'mode=reference'
+        anthropic_text('Видео не запустилось.')
+      },
+      -> {
+        assert_empty BackgroundTask.where(task_type: 'video_generate')
+        assert_includes JSON.generate(FakeGptMaster.calls.last.fetch(:messages).last), 'mode=reference'
+        anthropic_multi_tool([
+          { id: 'with-source', name: 'generate_video', input: { 'mode' => 'reference', 'prompt' => 'The group in @Image1 plays on stage',
+                                                               'source_message_ids' => [41] } },
+          { id: 'late-wrong-mode', name: 'generate_video', input: { 'mode' => 'image', 'prompt' => 'The photo comes to life',
+                                                                  'source_message_ids' => [41] } }
+        ])
+      },
+      anthropic_text('Видео уже готово.'),
+      anthropic_text('Видео в очереди.')
+    )
+
+    reply = build_runner(text: 'Сделай новый ролик, где люди с этого фото играют на концерте', user: @user,
+                         message_id: 42, reply_to_message_id: 41,
+                         video_references: { 41 => { image_file_id: 'photo-41' } }).run
+    job = BackgroundTask.where(task_type: 'video_generate').sole
+    assert_equal 'reference', job.params_hash.fetch('mode')
+    assert_equal ['photo-41'], job.params_hash.fetch('image_file_ids')
+    assert_equal %w[image reference], checked_modes
+    refute_includes reply, 'Видео уже готово'
+    assert_includes reply, "##{job.id}"
+  end
+
   def test_video_can_use_an_older_clip_selected_from_same_topic_history
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
