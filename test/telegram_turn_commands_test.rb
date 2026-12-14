@@ -83,6 +83,17 @@ class TelegramTurnCommandsTest < BotTest
     assert_equal 5, api.messages.size
   end
 
+  def test_progress_accepts_corrections_before_the_runner_starts
+    source = telegram_message(5, 'бот объясни')
+    turn = TelegramReplyControls::Turn.new(source)
+    progress = TelegramReplyProgress.new(api: FakeApi.new, chat_id: -1001, thread_id: 55, message_id: 5, turn: turn)
+
+    progress.track do
+      assert_equal :accepted, turn.correct('Короче', force: false)
+      assert_equal ['Короче'], progress.finish_corrections
+    end
+  end
+
   def test_pin_updates_the_admin_configured_message_in_its_own_topic
     chat = Chat.create!(chat_id: -1001, authorized: true)
     User.create!(uid: 7, role: 'admin')

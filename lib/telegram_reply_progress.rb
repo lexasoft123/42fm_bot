@@ -77,6 +77,7 @@ class TelegramReplyProgress
 
   def track
     checkpoint!
+    open_corrections
     @started_at = @clock.call
     @pinned_activity = TelegramPinnedActivity.for(api: @api, chat_id: @target[:chat_id],
                                                  thread_id: @target[:message_thread_id]) if @turn && !@private_chat

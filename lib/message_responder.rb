@@ -96,7 +96,7 @@ class MessageResponder
     save_message unless already_saved
 
     return if message.edit_date && (!@dispatch_mention_edit || pending)
-    return if !message.edit_date && stale_after_restart?
+    return if stale_after_restart?
     return if TelegramReplyProgress.delivering?(@chat_id, message.message_id)
     return if (already_saved || message.edit_date) && already_answered?
     return if acknowledge_replayed_media
@@ -316,6 +316,8 @@ class MessageResponder
   def run_answer(turn)
     catch(:telegram_answer_stopped) do
       turn.checkpoint!
+      return if TelegramQuietHours.quiet?(message)
+
       result = yield(turn)
       return deliver_response(result, ordered: true) if turn.complete!
 
@@ -558,9 +560,12 @@ class MessageResponder
   # user messages can routinely exceed 30s before we get to them, and
   # silently dropping them is worse than a delayed reply.
   def stale_after_restart?
-    return false if (Time.now - PROCESS_START) > STALE_GUARD_WINDOW_SEC
-    stale = message.date + STALE_THRESHOLD_SEC < Time.now.to_i
-    LOGGER.debug "[chat=#{@chat_id}] stale_after_restart? skipping replay-window message.date=#{message.date} now=#{Time.now.to_i}" if stale
+    now = Time.now
+    return false if (now - PROCESS_START) > STALE_GUARD_WINDOW_SEC
+
+    timestamp = message.edit_date || message.date
+    stale = timestamp + STALE_THRESHOLD_SEC < now.to_i
+    LOGGER.debug "[chat=#{@chat_id}] stale_after_restart? skipping replay-window update timestamp=#{timestamp} now=#{now.to_i}" if stale
     stale
   end
 

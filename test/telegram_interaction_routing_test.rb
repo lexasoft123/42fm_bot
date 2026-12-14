@@ -38,7 +38,8 @@ class TelegramInteractionRoutingTest < BotTest
     User.create!(uid: OWNER, role: 'admin')
   end
 
-  def incoming_message(text, id:, mention: false, edit_date: nil, uid: MEMBER, chat_id: GROUP, type: 'supergroup')
+  def incoming_message(text, id:, mention: false, edit_date: nil, date: Time.now.to_i,
+                       uid: MEMBER, chat_id: GROUP, type: 'supergroup')
     entities = if mention
       prefix = text.split('@', 2).first
       [{ type: 'mention', offset: prefix.encode('UTF-16LE').bytesize / 2,
@@ -50,14 +51,14 @@ class TelegramInteractionRoutingTest < BotTest
     chat = { id: chat_id, type: type }
     chat[:is_forum] = true if topic
     Telegram::Bot::Types::Message.new({
-      message_id: id, date: Time.now.to_i, edit_date: edit_date, **(topic || {}),
+      message_id: id, date: date, edit_date: edit_date, **(topic || {}),
       chat: chat,
       from: { id: uid, first_name: 'User', is_bot: false },
       text: text, entities: entities
     }.compact)
   end
 
-  def capture_agent
+  def capture_agent(post: ->(&work) { work.call; true })
     real = Commands::GptChat.method(:new)
     calls = []
     factory = ->(ctx) do
@@ -69,7 +70,7 @@ class TelegramInteractionRoutingTest < BotTest
       command
     end
     Commands::GptChat.stub(:new, factory) do
-      TelegramReplyControls::POOL.stub(:post, ->(&work) { work.call; true }) { yield calls }
+      TelegramReplyControls::POOL.stub(:post, post) { yield calls }
     end
     calls
   end
@@ -110,6 +111,24 @@ class TelegramInteractionRoutingTest < BotTest
     assert rows.first.telegram_mention_seen
   end
 
+  def test_only_a_fresh_mention_edit_can_dispatch_in_the_startup_replay_window
+    startup = MessageResponder::PROCESS_START
+    old = startup.to_i - 3600
+    calls = Time.stub(:now, startup) do
+      capture_agent do
+        BotDispatcher.handle_message(@bot, incoming_message('Старое сообщение', id: 21, date: old))
+        BotDispatcher.handle_message(@bot, incoming_message('Другое старое сообщение', id: 22, date: old))
+        BotDispatcher.handle_message(@bot, incoming_message('@my_test_bot Не запускай', id: 21, date: old,
+                                                            mention: true, edit_date: old + 10))
+        BotDispatcher.handle_message(@bot, incoming_message('@my_test_bot Новый вопрос', id: 22, date: old,
+                                                            mention: true, edit_date: startup.to_i))
+      end
+    end
+
+    assert_equal [22], calls.map { |ctx| ctx.message.message_id }
+    assert_equal '@my_test_bot Не запускай', Message.find_by!(chat_id: GROUP, message_id: 21).body
+  end
+
   def test_editing_a_message_that_already_mentioned_the_bot_does_not_dispatch
     calls = capture_agent do
       BotDispatcher.handle_message(@bot, incoming_message('@my_test_bot Тут?', id: 5, mention: true))
@@ -144,6 +163,24 @@ class TelegramInteractionRoutingTest < BotTest
     assert TelegramQuietHours.quiet?(incoming, now: Time.utc(2025, 6, 2, 7, 59))
     refute TelegramQuietHours.quiet?(incoming, now: Time.utc(2025, 6, 2, 8))
     refute @bot.api.replies.last.key?(:message_thread_id)
+  end
+
+  def test_a_queued_reply_checks_quiet_hours_again_before_running
+    work = nil
+    paused = false
+    post = ->(&job) { work = job; true }
+    incoming = incoming_message('@my_test_bot объясни', id: 24, mention: true)
+    calls = capture_agent(post: post) do
+      TelegramQuietHours.stub(:quiet?, ->(_) { paused }) do
+        MessageResponder.new(bot: @bot, message: incoming, async_ai: true).respond
+        refute_nil work
+        paused = true
+        work.call
+      end
+    end
+
+    assert_empty calls
+    assert_equal '@my_test_bot объясни', Message.find_by!(chat_id: GROUP, message_id: 24).body
   end
 
   def test_quiet_hours_store_addressed_messages_without_generating_a_reply
