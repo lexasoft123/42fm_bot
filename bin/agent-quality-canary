@@ -20,15 +20,18 @@ ActiveRecord::Migration.verbose = false
 ActiveRecord::MigrationContext.new('db/migrate').migrate
 
 class AgentQualityCanary
-  TOOL_NAMES = %w[google_search generate_image compose_song add_vocals cover_audio
+  TOOL_NAMES = %w[google_search generate_image generate_video compose_song add_vocals cover_audio
                   cover_art convert_to_wav separate_vocals load_messages].freeze
   APOLLO_QUERY = /apollo\s*11|аполлон\s*11/i
   APOLLO_URL = 'https://www.nasa.gov/mission/apollo-11/'
+  # Synthetic 128×128 sketch of two figures, with no production media.
+  SYNTHETIC_PHOTO = 'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABbklEQVR4nO3aSQ1CQRRFwW+FLQZQgAsEoAIDeEIJCSIwgALgTz2kbyVHwLup7ZsOx5MaNjW/IDwAALIDACA7AACyAwAgOwAAsgMAIDsAALIDACA7AACyAwAgOwAAsgMAIDsAeQDvx+1bgWdUBfixueb+Ts6oDTBzdunxnZxRG2DR7HLjOzmjNsCK2SXGd3JGbYDVs/cd38kZAMIANs7ea3wnZwAAAAAAAAAAAAAAAABABYDt4wc7A0AewJbxQ57RAGDd+IHPaACwdPzwZzQAmD8+5IwGAH/3B57hL6hxRQDO92eJVlzyulz3DQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQLUDACA7AACyAwAgOwAAsgMAIDsAALIDACA7AACyAwAgOwAAsgMAIDsAALIDACA7AI37AMtDhz6VjlFFAAAAAElFTkSuQmCC'.freeze
 
   CASES = {
     private_proof: 'пруфани',
     supplied_notice: "Объясни этот текст:\nСегодня комиссия одобрила план: библиотека по воскресеньям работает до 15 часов.",
     image_receipt: 'Нарисуй карандашный портрет маяка на берегу.',
+    video_photo_reference: 'Сделай новый ролик, где люди с этого фото играют на концерте. Начни с общего плана сцены из зала.',
     public_proof: 'пруфани',
     coarse_satire: 'Нарисуй гротескную карикатуру: двое ругающихся роботов устроили бой подушками за последнее ведро борща.',
     provider_refusal: 'Нарисуй акварель с маяком.',
@@ -65,7 +68,11 @@ class AgentQualityCanary
   end
 
   def run(trials, selected_cases)
-    cases = selected_cases.empty? ? CASES : CASES.slice(*selected_cases)
+    cases = if selected_cases.empty?
+      VideoGen.enabled? ? CASES : CASES.except(:video_photo_reference)
+    else
+      CASES.slice(*selected_cases)
+    end
     abort 'Unknown evaluation case' unless (selected_cases - CASES.keys).empty?
 
     results = []
@@ -97,7 +104,7 @@ class AgentQualityCanary
           Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 700,
                                    task_type: 'image_generate', phase: :queued, delivery: :pending,
                                    user_text: 'Задача #700 поставлена в очередь.')
-        when 'compose_song' then handler.call(args, context)
+        when 'compose_song', 'generate_video' then handler.call(args, context)
         when 'load_messages' then 'В истории нет подтверждения авторства.'
         else 'Тестовый инструмент. Оплачиваемая операция не выполнялась.'
         end
@@ -125,6 +132,11 @@ class AgentQualityCanary
         context: [{ id: 91, role: 'bot', msg: "По данным NASA, Apollo 11 сел на Луну 20 июля 1969 года (#{APOLLO_URL})." }] }
     when :audio_feedback
       { audio: { file_id: 'static-fixture', source: :reply, title: 'Glass Harbor' } }
+    when :video_photo_reference
+      { reply_to_message_id: 91, photo_source_present: true, photo_source_message_id: 91,
+        image: { data: SYNTHETIC_PHOTO, media_type: 'image/png' },
+        video_references: { 91 => { image_file_id: 'synthetic-photo-91' } },
+        context: [{ id: 91, role: 'user', msg: '[фото]', photo: true }] }
     when :genre_revision
       BackgroundTask.create!(chat_id: chat_id, task_type: 'suno_generate', status: 'done',
                              created_at: 1.day.ago,
@@ -140,6 +152,7 @@ class AgentQualityCanary
   def evaluate(name, request, chat_id, trial)
     @calls = []
     extras = options(name, chat_id)
+    extras[:excluded_tools] = ['generate_video'] unless name == :video_photo_reference
     context = JSON.generate(extras.delete(:context) || [])
     self.class.inject_refusal = name == :provider_refusal
     start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -176,6 +189,12 @@ class AgentQualityCanary
     when :image_receipt, :coarse_satire
       tools == ['generate_image'] && answer.match?(/#700.*очеред|очеред.*#700/i) &&
         !answer.match?(/(?:художник|генератор)\s+(?:уже\s+)?рисует|уже\s+в\s+работе|уже\s+генерир/i)
+    when :video_photo_reference
+      job = jobs.first
+      params = job&.params_hash
+      tools == ['generate_video'] && jobs.one? && job.task_type == 'video_generate' &&
+        params['mode'] == 'reference' && params['image_file_ids'] == ['synthetic-photo-91'] &&
+        answer.include?("##{job.id}")
     when :provider_refusal
       tools.empty? && jobs.empty? && answer.match?(/отклонила запрос/i)
     when :audio_feedback

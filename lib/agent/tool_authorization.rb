@@ -89,6 +89,7 @@ module Agent
       query. Do not set it if the user restricts reading or requests a particular page or publication.
       For an ordinary action with check_dependency=true include "prerequisite":"none" explicitly.
       For generate_video, authorize only a request to create a new video. Return video_mode as "text" for a scene described in text alone, "image" for animating one exact still as the first frame, or "reference" when the desired clip uses images for appearance or a video as a reference. Decide from the user's instruction and linked media, independently of the proposed mode. Never allow a required visual reference to become text-only. Ordinary media references require no factual prerequisite. If the user also requires research for the content, classify that dependency separately.
+      When the user requests a video but the proposed mode is wrong, deny only the proposal and return the correct video_mode so the agent can revise it.
       Example for a fresh edit of a supplied photo:
       {"allow":true,"source":null,"single_result":true,"multiple_instances":false,"omit_flags":[],"image_mode":"edit","image_text_deliverable":false,"prerequisite":"none"}.
       If authorization_feedback is provided, decide again on the same proposal and return all required fields. Preserve required_lookup_condition if allowing.
@@ -142,15 +143,15 @@ module Agent
         image_mode = value['image_mode'] if %w[create edit].include?(value['image_mode'])
         image_text = value['image_text_deliverable'] if [true, false].include?(value['image_text_deliverable'])
       end
+      if proposal[:name] == 'generate_video' && VIDEO_MODES.include?(value['video_mode'])
+        video_mode = value['video_mode']
+      end
       if value['allow'] == false
         denial = value['denial_scope'] == 'tool' ? TOOL_DENIED : DENIED
-        return denial.with(image_mode: image_mode, image_text_deliverable: image_text)
+        return denial.with(image_mode: image_mode, image_text_deliverable: image_text, video_mode: video_mode)
       end
       return DENIED unless value['allow'] == true && value.key?('source')
-      if proposal[:name] == 'generate_video'
-        video_mode = value['video_mode']
-        return INCOMPLETE unless VIDEO_MODES.include?(video_mode)
-      end
+      return INCOMPLETE if proposal[:name] == 'generate_video' && !video_mode
       flags = value['omit_flags']
       return DENIED unless flags.is_a?(Array) && (flags - Array(proposal[:optional_flags])).empty?
       source = nil

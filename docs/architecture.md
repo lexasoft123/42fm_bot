@@ -694,7 +694,7 @@ GPT Image 2.6 Sunburst and MiniMax H3 Image are opt-in Atlas entries. GPT Image 
 
 ### Video generation — `lib/video_gen.rb` and `lib/task_handlers/video_gen_handler.rb`
 
-`generate_video` queues a Seedance 2.5 Flash job after the authorizer confirms the user's requested input mode. Text describes a new scene, image animates a selected still as the first frame, and reference uses up to three stills and one clip as visual guidance for a new scene. The tool resolves selected Telegram message IDs from the current or replied-to attachments or from stored photos and clips in the same chat and topic. Media file IDs stay outside model context. Migration 034 stores clip metadata and supplies a per-chat request key that allows a replay to reuse the existing job.
+`generate_video` queues a Seedance 2.5 Flash job after the authorizer confirms the user's requested input mode. Text describes a new scene, image animates a selected still as the first frame, and reference uses up to three stills and one clip as visual guidance for a new scene. A proposal denied because of the mode carries the requested mode back to the agent for a corrected call, which must pass authorization before enqueue. The tool resolves selected Telegram message IDs from the current or replied-to attachments or from stored photos and clips in the same chat and topic. Media file IDs stay outside model context. Migration 034 stores clip metadata and supplies a per-chat request key that allows a replay to reuse the existing job.
 
 The worker submits one five-second 720p MP4. It downloads Telegram sources internally, passes stills as Base64, uploads a selected clip of up to 20 MB to Atlas, and polls the resulting prediction. It checkpoints an in-flight submit before the paid call and saves the delivery receipt before writing chat history. Telegram receives the generated MP4 through `sendVideo`. The bot can use that delivered video as a reference later. Deployments opt in with `video_gen.enabled: true` and use `image_gen.providers.atlas` credentials. [Atlas video API](https://www.atlascloud.ai/models/bytedance/seedance-2.5-flash/reference-to-video) · [Atlas uploads](https://www.atlascloud.ai/docs/en/upload-files)
 
@@ -1245,6 +1245,8 @@ Log rotation: size-based — rotates at `max_size_mb`, keeps `keep_files` old fi
 ## Operations
 
 Run the 32-case production quality gate with `bundle exec ruby test/production_agent_quality_eval_test.rb`. The gate also runs under `make test`. Run the paired live canary from each revision with `bundle exec ruby bin/agent-quality-canary` or pass the absolute script path when running from an archived worktree. It uses synthetic prompts with isolated task storage, simulated Telegram, and only the configured chat model live.
+
+For video routing, run `bundle exec ruby bin/agent-quality-canary --case video_photo_reference --trials 1` with video enabled. The model chooses the tool and input mode. The check requires one local queued reference job using the synthetic photo and a reply that identifies that job. Atlas generation and Telegram delivery are outside this canary.
 
 ### Knowledge embedding storage — backfill and cutover
 
