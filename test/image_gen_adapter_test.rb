@@ -2192,6 +2192,26 @@ class HandlerAdapterIntegrationTest < BotTest
     assert_equal 'alibaba/wan-2.7/image-edit', @fake_adapter.submit_calls.first[:model]
   end
 
+  def test_required_references_in_other_topics_or_duplicate_bytes_stop_before_submit
+    Message.create!(chat_id: -1, message_id: 605, message_thread_id: 91, role: 'bot',
+                    body: '[Поиск фото]', attachment_photo_file_id: 'photo-605')
+    wrong_topic = fresh_task(model: 'wan-2.7', source_message_ids: [605])
+    wrong_topic.update!(image_reference_key: '606', params: wrong_topic.params_hash.merge(
+      'forum_chat' => true, 'required_reference_count' => 1, 'reference_message_ids' => [605]).to_json)
+    duplicate = fresh_task(model: 'nano-banana-2')
+    inline = { 'data' => Base64.strict_encode64('same image'), 'media_type' => 'image/jpeg' }
+    duplicate.update!(image_reference_key: '607', params: duplicate.params_hash.merge(
+      'required_reference_count' => 2, 'reference_images' => [inline, inline]).to_json)
+
+    [wrong_topic, duplicate].each do |task|
+      assert_equal :failed, ImageGenTaskHandler.new.call(BackgroundTask.find(task.id), @bot)
+      failed = BackgroundTask.find(task.id)
+      assert_equal 'edit_sources_unavailable', failed.result_hash.fetch('failure_reason')
+      refute failed.params_hash.key?('reference_images')
+    end
+    assert_empty @fake_adapter.submit_calls
+  end
+
   def test_source_cap_applies_after_byte_deduplication
     (610..617).each do |mid|
       Message.create!(chat_id: -1, message_id: mid, role: 'user', user_uid: 7, attachment_photo_file_id: "file#{mid}")

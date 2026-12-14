@@ -12,7 +12,7 @@ class BackgroundTask < ActiveRecord::Base
 
   scope :pending, -> { where(status: 'pending') }
 
-  def self.enqueue_agent_media!(context, task_type:, max_attempts:, params:, song_request_key: nil)
+  def self.enqueue_agent_media!(context, task_type:, max_attempts:, params:, song_request_key: nil, image_reference_key: nil)
     origin = context[:message_id]
     if context[:user_initiated] && origin.is_a?(Integer) && origin.positive?
       params = params.merge(origin_message_id: origin)
@@ -21,8 +21,9 @@ class BackgroundTask < ActiveRecord::Base
     if task_type == 'image_generate' && params[:origin_message_id]
       attributes[:telegram_status_message_id] = 0
     end
-    if song_request_key
-      return find_or_create_by!(chat_id: context[:chat_id], song_request_key: song_request_key) do |row|
+    key = { song_request_key: song_request_key, image_reference_key: image_reference_key }.compact
+    if key.any?
+      return find_or_create_by!(chat_id: context[:chat_id], **key) do |row|
         row.assign_attributes(attributes)
       end
     end
@@ -61,6 +62,7 @@ class BackgroundTask < ActiveRecord::Base
       status: 'failed', lifecycle_phase: 'failed',
       delivery_status: normalized_delivery(delivery_status), result: { error: reason }.to_json
     }
+    attrs[:params] = params_hash.except('reference_images').to_json if image_reference_key
     update!(attrs)
   end
 
@@ -82,8 +84,10 @@ class BackgroundTask < ActiveRecord::Base
 
   def cancel_before_start!
     now = Time.now
+    attrs = { status: 'cancelled', lifecycle_phase: 'cancelled', updated_at: now }
+    attrs[:params] = params_hash.except('reference_images').to_json if image_reference_key
     self.class.where(id: id, task_type: 'image_generate', status: 'pending', lifecycle_phase: 'queued')
-      .update_all(status: 'cancelled', lifecycle_phase: 'cancelled', updated_at: now).positive?
+      .update_all(attrs).positive?
   end
 
   def mark_delivering!

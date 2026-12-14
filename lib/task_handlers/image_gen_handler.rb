@@ -82,7 +82,7 @@ class ImageGenTaskHandler
     end
     # Did the user ask to edit/combine? (inline image, history message_ids, or a
     # legacy single-image task enqueued before this deploy.)
-    edit_intended = p['edit_intended'] || ImageGen::EditIntent.source_required?(request) ||
+    edit_intended = p['edit_intended'] || task.image_reference_key.present? || ImageGen::EditIntent.source_required?(request) ||
                     ImageGen::EditIntent.text_change?(request) ||
                     !p['input_image'].to_s.empty? ||
                     Array(p['input_images']).any? ||
@@ -132,7 +132,7 @@ class ImageGenTaskHandler
     # Resolve edit source image(s): inline (current/reply, already base64) plus
     # any chat-history photos the agent referenced by message_id — downloaded
     # HERE because the handler runs in TaskRunner, not the bot's listen loop.
-    if Array(p['source_message_ids']).size + Array(p['input_images']).size > ImageGen::Catalog::MAX_SOURCE_CANDIDATES
+    if Array(p['source_message_ids']).size + Array(p['input_images']).size + Array(p['reference_images']).size > ImageGen::Catalog::MAX_SOURCE_CANDIDATES
       mark_failed_and_notify(task, api, 'image_model_source_conflict')
       return :failed
     end
@@ -141,7 +141,7 @@ class ImageGenTaskHandler
     # Edit requested but nothing usable resolved (e.g. every referenced photo
     # predates photo-capture) — fail loudly instead of silently regenerating
     # from scratch (the exact silent-degradation this change exists to kill).
-    if edit_intended && (images.empty? || (p.key?('edit_intended') && @missing_image_source))
+    if edit_intended && (images.empty? || ((p.key?('edit_intended') || task.image_reference_key) && @missing_image_source))
       mark_failed_and_notify(task, api, 'edit_sources_unavailable',
         user_text: "Не нашёл картинок для редактирования — возможно, они слишком старые. Пришли картинку заново.")
       return :failed
@@ -290,6 +290,10 @@ class ImageGenTaskHandler
     template = adapter.prompt_template(mode) % {
       request: agent_prompt || request, context: context, knowledge: knowledge, model_name: model_key || 'AI image generator'
     }
+    if task.image_reference_key
+      template += "\nРеференсы уже загружены. Не описывай поиск в промпте. " \
+                  'Если просят новый сюжет, используй референсы как визуальный образец для нового изображения.'
+    end
     outcome = compose_image_prompt(task, params, template, images)
     candidate = outcome&.text.to_s.strip
     status = outcome&.status || :exception
@@ -323,8 +327,8 @@ class ImageGenTaskHandler
     elsif literal_design
       [request.strip, 'literal']
     elsif status == :ok
-      [with_original_directive(candidate, request, params), 'composed']
-    elsif !contextual_draw && self_contained_request?(request)
+      [task.image_reference_key ? candidate : with_original_directive(candidate, request, params), 'composed']
+    elsif !task.image_reference_key && !contextual_draw && self_contained_request?(request)
       [request.strip, 'fallback']
     else
       [nil, 'unavailable']
@@ -493,6 +497,10 @@ class ImageGenTaskHandler
       end
       :pending
     when :retry
+      if task.image_reference_key
+        mark_failed_and_notify(task, api, 'image_failed')
+        return :failed
+      end
       p = task.params_hash
       retries = (p['generation_retries'] || 0) + 1
       p['generation_retries'] = retries
@@ -719,13 +727,18 @@ class ImageGenTaskHandler
   def resolve_input_images(task, api, p)
     images = []
     @missing_image_source = !!p['missing_inline_source']
-    Array(p['input_images']).each do |img|
+    references = Array(p['reference_images'])
+    reference_ids = Array(p['reference_message_ids'])
+    resolved_references = []
+    (Array(p['input_images']) + references).each do |img|
       data = img['data'] || img[:data]
       if data.to_s.empty?
         @missing_image_source = true
         next
       end
-      images << { data: data, media_type: img['media_type'] || img[:media_type] || 'image/jpeg' }
+      image = { data: data, media_type: img['media_type'] || img[:media_type] || 'image/jpeg' }
+      images << image
+      resolved_references << image if references.include?(img) || reference_ids.include?(img['source_message_id'])
     end
     if images.empty? && !p['input_image'].to_s.empty?
       images << { data: p['input_image'], media_type: p['input_media_type'] || 'image/jpeg' }
@@ -736,7 +749,7 @@ class ImageGenTaskHandler
       next if inline_ids.include?(mid)
       file_id = ActiveRecord::Base.connection_pool.with_connection do
         scope = Message.where(chat_id: task.chat_id, message_id: mid)
-        scope = scope.where(message_thread_id: p['forum_thread_id']) if p['forum_thread_id']
+        scope = scope.where(message_thread_id: p['forum_thread_id']) if p['forum_chat'] || p['forum_thread_id']
         scope.pick(:attachment_photo_file_id)
       end
       unless file_id
@@ -750,17 +763,19 @@ class ImageGenTaskHandler
         @missing_image_source = true
         next
       end
-      images << { data: img[:data], media_type: img[:media_type] || 'image/jpeg' }
+      image = { data: img[:data], media_type: img[:media_type] || 'image/jpeg' }
+      images << image
+      resolved_references << image if reference_ids.include?(mid)
     end
-    images.uniq do |img|
-      data = img[:data].to_s
-      bytes = begin
-        Base64.strict_decode64(data)
-      rescue ArgumentError
-        data
-      end
-      Digest::SHA256.digest(bytes)
-    end
+    @missing_image_source ||= resolved_references.uniq { |img| image_digest(img) }.size < p['required_reference_count'].to_i
+    images.uniq { |img| image_digest(img) }
+  end
+
+  def image_digest(img)
+    data = img[:data].to_s
+    Digest::SHA256.digest(Base64.strict_decode64(data))
+  rescue ArgumentError
+    Digest::SHA256.digest(data)
   end
 
   # Clear the consecutive poll-error counter after a healthy poll so a later
@@ -1112,6 +1127,7 @@ class ImageGenTaskHandler
   def mark_done_sanitized!(task, result)
     p = task.params_hash
     p['delivery_result'] = sanitized_data(p['delivery_result']) if p['delivery_result']
+    p.delete('reference_images')
     task.update!(status: 'done', lifecycle_phase: 'completed', delivery_status: 'delivered',
                  result: sanitized_data(result).to_json, params: p.to_json)
   end
@@ -1119,6 +1135,7 @@ class ImageGenTaskHandler
   def mark_failed_sanitized!(task, reason, failure_stage, failure_reason, delivery_status = nil)
     p = task.params_hash
     p['delivery_result'] = sanitized_data(p['delivery_result']) if p['delivery_result']
+    p.delete('reference_images')
     delivery = if BackgroundTask::DELIVERY_STATUSES.include?(delivery_status.to_s)
       delivery_status
     else

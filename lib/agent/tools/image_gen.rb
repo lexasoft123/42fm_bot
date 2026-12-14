@@ -1,3 +1,5 @@
+require_relative 'task_status'
+
 module ImageGen
   module EnqueueSnapshot
     module_function
@@ -27,7 +29,7 @@ Agent::ToolRegistry.register(
   name: 'generate_image', effect: :paid, evidence_arguments: %w[prompt],
   description: 'Создаёт картинку через AI image generator. Два режима:
 1) Text-to-image (по умолчанию) — генерация с нуля по тексту. Иллюстрация к обсуждаемому тексту или анализу — новое изображение. Не передавай edit_source и source_message_ids, если пользователь не просил изменить или использовать существующую картинку.
-2) Image editing — если пользователь просит изменить картинку, включая замену надписи или заголовка, укажи edit_source=true. Используй прикреплённый или указанный исходник. Опиши только изменения из текущего запроса или явно принятого брифа. Подпись исходника сама по себе не задаёт правку. Для однозначной правки надписи без ссылки инструмент может сам найти недавнюю картинку в этой теме. Можно дополнительно подтянуть картинки из истории чата через source_message_ids (например, объединить с фото, присланным раньше другим участником).
+2) Image editing — если пользователь просит изменить картинку, включая замену надписи или заголовка, укажи edit_source=true. Используй прикреплённый или указанный исходник. Опиши только изменения из текущего запроса или явно принятого брифа. Подпись исходника сама по себе не задаёт правку. Для однозначной правки надписи без ссылки инструмент может сам найти недавнюю картинку в этой теме. Можно дополнительно использовать reference_ids из текущего поиска или картинки из истории чата через source_message_ids (например, объединить с фото, присланным раньше другим участником).
 
 Если изображение зависит от поиска, сначала прочитай источники. Передай готовый самостоятельный визуальный бриф на языке пользователя: конкретные подтверждённые факты, сцены и запрошенный формат. Генератор не ищет новости. Для поясняющей иллюстрации по новостям выбери один-два ключевых подтверждённых факта и вырази остальное символически. Каждый выбранный факт вынеси на отдельную строку в буквальной подписи вида «По данным домен.издания, …», даже если прочитано несколько публикаций. Сцена должна оставаться нейтральной и не добавлять исторических подробностей. Список источников сам по себе не заменяет атрибуцию в подписи. Отдельно оставь в чате полный анализ. При освещении реальных катастроф, конфликтов или расследований используй редакционную схему последствий и открытых вопросов без реконструкции атаки или технических подробностей. Сохрани язык пользователя, надписи и ограничения. Если предмет изображения определяется в разговоре (включая тебя самого) или пользователь поручил тебе придумать образ, заполни visual_brief: назови предмет так, чтобы его понял художник без доступа к чату, и опиши выбранный видимый образ. Используй известную тебе идентичность собеседников. Если предмет неоднозначен, уточни его перед заказом. Для уже самостоятельного точного задания достаточно prompt.
 
@@ -38,10 +40,14 @@ Agent::ToolRegistry.register(
     'prompt'      => { type: 'string',  description: 'Для рисунка по результатам поиска — готовое описание сцен с подтверждёнными событиями на языке пользователя. Иначе — исходная формулировка пользователя без перевода и технических дополнений.' },
     'visual_brief' => { type: 'string', optional: true, description: 'Самостоятельное описание предмета и выбранного визуального решения, когда для них нужен контекст разговора или творческий выбор агента.' },
     'edit_source' => { type: 'boolean', description: 'true если редактируем фото из сообщения пользователя (или из того, на которое он ответил); false/опущен — генерация с нуля', optional: true },
+    'reference_ids' => {
+      type: 'array', optional: true, items: { type: 'string' },
+      description: 'ID референсов из результатов поиска в текущем ходе, например ref-1. Передай только те, которые нужны для этой картинки.',
+    },
     'source_message_ids' => {
       type: 'array', optional: true,
       items: { type: 'integer' },
-      description: 'message_id более ранних сообщений с photo: true (поле `id` в контексте) — дополнительные исходные картинки: например, объединить картинку из текущего сообщения с присланной раньше другим участником или скомбинировать несколько старых. Картинка ТЕКУЩЕГО сообщения подключается через edit_source, эти id — для истории. Несколько картинок умеют объединять GPT Image 2.5 Sunburst, Qwen Image 3 Pro (до 3 исходников), Seedream и nano-banana; после удаления дублей доступны максимум 6 картинок, Qwen — 3. Явно выбранная модель при превышении своего лимита остановит задачу; автоматически выбранная заменится подходящей. Если нужных исходников больше лимита или они недоступны, задача завершится с уведомлением.',
+      description: 'Точные id выбранных сообщений с photo: true из текущей темы. Для поиска старых фото используй load_messages с photos_only=true, а для выбора по содержимому — view_image перед генерацией. Можно использовать несколько фото как референсы для нового рисунка. Картинка текущего сообщения подключается через edit_source. После удаления дублей доступны максимум 6 картинок, Qwen — 3. Явно выбранная модель при превышении своего лимита остановит задачу; автоматически выбранная заменится подходящей.',
     },
     # enum/описание моделей строятся лениво из ImageGen::Catalog в
     # ToolRegistry.definitions_for (Settings ещё не загружен на этапе require'а тулов).
@@ -55,32 +61,43 @@ Agent::ToolRegistry.register(
   handler: ->(args, ctx) {
     request = ctx[:user_initiated] && !ctx[:request_text].to_s.empty? ? ctx[:request_text].to_s : args['prompt'].to_s
 
+    found_images = Array(ctx[:reference_images])
+    if args['reference_ids'].present? && !ctx[:image_reference_key]
+      next Agent::ToolResult.text('Укажи референсы из результатов поиска этого запроса.')
+    end
+    if (key = ctx[:image_reference_key])
+      existing = BackgroundTask.find_by(chat_id: ctx[:chat_id], image_reference_key: key)
+      if existing
+        next Agent::TaskStatus.action_result(status: 'ok', found: true, tasks: [Agent::TaskStatus.serialize(existing)])
+      end
+    end
+
     photo_present = ctx[:photo_source_present] || ctx[:image].is_a?(Hash)
     edit_requested = ImageGen::EditIntent.edit_requested?(args, request: request, photo_present: photo_present)
     inline = (edit_requested && ctx[:image].is_a?(Hash) && !ctx[:image][:data].to_s.empty?) ? [ctx[:image]] : []
     inline_id = ctx[:photo_source_message_id].to_i
     raw_sources = Array(args['source_message_ids'])
-    if raw_sources.size + inline.size > ImageGen::Catalog::MAX_SOURCE_CANDIDATES
+    if raw_sources.size + inline.size + found_images.size > ImageGen::Catalog::MAX_SOURCE_CANDIDATES
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Слишком много исходных сообщений. Выбери не более 24 и попробуй снова.')
     end
     source_ids = raw_sources.map(&:to_i).select(&:positive?).uniq
     source_ids.delete(inline_id) if inline.any? && inline_id.positive?
     source_ids.unshift(inline_id) if edit_requested && inline.empty? && photo_present && inline_id.positive? && !source_ids.include?(inline_id)
-    if source_ids.size + inline.size > ImageGen::Catalog::MAX_SOURCE_CANDIDATES
+    if source_ids.size + inline.size + found_images.size > ImageGen::Catalog::MAX_SOURCE_CANDIDATES
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Слишком много исходных сообщений. Выбери не более 24 и попробуй снова.')
     end
-    if ctx[:user_initiated] && inline.empty? && source_ids.empty? && ImageGen::EditIntent.find_photo_then_edit?(request)
+    if ctx[:user_initiated] && inline.empty? && found_images.empty? && source_ids.empty? && ImageGen::EditIntent.find_photo_then_edit?(request)
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Сначала нужно найти фото. Ответь на выбранное фото, и я смогу его отредактировать.')
     end
-    if edit_requested && inline.empty? && source_ids.empty? && !photo_present
+    if edit_requested && inline.empty? && found_images.empty? && source_ids.empty? && !photo_present
       source_id = ImageGen::EditSource.implicit_message_id(ctx, request)
       source_ids << source_id if source_id
     end
     stale_deferred_edit = !ctx[:user_initiated] && request.match?(/\A\s*дорисовать через \d+ мин:/i)
-    if (edit_requested || stale_deferred_edit) && inline.empty? && source_ids.empty?
+    if (edit_requested || stale_deferred_edit) && inline.empty? && found_images.empty? && source_ids.empty?
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Ответь на фото, которое нужно отредактировать.')
     end
@@ -158,15 +175,23 @@ Agent::ToolRegistry.register(
       params[:verified_brief] = args.fetch('prompt')
     end
     params[:prompt_reply_to_message_id] = ctx[:reply_to_message_id] if ctx[:reply_to_message_id].to_i.positive?
+    params[:forum_chat] = true if ctx[:forum_chat]
     params[:forum_thread_id] = ctx[:forum_thread_id] if ctx[:forum_thread_id]
+    params[:reference_images] = found_images if found_images.any?
+    params[:reference_message_ids] = ctx[:reference_message_ids] if ctx[:reference_message_ids].present?
+    params[:required_reference_count] = ctx[:required_reference_count] if ctx[:required_reference_count]
     params[:input_images] = inline.map { |i| { data: i[:data], media_type: i[:media_type], source_message_id: inline_id.positive? ? inline_id : nil }.compact } if inline.any?
     params[:source_message_ids] = source_ids if source_ids.any?
 
     task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'image_generate',
       max_attempts: 60,
-      params: params
+      params: params,
+      image_reference_key: key
     )
+    if key && !task.previously_new_record?
+      next Agent::TaskStatus.action_result(status: 'ok', found: true, tasks: [Agent::TaskStatus.serialize(task)])
+    end
     user_text = edit_intended ? 'Редактирование картинки поставлено в очередь' \
                                 : 'Картинка поставлена в очередь генерации'
     Agent::ToolResult.action(status: :queued, action: 'generate_image',

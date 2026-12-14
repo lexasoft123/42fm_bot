@@ -1,4 +1,7 @@
 require 'uri'
+require 'base64'
+require 'digest'
+require 'set'
 require_relative '../../web_search'
 require_relative '../../web_search/provider'
 require_relative '../../web_search/public_fetch'
@@ -15,6 +18,62 @@ module Agent::Tools::GoogleSearch
         "   #{r[:link]}"
       ].compact.join("\n")
     }.join("\n\n")
+  end
+
+  def self.photo_candidate_links(query, deadline:)
+    if WebSearch.enabled?
+      response = WebSearch::Provider.new(api_key: WebSearch.api_key).search(query, kind: :photo, deadline: deadline)
+      response.sources.map { |row| row[:url] } if %i[ok empty].include?(response.status)
+    else
+      Gogolmogol.new(query, media_type: 'photo').search_results(limit: WebSearch::MAX_IMAGE_REFERENCES, deadline: deadline)
+        .map { |row| row[:link] }
+    end
+  end
+
+  def self.find_references(query, count:, ctx:)
+    record = ctx[:record_image_references]
+    return 'Поиск референсов доступен только в текущем диалоге.' unless record
+    unless count.is_a?(Integer) && count.between?(1, ctx.fetch(:reference_slots, WebSearch::MAX_IMAGE_REFERENCES))
+      return 'Укажи допустимое количество референсов для этой задачи.'
+    end
+
+    deadline = ctx.fetch(:reference_deadline)
+    links = photo_candidate_links(query, deadline: deadline)
+    return 'Поиск референсов сейчас недоступен.' unless links
+
+    fetcher = WebSearch::PublicFetch.new
+    images = []
+    remaining = ctx.fetch(:reference_bytes, WebSearch::PublicFetch::MAX_IMAGE_BYTES)
+    seen = Array(ctx[:reference_digests]).to_set
+    links.first(WebSearch::MAX_IMAGE_REFERENCES).each do |url|
+      break if WebSearch.now >= deadline
+      download = fetcher.image(url, deadline: deadline)
+      next unless download
+
+      begin
+        file = download.fetch(:tmp)
+        next if download[:mime] == 'image/gif' || !file.size.between?(1, remaining)
+
+        bytes = File.binread(file.path)
+        digest = Digest::SHA256.hexdigest(bytes)
+        next unless seen.add?(digest)
+
+        remaining -= bytes.bytesize
+        images << { data: Base64.strict_encode64(bytes), media_type: download[:mime], digest: digest,
+                    byte_size: bytes.bytesize }
+        break if images.size == count
+      ensure
+        cleanup_downloads([download])
+      end
+    end
+    return 'Не удалось получить все запрошенные изображения для референса.' unless images.size == count
+
+    ids = record.call(images)
+    ids.empty? ? 'Не удалось сохранить референсы для текущего запроса.' : reference_result(ids)
+  end
+
+  def self.reference_result(ids)
+    "Референсы: #{ids.join(', ')}. Передай эти ID в reference_ids при создании изображения."
   end
 
   def self.send_media(downloads, kind:, ctx:)
@@ -49,8 +108,13 @@ module Agent::Tools::GoogleSearch
     end
     accepted = entries.size
     status = delivery_status(requested: downloads.size, accepted: accepted, persisted: persisted)
-    delivery_result(status: status, kind: :photo, requested: downloads.size, accepted: accepted,
-                    persisted: persisted, rejected: 0, ambiguous: 0)
+    result = delivery_result(status: status, kind: :photo, requested: downloads.size, accepted: accepted,
+                             persisted: persisted, rejected: 0, ambiguous: 0)
+    if status == 'sent' && ctx[:record_search_photo_ids]
+      ids = ctx[:record_search_photo_ids].call(entries.map { |_, message| telegram_message_id(message) })
+      result = "#{result}\n#{reference_result(ids)}" if ids.present?
+    end
+    result
   rescue => e
     log_send_failure(e, ctx)
     if definite_telegram_rejection?(e)
@@ -295,8 +359,9 @@ Agent::ToolRegistry.register(
     'query'      => { type: 'string', description: 'Поисковый запрос (без слов "найди", "картинка" — пиши только суть)' },
     'news' => { type: 'boolean', optional: true, description: 'Для текущих событий укажи true: искать отдельные статьи в новостном индексе.' },
     'freshness' => { type: 'string', optional: true, enum: %w[pd pw pm py], description: 'Для актуальных текстовых запросов ограничь возраст страниц: день pd, неделя pw, месяц pm, год py.' },
-    'media_type' => { type: 'string', enum: %w[text photo gif],
-                      description: 'text: текстовые результаты со ссылками. photo: найти и отправить картинки/мемы/фото в чат. gif: найти и отправить гифки/анимации в чат.' }
+    'reference_count' => { type: 'integer', optional: true, description: 'Количество нужных референсов (по умолчанию 1, максимум 4).' },
+    'media_type' => { type: 'string', enum: %w[text photo gif reference],
+                      description: 'text: текстовые результаты со ссылками. photo: найти и отправить картинки/мемы/фото в чат. gif: найти и отправить гифки/анимации в чат. reference: найти картинки для генерации или правки, вернуть ID для generate_image, без отправки фото в чат. Для поиска и использования в одном запросе предпочитай reference, если пользователь не попросил показать сами найденные фото.' }
   },
   handler: ->(args, ctx) {
     query      = args['query']
@@ -323,13 +388,31 @@ Agent::ToolRegistry.register(
         ctx[:record_text_search].call(query, results)
       end
       Agent::Tools::GoogleSearch.format_text_results(results)
+    when 'reference'
+      Agent::Tools::GoogleSearch.find_references(query, count: args.fetch('reference_count', 1), ctx: ctx)
     when 'photo'
-      if WebSearch.enabled?
+      posting_references = ctx[:record_search_photo_ids].present?
+      if WebSearch.enabled? || posting_references
         deadline = WebSearch.now + WebSearch::Provider::MAX_SECONDS
-        result = WebSearch::Provider.new(api_key: WebSearch.api_key).search(query, kind: :photo, deadline: deadline)
-        next 'Поиск фото сейчас недоступен.' unless %i[ok empty].include?(result.status)
+        links = Agent::Tools::GoogleSearch.photo_candidate_links(query, deadline: deadline)
+        next 'Поиск фото сейчас недоступен.' unless links
+        count = args.fetch('reference_count', 1) if posting_references
+        if posting_references && !(count.is_a?(Integer) && count.between?(1, WebSearch::MAX_IMAGE_REFERENCES))
+          next 'Укажи допустимое количество референсов.'
+        end
         fetcher = WebSearch::PublicFetch.new
-        downloads = result.sources.first(4).filter_map { |row| fetcher.image(row[:url], deadline: deadline) }
+        downloads = []
+        links.first(WebSearch::MAX_IMAGE_REFERENCES).each do |url|
+          download = fetcher.image(url, deadline: deadline)
+          next unless download
+
+          downloads << download
+          break if count && downloads.size == count
+        end
+        if posting_references && downloads.size != count
+          Agent::Tools::GoogleSearch.cleanup_downloads(downloads)
+          next 'Не удалось получить все фото, которые нужны для этой генерации.'
+        end
         ctx = ctx.merge(single_photo: true, persist_search_url: false)
       else
         downloads = Gogolmogol.new(query, media_type: 'photo').download_results(limit: 4)
@@ -354,7 +437,7 @@ Agent::ToolRegistry.register(
       end
       Agent::Tools::GoogleSearch.send_media(downloads, kind: :gif, ctx: ctx)
     else
-      "Ошибка: неизвестный media_type=#{media_type.inspect}, допустимы text|photo|gif"
+      "Ошибка: неизвестный media_type=#{media_type.inspect}, допустимы text|photo|gif|reference"
     end
   }
 )

@@ -2678,7 +2678,7 @@ class RunnerTest < BotTest
       'Нет результатов.'
     })
     [
-      ['Найди фото белки и добавь шляпу', 'photo', ['белки', 'белки фото'], 812],
+      ['Найди фото белки и добавь шляпу', 'reference', ['белки', 'белки фото'], 812],
       ['Когда родился Пушкин?', 'text', ['чужая дата', 'другая дата', 'Пушкин дата рождения'], 813]
     ].each do |request, type, queries, id|
       FakeGptMaster.tool_decision = ->(p) {
@@ -2724,19 +2724,75 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
   end
 
-  def test_brave_compound_photo_edit_uses_inline_search_without_generating
-    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
-    media = []
-    Agent::ToolRegistry.register(name: 'google_search', description: 'search', effect: :external_read, handler: ->(args, _) {
-      media << args['media_type']
-      '[media_delivery status=sent kind=photo accepted_count=1]'
-    })
-    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*_args) { flunk 'generated without selected photo' })
-    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Белка в шляпе' }))
-    reply = build_runner(text: 'Найди фото белки и добавь шляпу', user: @user, message_id: 75).run
-    assert_equal ['photo'], media
-    assert_includes reply, 'Ответь на нужное фото'
-    assert_empty BackgroundTask.where(chat_id: 100)
+  def test_same_turn_public_reference_reaches_the_wan_adapter_once
+    require_relative '../lib/image_gen'
+    require_relative '../lib/task_runner'
+    require_relative '../lib/task_handlers/image_gen_handler'
+
+    model_id = 'alibaba/wan-2.7/image-edit'
+    stub_settings!(auth: {}, web_search: { 'enabled' => true, 'api_key' => 'fake' },
+                   image_gen: { 'models' => { 'wan-2.7' => { 'provider' => 'atlas', 'edit' => model_id } } })
+    load File.expand_path('../lib/agent/tools/google_search.rb', __dir__)
+    Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'generate_image' }.to_h)
+    query = 'белка'
+    request = 'Найди референс белки и нарисуй её в шляпе через wan.'
+    image_url = 'https://photos.example/squirrel.png'
+    bytes = "\x89PNG\r\n\x1a\nvisual fixture".b
+    file = Tempfile.new('squirrel-fixture', binmode: true)
+    file.write(bytes)
+    file.flush
+    provider = Minitest::Mock.new
+    provider.expect(:search, OpenStruct.new(status: :ok, sources: [{ url: image_url }])) do |q, kind:, deadline:|
+      q == query && kind == :photo && deadline > WebSearch.now
+    end
+    fetcher = Minitest::Mock.new
+    fetcher.expect(:image, { tmp: file, mime: 'image/png', link: image_url }) { |url, deadline:| url == image_url && deadline > WebSearch.now }
+    FakeGptMaster.tool_decision = ->(proposal) {
+      { allow: true, source: nil, omit_flags: [], image_mode: 'edit', image_reference_required: true }
+    }
+    generate = { 'prompt' => 'Белка в шляпе', 'reference_ids' => ['ref-1'], 'model' => 'wan-2.7' }
+    FakeGptMaster.enqueue(anthropic_multi_tool([
+      { id: 'early-edit', name: 'generate_image', input: generate },
+      { id: 'search', name: 'google_search', input: { 'query' => query, 'media_type' => 'reference' } }
+    ]), anthropic_tool_call('generate_image', generate), anthropic_tool_call('generate_image', generate),
+      anthropic_text('Белка в шляпе.'))
+    unrelated = { data: Base64.strict_encode64('unrelated photo'), media_type: 'image/jpeg' }
+    runner = build_runner(text: request, user: @user, message_id: 75, image: unrelated,
+                          reply_to_message_id: 74, photo_source_message_id: 74, photo_source_present: true)
+    result = WebSearch::Provider.stub(:new, provider) do
+      WebSearch::PublicFetch.stub(:new, fetcher) { runner.run }
+    end
+    provider.verify
+    fetcher.verify
+    refute File.exist?(file.path.to_s)
+    task = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').sole
+    assert_includes result, "Задача ##{task.id} поставлена в очередь."
+    assert_equal '75', task.image_reference_key
+    refute task.params_hash.key?('input_images')
+
+    submissions = []
+    adapter = Object.new
+    adapter.define_singleton_method(:name) { 'atlas' }
+    adapter.define_singleton_method(:prompt_template) { |mode| ImageGen::PromptTemplates.for(mode) }
+    adapter.define_singleton_method(:synchronous?) { false }
+    adapter.define_singleton_method(:submit) { |**params| submissions << params; 'fake-reference-edit' }
+    adapter.define_singleton_method(:poll_once) { |_| :retry }
+    handler = ImageGenTaskHandler.new
+    compose = ->(_task, _params, template, assets) do
+      assert_includes template, request
+      assert_equal bytes, Base64.strict_decode64(assets.sole.fetch(:data))
+      @original_gpt_master::CallOutcome.new(status: :ok, text: generate.fetch('prompt'))
+    end
+    ImageGen.stub(:adapter_for, adapter) do
+      handler.stub(:compose_image_prompt, compose) { assert_equal :pending, handler.call(task, nil) }
+      assert_equal :failed, handler.call(task.reload, nil)
+    end
+    submitted = submissions.sole
+    assert_equal model_id, submitted.fetch(:model)
+    assert_equal generate.fetch('prompt'), submitted.fetch(:prompt)
+    assert_equal bytes, Base64.strict_decode64(submitted.fetch(:input_images).sole.fetch(:data))
+  ensure
+    file&.close!
   end
 
   def test_mixed_photo_and_date_question_verifies_the_named_person_only
@@ -3582,31 +3638,15 @@ class RunnerTest < BotTest
     assert_equal start_count, BackgroundTask.where(task_type: 'image_generate').count
   end
 
-  def test_search_then_edit_requires_reply_to_delivered_photo
-    searches = []
-    start_count = BackgroundTask.where(task_type: 'image_generate').count
-    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(args, _ctx) {
-      searches << args
-      '[media_delivery status=sent kind=photo sent_count=1 accepted_count=1 persisted_count=1 rejected_count=0 ambiguous_count=0 requested_count=1]'
-    })
-    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(_args, _ctx) {
-      BackgroundTask.create!(task_type: 'image_generate', chat_id: 100, params: '{}')
-      'queued'
-    })
-    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Земфира' }))
-    result = build_runner(text: 'Найди фото Земфиры и добавь ей очки', user: @user).run
-    assert_match(/Ответь на нужное фото/, result)
-    assert_equal 1, searches.size
-    assert_equal 'photo', searches.first['media_type']
-    assert_equal start_count, BackgroundTask.where(task_type: 'image_generate').count
-    searches.clear
-    FakeGptMaster.enqueue(anthropic_multi_tool([
-      { id: 'a', name: 'generate_image', input: { 'prompt' => 'Земфира' } },
-      { id: 'b', name: 'google_search', input: { 'query' => 'Земфиры', 'media_type' => 'photo' } }
-    ]))
-    assert_match(/Ответь на нужное фото/, build_runner(text: 'Найди фото Земфиры и добавь ей очки', user: @user).run)
-    assert_equal 1, searches.size
-    assert_equal start_count, BackgroundTask.where(task_type: 'image_generate').count
+  def test_search_then_edit_needs_a_trusted_reference_even_if_the_tool_claims_success
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*_) { 'Референсы: ref-1' })
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*_) { flunk 'unbound reference queued' })
+    generate = { 'prompt' => 'Земфира в очках', 'reference_ids' => ['ref-1'] }
+    FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Земфира', 'media_type' => 'reference' }),
+                          anthropic_tool_call('generate_image', generate))
+    result = build_runner(text: 'Найди фото Земфиры и добавь ей очки', user: @user, message_id: 76).run
+    assert_includes result, Agent::Runner::IMAGE_REFERENCE_MISSING
+    assert_empty BackgroundTask.where(chat_id: 100, task_type: 'image_generate')
   end
 
   def test_search_and_independent_drawing_remains_allowed
@@ -3693,21 +3733,137 @@ class RunnerTest < BotTest
     refute_includes runner.instance_variable_get(:@text_search_sources).inspect, '91 рубль'
   end
 
-  def test_text_search_cannot_overwrite_confirmed_photo_delivery
-    Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search', handler: ->(args, _ctx) {
-      if args['media_type'] == 'photo'
-        '[media_delivery status=sent kind=photo sent_count=1 accepted_count=1 persisted_count=1 rejected_count=0 ambiguous_count=0 requested_count=1]'
-      else
-        'unrelated text result'
-      end
+  def test_posted_search_photo_and_later_reply_use_exact_same_topic_result
+    stub_settings!(auth: { 'rate_limits' => { 'image' => { 'max' => 3, 'window_minutes' => 20 } } },
+                   image_gen: { 'models' => { 'wan-2.7' => { 'provider' => 'atlas', 'edit' => 'alibaba/wan-2.7/image-edit' } } })
+    Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'generate_image' }.to_h)
+    [41, 42].each do |id|
+      Message.create!(chat_id: 100, message_id: id, role: 'bot', body: '[Поиск фото]', attachment_photo_file_id: "photo-#{id}")
+    end
+    Message.create!(chat_id: 100, message_id: 43, role: 'bot', body: '[Поиск фото]', attachment_photo_file_id: 'photo-43',
+                    message_thread_id: 7)
+    Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search', handler: ->(args, ctx) {
+      next 'unrelated text result' if args['media_type'] == 'text'
+
+      assert_empty ctx.fetch(:record_search_photo_ids).call([43])
+      assert_equal %w[ref-1 ref-2], ctx.fetch(:record_search_photo_ids).call([41, 42])
+      'Фото найдено и отправлено.'
     })
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], image_mode: 'edit',
+                                    image_show_results: true }
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'a', name: 'google_search', input: { 'query' => 'котика', 'media_type' => 'photo' } },
       { id: 'b', name: 'google_search', input: { 'query' => 'обычный текст', 'media_type' => 'text' } }
-    ]))
-    result = build_runner(text: 'найди фото котика и добавь шляпу', user: @user).run
-    assert_includes result, 'Фото найдено и отправлено'
-    assert_includes result, 'Ответь на нужное фото'
+    ]), anthropic_tool_call('generate_image', { 'prompt' => 'Котик в шляпе', 'reference_ids' => ['ref-2'] }))
+    result = build_runner(text: 'Найди и покажи фото котика и добавь шляпу', user: @user, message_id: 80, forum_chat: true).run
+    task = BackgroundTask.where(chat_id: 100, image_reference_key: '80').sole
+    assert_equal [42], task.params_hash.fetch('source_message_ids')
+    assert_equal true, task.params_hash.fetch('forum_chat')
+    assert_includes result, "Задача ##{task.id} поставлена в очередь."
+
+    history = [{ id: 42, role: 'bot', msg: '[фото]', photo: true }].to_json
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Портрет по этому фото' }))
+    build_runner(text: 'Используй это фото как референс и нарисуй портрет.', user: @user, message_id: 81,
+                 reply_to_message_id: 42, photo_source_message_id: 42, photo_source_present: true,
+                 forum_chat: true, context: history).run
+    followup = BackgroundTask.where(chat_id: 100, image_reference_key: '81').sole
+    assert_equal [42], followup.params_hash.fetch('source_message_ids')
+    assert_equal [42], followup.params_hash.fetch('reference_message_ids')
+
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Портрет по фото #41' }))
+    build_runner(text: 'Нарисуй портрет по фото #41', user: @user, message_id: 82,
+                 reply_to_message_id: 42, photo_source_message_id: 42, photo_source_present: true,
+                 forum_chat: true, context: history).run
+    explicit = BackgroundTask.where(chat_id: 100).last
+    assert_equal [41], explicit.params_hash.fetch('source_message_ids')
+    assert_nil explicit.image_reference_key
+  end
+
+  def test_agent_can_inspect_and_select_chat_photo_references_outside_context
+    require_relative '../lib/image_gen'
+    require_relative '../lib/task_runner'
+    require_relative '../lib/task_handlers/image_gen_handler'
+    model_id = 'alibaba/wan-2.7/image-edit'
+    stub_settings!(auth: {}, image_gen: { 'models' => { 'wan-2.7' => { 'provider' => 'atlas', 'edit' => model_id } } })
+    Settings.chat_gpt['settings']['agent_vision'] = Settings.chat_gpt['settings'].fetch('agent')
+    %w[load_messages view_image].each { |tool| load File.expand_path("../lib/agent/tools/#{tool}.rb", __dir__) }
+    Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'generate_image' }.to_h)
+    Agent::ToolRegistry.register(name: 'google_search', description: 'web', handler: ->(*) { flunk 'chat photo lookup went to the web' })
+    request = 'Найди в этом чате фото белки и дорисуй на нём красную шляпу.'
+    now = Time.now
+    [[100, nil, 31, 'Лес'], [100, nil, 32, 'Парк'], [100, 8, 33, 'Другая тема'], [200, nil, 34, 'Чужой чат']].each do |chat, topic, id, caption|
+      Message.create!(chat_id: chat, message_thread_id: topic, message_id: id, role: 'bot', body: caption,
+                      attachment_photo_file_id: "chat-photo-#{id}", created_at: now - 60)
+    end
+    Message.create!(chat_id: 100, message_id: 90, role: 'user', body: request, created_at: now)
+    assert_nil ChatContext::LocalLookup.resolve(request, history: '[]', chat_id: 100, message_id: 90)
+
+    lookup = { 'anchor_id' => 90, 'photos_only' => true }
+    early = { 'prompt' => 'Белка в красной шляпе', 'source_message_ids' => [31] }
+    selected = early.merge('source_message_ids' => [32])
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], image_mode: 'edit' }
+    FakeGptMaster.enqueue(
+      anthropic_multi_tool([
+        { id: 'public', name: 'google_search', input: { 'query' => 'белка', 'media_type' => 'reference' } },
+        { id: 'lookup', name: 'load_messages', input: lookup }
+      ]),
+      -> {
+        page = FakeGptMaster.calls.last.fetch(:messages).flat_map { |msg| Array(msg[:content]) }
+          .find { |block| block.is_a?(Hash) && block[:tool_use_id] == 'lookup' }
+        rows = JSON.parse(page.fetch(:content))
+        assert_equal [31, 32], rows.map { |row| row.fetch('id') }
+        assert rows.all? { |row| row.fetch('photo') }
+        anthropic_multi_tool([
+          { id: 'early-edit', name: 'generate_image', input: early },
+          { id: 'view-one', name: 'view_image', input: { 'message_id' => 31 } },
+          { id: 'view-two', name: 'view_image', input: { 'message_id' => 32 } }
+        ])
+      },
+      -> {
+        assert_empty BackgroundTask.where(task_type: 'image_generate')
+        vision = FakeGptMaster.calls.last
+        assert_equal 'agent_vision', vision.fetch(:setting)
+        blocks = vision.fetch(:messages).last.fetch(:content)
+        [[31, 'chat-photo-31'], [32, 'chat-photo-32']].each do |id, file_id|
+          index = blocks.index { |block| block[:text] == "Фото из сообщения ##{id}:" }
+          assert index
+          assert_equal file_id, Base64.strict_decode64(blocks[index + 1].dig(:source, :data))
+        end
+        anthropic_tool_call('generate_image', selected, id: 'selected')
+      },
+      anthropic_text('Белка в красной шляпе.')
+    )
+
+    downloads = []
+    download = ->(_api, id, chat_id:) {
+      assert_equal 100, chat_id
+      downloads << id
+      { data: Base64.strict_encode64(id), media_type: 'image/jpeg' }
+    }
+    api = Object.new
+    submissions = []
+    adapter = Object.new
+    adapter.define_singleton_method(:name) { 'atlas' }
+    adapter.define_singleton_method(:prompt_template) { |mode| ImageGen::PromptTemplates.for(mode) }
+    adapter.define_singleton_method(:synchronous?) { false }
+    adapter.define_singleton_method(:submit) { |**params| submissions << params; 'fake-history-edit' }
+    TelegramFile.stub(:download_image, download) do
+      reply = build_runner(text: request, user: @user, message_id: 90, forum_chat: true, api: api,
+                           reply_to_message_id: 35, photo_source_message_id: 35, photo_source_present: true).run
+      assert_match(/задача #\d+/i, reply, FakeGptMaster.calls.last.fetch(:messages).last.inspect)
+      task = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').sole
+      assert_includes reply.downcase, "задача ##{task.id}"
+      assert_equal [32], task.params_hash.fetch('source_message_ids')
+      assert_equal true, task.params_hash.fetch('forum_chat')
+      compose = ->(*) { @original_gpt_master::CallOutcome.new(status: :ok, text: selected.fetch('prompt')) }
+      handler = ImageGenTaskHandler.new
+      ImageGen.stub(:adapter_for, adapter) do
+        handler.stub(:compose_image_prompt, compose) { assert_equal :pending, handler.call(task, api) }
+      end
+    end
+    assert_equal %w[chat-photo-31 chat-photo-32 chat-photo-32], downloads
+    assert_equal model_id, submissions.sole.fetch(:model)
+    assert_equal 'chat-photo-32', Base64.strict_decode64(submissions.sole.fetch(:input_images).sole.fetch(:data))
   end
 
   def test_status_only_nil_and_blank_followups_use_trusted_display

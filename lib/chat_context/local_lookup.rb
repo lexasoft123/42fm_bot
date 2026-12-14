@@ -7,6 +7,8 @@ module ChatContext
     LOOKUP_VERB = /поищи|найди|проверь|find|look\s+up|search\s+for|#{PUBLIC_LOOKUP_VERB}/i
     LOOKUP_SEPARATOR = /(?:[ \t]*[,:][ \t]*|[ \t]+)/
     PHOTO_TERM = /фото|фотографию|photos?(?:\s+of)?|pictures?(?:\s+of)?/i
+    PHOTO_HISTORY_SOURCE = /(?:в|из)\s+(?:(?:этом|этого|нашем|нашего|этой)\s+)?(?:чат[ае]|тем[еы]|тред[ае]|переписк[еи])|(?:в|из)\s+истории\s+чата|(?:in|from)\s+(?:chat\s+history|(?:this|the|our)\s+(?:chat|thread))/i
+    PHOTO_HISTORY_MEDIA = /(?<![[:alpha:]])(?:#{PHOTO_TERM}|фотографи[[:alpha:]]*|фотк[[:alpha:]]*|картинк[[:alpha:]]*|картинок|изображени[[:alpha:]]*|images?)(?![[:alpha:]])/i
     LOOKUP = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?<verb>#{LOOKUP_VERB}|#{PHOTO_TERM})#{LOOKUP_SEPARATOR}(?<body>.+)\z/im
     MEMORY_SOURCE = /из\s+(?:фактов|памяти(?:\s+чата)?|базы\s+знаний(?:\s+чата)?)|(?:в|по)\s+(?:фактах|фактам|памяти|переписке|базе\s+знаний|истории\s+чата)|(?:в|из)\s+(?:(?:этом|нашем|этого|нашего)\s+)?чат[ае]|from\s+(?:chat\s+memory|(?:this|our)\s+chat)/i
     MEMORY_SCOPE = /\A(?:#{MEMORY_SOURCE})(?:[,:]?\s+|[!.?\s]*\z)|[,\s]+(?:#{MEMORY_SOURCE})[!.?\s]*\z/i
@@ -27,6 +29,8 @@ module ChatContext
     # nil leaves the regular route available. A result keeps the lookup in
     # chat even if memory has no matches.
     def self.resolve(request, history:, chat_id:, message_id:)
+      return if photo_history_request?(request)
+
       lookup = LOOKUP.match(request.to_s)
       return unless lookup
 
@@ -74,6 +78,13 @@ module ChatContext
       LOGGER.warn "[chat=#{chat_id}] local chat lookup: #{e.class}"
       # A storage error does not make the subject public.
       Result.new([], false, nil)
+    end
+
+    def self.photo_history_request?(request)
+      prose = request.to_s.gsub(/```.*?```|`[^`]*`|«[^»]*»|“[^”]*”|"[^"]*"/m, ' ')
+      prose.split(NEXT_DIRECTIVE).any? do |part|
+        part.match?(PHOTO_HISTORY_SOURCE) && part.match?(PHOTO_HISTORY_MEDIA)
+      end
     end
 
     def self.lookup_subject(part)

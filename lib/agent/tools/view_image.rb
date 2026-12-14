@@ -12,7 +12,7 @@ require_relative '../../telegram_file'
 # so instead of failing.
 Agent::ToolRegistry.register(
   name: 'view_image', effect: :external_read,
-  description: 'Загружает картинку из сообщения в истории чата, чтобы ты мог её увидеть и проанализировать. Передай message_id сообщения с photo: true (поле id в контексте). Картинка из ТЕКУЩЕГО сообщения уже видна тебе напрямую — view_image нужен только для более старых сообщений.',
+  description: 'Показывает пиксели картинки из истории чата. Возьми id сообщения с photo: true из контекста или load_messages с photos_only=true. Если пользователь поручил выбрать референс по содержимому, посмотри подходящие картинки, затем передай id выбранных сообщений в generate_image.source_message_ids. Картинку из текущего сообщения открывать заново не нужно.',
   parameters: {
     'message_id' => { type: 'integer', description: 'Telegram message_id сообщения с photo: true из контекста' },
   },

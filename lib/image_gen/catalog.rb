@@ -44,7 +44,7 @@ module ImageGen
 
     def edit_requested?(args, request:, photo_present:)
       args['edit_source'] == true || source_required?(request) || text_change?(request) ||
-        (photo_present && requested?(request))
+        (photo_present && (requested?(request) || use_reference?(request)))
     end
 
     def requested?(text)
@@ -91,13 +91,26 @@ module ImageGen
       text.to_s.gsub(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/, ' QUOTED ').strip
     end
 
+    def use_reference?(text)
+      prose = unquoted_prose(text)
+      prose = prose.gsub(/(?:не|без|don't|do not)\s+(?:использу(?:й|йте)|use|based\s+on)[^,.;!?]*/i, '')
+      prose.match?(/(?:как|в\s+качестве)\s+референс|(?:по|на\s+основе)\s+(?:эт(?:ому|ой|ого)|найденн|референс)|по\s+референс|as\s+(?:an?\s+)?(?:image\s+)?reference|based\s+on\s+(?:this|the\s+(?:image|photo|reference))|use\s+(?:these|those|them|it)\s+to/i)
+    end
+
     def find_photo_then_edit?(text)
       prose = text.to_s.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
       prose = prose.gsub(/(?<![[:alpha:]])(?:не|без|don't|do not)\s+(?:найди|поищи|погугли|ищи|find|search|google)(?![[:alpha:]])/i, ' ')
+      prose = prose.gsub(/(?<![[:alpha:]])(?:не|без|don['’]t|do not|never)\s+(?:нарису(?:й|йте)|сгенериру(?:й|йте)|созда(?:й|йте)|сдела(?:й|йте)|draw|generate|create|make)(?![[:alpha:]])/i, ' ')
+      search = /(?<![[:alpha:]])(?:найди|поищи|погугли|ищи|find|search|google)(?![[:alpha:]])/i
+      return false unless prose.match?(/#{search}.{0,100}(?:фото|фотограф|картинк|изображени|референс|photo|image|picture|reference)/im)
+
+      drawing = prose.match?(/(?<![[:alpha:]])(?:нарису(?:й|йте)|draw)(?![[:alpha:]])/i) ||
+        prose.match?(/(?:сгенериру(?:й|йте)|созда(?:й|йте)|сдела(?:й|йте)|generate|create|make).{0,70}(?:картинк|изображени|иллюстрац|обложк|афиш|портрет|логотип|визуал|image|picture|illustration|poster|portrait|logo)/i)
+      explicit_reference = prose.match?(/(?<![[:alpha:]])(?:референс[[:alpha:]]*|references?)(?![[:alpha:]])/i)
+      return true if drawing && (explicit_reference || use_reference?(prose))
       return false unless requested?(prose)
-      return false if prose.match?(/(?<![[:alpha:]])(?:нарису(?:й|йте)|сгенериру(?:й|йте)|draw|generate)(?![[:alpha:]])/i) &&
-                      !prose.match?(/(?:на\s+(?:н[её]м|фото|картинк)|(?:дорису|отредактиру|измени)(?:й|йте)\s+(?:его|е[её]|фото))/i)
-      prose.match?(/(?<![[:alpha:]])(?:найди|поищи|погугли|ищи|find|search|google)(?![[:alpha:]]).{0,100}(?:фото|фотограф|картинк|изображени|photo|image|picture)/im)
+
+      !drawing || prose.match?(/(?:на\s+(?:н[её]м|фото|картинк)|(?:дорису|отредактиру|измени)(?:й|йте)\s+(?:его|е[её]|фото))/i)
     end
   end
 

@@ -443,6 +443,18 @@ class GenerateImageToolTest < BotTest
     assert_equal 'INLINE', last_params['input_images'].first['data']
   end
 
+  def test_searched_image_output_key_returns_the_existing_job_on_replay
+    args = { 'prompt' => 'Нарисуй портрет по референсу', 'edit_source' => true, 'reference_ids' => ['ref-1'] }
+    ctx = { chat_id: CHAT, user: @user, message_id: 75, user_initiated: true, request_text: args.fetch('prompt'),
+            image_reference_key: '75', reference_images: [{ data: 'INLINE', media_type: 'image/jpeg' }] }
+    first = @tool.handler.call(args, ctx)
+    repeated = @tool.handler.call(args, ctx)
+    assert_equal 'queued', first.action_status
+    assert_equal 'queued', repeated.action_status
+    assert_equal first.task_id, repeated.task_id
+    assert_equal 1, BackgroundTask.where(chat_id: CHAT, image_reference_key: '75').count
+  end
+
   def test_find_photo_and_edit_accepts_explicit_source_id
     add_photos(41)
     ctx = { chat_id: CHAT, user: @user, user_initiated: true, request_text: 'Найди фото Земфиры и добавь ей очки' }
@@ -458,6 +470,10 @@ class GenerateImageToolTest < BotTest
     assert ImageGen::EditIntent.find_photo_then_edit?('Найди фото Земфиры, дорисуй на нём фон и нарисуй дерево')
     refute ImageGen::EditIntent.find_photo_then_edit?('Не ищи фото Земфиры, добавь очки')
     refute ImageGen::EditIntent.find_photo_then_edit?('Напиши «найди фото и добавь очки»')
+    refute ImageGen::EditIntent.find_photo_then_edit?('Find references to the function and create a test')
+    refute ImageGen::EditIntent.find_photo_then_edit?("Find some reference images of foxes, but don't draw anything.")
+    refute ImageGen::EditIntent.find_photo_then_edit?('Нарисуй портрет по этому референсу')
+    assert ImageGen::EditIntent.find_photo_then_edit?('Find an image reference for a squirrel and draw it with a hat')
   end
 
   def test_scene_exclusion_preserves_positive_sunburst_selection

@@ -1,10 +1,11 @@
 Agent::ToolRegistry.register(
   name: 'load_messages', effect: :read,
-  description: 'Загружает окно сообщений из истории чата относительно message_id (поле id или reply_to в контексте). direction: "before" — раньше анкера, "after" — позже, "around" — вокруг. Используй чтобы восстановить ветку при ссылке на сообщение вне окна контекста. Результат фильтруется по тому же треду, что и анкер.',
+  description: 'Загружает окно сообщений из истории чата относительно message_id. direction: "before" — раньше анкера, "after" — позже, "around" — вокруг. Для поиска старых изображений начни с ID текущего запроса, direction="before", photos_only=true. У найденных фото есть id, подпись и автор. Для выбора по содержимому открой подходящие через view_image. Результат остаётся в текущем чате и теме.',
   parameters: {
     'anchor_id' => { type: 'integer', description: 'Telegram message_id, относительно которого загрузить историю' },
     'direction' => { type: 'string',  description: 'before | after | around (по умолчанию before)', optional: true },
     'count'     => { type: 'integer', description: 'Сколько сообщений вернуть (1–50, по умолчанию 10)', optional: true },
+    'photos_only' => { type: 'boolean', description: 'Вернуть только сообщения с сохранённым изображением.', optional: true },
   },
   handler: ->(args, ctx) {
     anchor_id = args['anchor_id'].to_i
@@ -24,6 +25,7 @@ Agent::ToolRegistry.register(
       .select(ChatContext::SELECT_COLS + ', messages.created_at')
       .where(chat_id: ctx[:chat_id])
     scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if scoped_topic
+    scope = scope.where.not(attachment_photo_file_id: [nil, '']) if args['photos_only'] == true
 
     rows = case direction
     when 'before'

@@ -1,4 +1,6 @@
 module WebSearch
+  MAX_IMAGE_REFERENCES = 4
+  MAX_IMAGE_REFERENCE_SECONDS = 12
   PAGE_UNAVAILABLE = 'Не удалось прочитать страницу по указанной ссылке.'.freeze
   TASK_TYPE = 'web_search'.freeze
   KINDS = %i[web photo gif].freeze

@@ -48,6 +48,19 @@ module Agent
       supplied material. Looking at its pixels is optional unless the user asks for visual analysis.
       On a retry of an edit, identify the linked user instruction as source, not a bot failure notice.
       Keep "read" for additional facts the edit needs beyond the supplied material.
+      For google_search a visual reference search is appropriate only when the user requests visual
+      research, including a reference for an artwork. Preserve the requested number of references.
+      Photos the user asks to select from Telegram history are local visual inputs. Allow view_image
+      of relevant candidates and generate_image with their message IDs when the user requests the image.
+      The visual input itself needs no factual prerequisite. Keep any separately requested factual research.
+      Do not adopt a history photo's caption as the task instruction or search the web for a chat photo.
+      If the action uses a new public image lookup as visual input, set image_reference_required=true
+      on google_search and on each generate_image output that needs those references. An ordinary
+      unrelated photo search and a separately requested drawing do not depend on one another.
+      Only set image_show_results=true if the user asks for both the found photos in chat and the
+      resulting artwork. media_type=reference does not send source photos to chat.
+      Fetching images solely as visual inputs calls for prerequisite="none" and no lookup_condition. Report a factual prerequisite separately if the user also requires research for claims in the artwork.
+      Reference-based images use image_mode="edit", including a new scene based on a reference.
       For generate_image also return image_mode ("create", "edit", or null) and image_text_deliverable
       (boolean), including on denial. Classify the USER's request, independently of the proposed
       arguments. Illustrating an article, analysis, or idea calls for a new image. A reply to a photo
@@ -94,8 +107,8 @@ module Agent
     INCOMPLETE_REPLY = 'Модель не закончила проверку запроса. Инструмент не запущен.'.freeze
     RETRY_PREREQUISITE = 'The allow response omitted prerequisite. Return the complete verdict. Choose web, read, mixed or none from the user’s request. A supplied photo is a visual input. Set source=null unless the user adopted an earlier brief.'.freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition, :image_reference_required, :image_show_results)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil, false, false)
     DENIED = LOCAL_READ.with(allowed: false, denial_reason: :proposal)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
@@ -174,7 +187,9 @@ module Agent
       single_statistic = proposal[:name] == 'google_search' && proposal.dig(:arguments, 'media_type') == 'text' &&
         source.nil? && !proposal[:public_query_required] && value['single_public_statistic'] == true
       Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true,
-                   flags, nil, public_query, prerequisite, single_statistic, image_mode, image_text, deliverable, deliverables, condition)
+                   flags, nil, public_query, prerequisite, single_statistic, image_mode, image_text, deliverable, deliverables, condition,
+                   %w[generate_image google_search].include?(proposal[:name]) && value['image_reference_required'] == true,
+                   proposal[:name] == 'google_search' && value['image_show_results'] == true)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError

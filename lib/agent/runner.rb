@@ -11,6 +11,7 @@ require_relative 'tool_result'
 require_relative 'error_reporter'
 require_relative '../image_gen/catalog'
 require_relative '../web_search'
+require_relative '../web_search/public_fetch'
 require_relative '../chat_context'
 require_relative '../chat_context/local_lookup'
 require_relative 'tool_authorization'
@@ -26,6 +27,7 @@ module Agent
     STATISTIC_REPLY = 'Дай один показатель из прочитанного источника. Если число установлено, скопируй из источника точное число с напечатанной единицей и масштабом. Верни только JSON {"value":"дословное число с единицей из страницы", "source":"точный открытый URL"}. Не добавляй сравнения или другие цифры. Если данных пока нет, уточни поиск или скажи, что ответа нет.'.freeze
     DEFERRED_STATISTIC_SEARCH = 'Сначала проверь результаты первого запроса. Используй другой поисковый запрос, только если они не отвечают на вопрос.'.freeze
     IMAGE_ANSWER_RECOVERY_SECONDS = 15
+    IMAGE_REFERENCE_MISSING = 'Не удалось получить нужные референсы. Изображение не запущено.'.freeze
     IMAGE_AUTHORIZATION_DENIED = 'Не удалось согласовать запрос на изображение. Задача не запущена.'.freeze
     MAX_ITERATIONS = 5
     MAX_HISTORY_RESULT_LENGTH = 16_000
@@ -83,6 +85,7 @@ module Agent
       @context    = context
       @knowledge  = knowledge
       @local_chat_lookup = local_chat_lookup
+      @history_photo_request = user_initiated && ChatContext::LocalLookup.photo_history_request?(text)
       @public_nickname_search = public_nickname_search
       @photo_source_present = photo_source_present || !image.nil?
       @image      = image if image.is_a?(Hash) && image[:data].to_s != ''
@@ -145,6 +148,9 @@ module Agent
       @search_queries_by_url = {}
       @opened_search_pages = {}
       @media_search_results = {}
+      @search_image_references = {}
+      @pending_image_references = Set.new
+      @resolved_image_references = Set.new
       @text_search_queries = []
       @text_search_evidence = false
       @text_search_covered = []
@@ -160,8 +166,6 @@ module Agent
       @weather_city_coverage = Hash.new { |hash, key| hash[key] = [] }
       @image_call_cache = {}
       @compound_image_receipts = []
-      @photo_search_attempted = false
-      @photo_search_outcome = nil
       @route_rejected = false
       @photo_clarification = false
       @photo_subject_matched = false
@@ -233,9 +237,13 @@ module Agent
         result = "#{status}\n#{result}" unless result.include?(status)
       end
       image_pending = @pending_prerequisites.keys.any? { |key| key.first == 'generate_image' }
+      reference_pending = @pending_image_references.any? ||
+        (compound_photo_search_edit? && @resolved_image_references.empty? && @compound_image_receipts.empty? && !@image_failure_notice)
       if compound_image_reply?
         notice = if @compound_image_receipts.any?
           @compound_image_receipts.join("\n")
+        elsif reference_pending
+          @action_timeout_reply || IMAGE_REFERENCE_MISSING
         elsif image_pending
           'Для иллюстрации нужны подтверждённые данные. Задача не запущена.'
         else
@@ -257,6 +265,7 @@ module Agent
           end
         end
       end
+      result = join_image_reply(result, @action_timeout_reply || IMAGE_REFERENCE_MISSING) if reference_pending
       if @pending_prerequisites.any? && !(compound_image_reply? && image_pending && @compound_image_receipts.empty? &&
                                          @pending_prerequisites.keys.all? { |key| key.first == 'generate_image' })
         result = join_image_reply(result, deterministic_action_fallback(include_unverified: false))
@@ -313,6 +322,7 @@ module Agent
         exclusions |= %w[google_search fetch_page] if personal_event_context?
         if local_search_only?
           local_tools = ['load_messages']
+          local_tools.concat(%w[view_image generate_image]) if @history_photo_request
           local_tools << 'google_search' if public_nickname_web?
           exclusions |= ToolRegistry.tools.map(&:name) - local_tools
         end
@@ -404,9 +414,10 @@ module Agent
           if text.to_s.strip.empty? && (acknowledgement = deterministic_action_fallback)
             return acknowledgement
           end
-          if compound_photo_search_edit?
-            perform_compound_photo_search unless @photo_search_attempted
-            return compound_photo_search_reply
+          if compound_photo_search_edit? && !@reference_search_nudged && @compound_image_receipts.empty?
+            @reference_search_nudged = true
+            append_user_nudge(messages, 'Пользователь просит использовать найденное изображение. Найди референс через google_search с media_type=reference, затем передай полученные reference_ids в generate_image.')
+            next
           end
           if (url = pending_direct_page) && !@direct_page_checked
             @direct_page_checked = true
@@ -614,6 +625,8 @@ module Agent
           @compound_recall = true
         end
         @batch_read_kinds.clear
+        @batch_reference_read = false
+        @batch_history_photo_lookup = false
         if parallel_read_batch?(tool_calls) || (tool_calls.one? && inline_recall_call?(tool_calls.first))
           append_parallel_reads(messages, tool_calls)
           next
@@ -629,9 +642,11 @@ module Agent
         # Resolve web reads before a same-batch action. A rejected search has
         # no evidence to wait for and must not suppress a separately authorized action.
         reads, others = ordered_calls.partition do |call|
-          inline_recall_call?(call) || call[:name] == 'fetch_page' ||
+          inline_recall_call?(call) || %w[fetch_page view_image].include?(call[:name]) ||
             (!duplicate_lookup && %w[knowledge_search load_messages].include?(call[:name])) ||
-            (call[:name] == 'google_search' && call[:input].is_a?(Hash) && call[:input]['media_type'] == 'text')
+            (call[:name] == 'google_search' && call[:input].is_a?(Hash) &&
+             (%w[text reference].include?(call[:input]['media_type']) ||
+               (compound_photo_search_edit? && call[:input]['media_type'] == 'photo')))
         end
         (reads + others).each do |tc|
           if inline_recall_call?(tc)
@@ -651,7 +666,6 @@ module Agent
         end
 
         interrupt_for_correction!
-        return compound_photo_search_reply if compound_photo_search_edit? && @photo_search_attempted
         if compound_image_reply? && tool_calls.any? { |call| call[:name] == 'generate_image' }
           draft = extract_text(raw).to_s.strip
           if draft.present? && !integrity_violation?(draft)
@@ -772,7 +786,8 @@ module Agent
 
     def direct_image_edit_request?
       @user_initiated && !existing_photo_lookup? &&
-        (((@photo_source_present || @explicit_photo_ids.any?) && ImageGen::EditIntent.requested?(@text)) ||
+        (((@photo_source_present || @explicit_photo_ids.any?) &&
+          (ImageGen::EditIntent.requested?(@text) || ImageGen::EditIntent.use_reference?(@text))) ||
           (ImageGen::EditIntent.text_change?(@text) &&
             (ImageGen::EditIntent.source_required?(@text) || !!ImageGen::EditSource.implicit_message_id(@tool_ctx, @text))))
     end
@@ -1121,6 +1136,9 @@ module Agent
       if @photo_source_present && !@pixels_available
         content += "\n\n[Фото присутствовало, но его пиксели недоступны модели. Не утверждай, что видишь его содержимое.]"
       end
+      if @tools_enabled && @history_photo_request
+        content += "\n[Ищи фото в истории текущей темы. Если нужного фото нет в контексте, вызови load_messages с photos_only=true от сообщения ##{@message_id}. Если выбор зависит от содержимого, открой кандидатов через view_image. Затем передай только выбранные ID в generate_image.source_message_ids. Если нужное фото не найдено, попроси ответить на него или прислать его заново.]"
+      end
       linked_photo_id = proof_reply&.fetch('linked_photo_id', nil)
       if @user_initiated && (linked_photo_id || @photo_source_present)
         if linked_photo_id.is_a?(Integer) && linked_photo_id.positive?
@@ -1373,8 +1391,12 @@ module Agent
       end
       public_lookup = name == 'google_search' && public_nickname_web? && !private_proof_followup?
       input = { 'query' => @public_nickname_search.fetch(:query), 'media_type' => 'text' } if public_lookup
-      if local_search_only? && name != 'load_messages' && !public_lookup
+      history_image_tool = @history_photo_request && %w[view_image generate_image].include?(name)
+      if local_search_only? && name != 'load_messages' && !history_image_tool && !public_lookup
         return 'Проверяй переписку по сообщениям этого чата. Внешний поиск для этой проверки не нужен.'
+      end
+      if name == 'google_search' && local_photo_lookup? && input.is_a?(Hash) && %w[photo reference gif].include?(input['media_type'])
+        return 'Нужны фото из переписки. Используй load_messages с photos_only=true.'
       end
       if name == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' &&
          @user_initiated && !public_lookup && !proof_followup? && !@direct_link_hint_given &&
@@ -1417,11 +1439,6 @@ module Agent
         return 'Для просмотра фото используй view_image, а не генерацию.'
       end
 
-      if name.to_s == 'generate_image' && compound_photo_search_edit?
-        @route_rejected = true
-        perform_compound_photo_search unless @photo_search_attempted
-        return compound_photo_search_reply
-      end
       if name.to_s == 'generate_image' && attachment_only_edit?
         input = input.is_a?(Hash) ? input.dup : {}
         input.delete('source_message_ids')
@@ -1429,6 +1446,10 @@ module Agent
       end
 
       effective_ctx = @tool_ctx
+      if name.to_s == 'generate_image' && @history_photo_request && !referenced_attached_photo?
+        effective_ctx = effective_ctx.merge(image: nil, photo_source_present: false, photo_source_message_id: nil)
+      end
+
       if name.to_s == 'hindsight_recall' && input.is_a?(Hash) && input['target'] == 'reply_content' && (target = proof_reply)
         subject = target['quote'].presence || target['msg']
         effective_ctx = @tool_ctx.merge(recall_subject: subject.to_s.strip[0, 500])
@@ -1461,13 +1482,7 @@ module Agent
         end
       end
 
-      if name.to_s == 'google_search' && input.is_a?(Hash) && %w[photo gif].include?(input['media_type']) && photo_lookup_requested?
-        if compound_photo_search_edit? && @photo_search_attempted
-          return 'Фото уже искали; повторная отправка не выполняется.'
-        end
-        if compound_photo_search_edit? && input['media_type'] != 'photo'
-          return 'Для этого запроса нужен поиск фото.'
-        end
+      if name.to_s == 'google_search' && input.is_a?(Hash) && %w[photo gif reference].include?(input['media_type']) && photo_lookup_requested?
         subject = photo_lookup_subject
         unless subject && photo_query_matches_subject?(subject, input['query'])
           @route_rejected = true
@@ -1477,7 +1492,6 @@ module Agent
         end
         @photo_clarification = false
         @photo_subject_matched = true
-        compound_photo = compound_photo_search_edit? && input['media_type'] == 'photo'
       end
 
       if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && factual_search_required?
@@ -1507,6 +1521,10 @@ module Agent
       end
       decision = authorize_call(tool.name, input, description: tool.description, effect: tool.effect,
                                 uses_audio: tool.uses_audio, context: effective_ctx)
+      if name == 'google_search' && decision.allowed && input['media_type'] == 'photo' &&
+         (compound_photo_search_edit? || decision.image_reference_required) && !decision.image_show_results
+        return 'Для генерации ищи референсы с media_type=reference. Отправляй найденные фото отдельно только по просьбе пользователя.'
+      end
       if name == 'generate_image' && decision.allowed && decision.omit_flags.any?
         input = input.merge(decision.omit_flags.to_h { |key| [key, false] })
       end
@@ -1530,7 +1548,7 @@ module Agent
           end
           effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}")
         end
-        operation = image_operation(input, effective_ctx)
+        operation = decision.image_reference_required ? 'edit' : image_operation(input, effective_ctx)
         if decision.image_mode && decision.image_mode != operation && decision.denial_reason != :tool
           @route_rejected = true
           @image_authorization_denials += 1
@@ -1567,6 +1585,39 @@ module Agent
       scope = dependency_scope(name, decision)
       return 'Укажи, какой из запрошенных результатов создаёт этот вызов.' unless scope
       return @dependent_action_receipts.fetch(scope) if @dependent_action_receipts.key?(scope)
+
+      if name == 'generate_image'
+        history_ids = Array(input['source_message_ids']).map(&:to_i)
+        if same_batch && history_ids.any? && (@batch_history_photo_lookup || @pending_image_source_ids.intersect?(history_ids))
+          return 'Сначала посмотри результаты поиска или просмотра в истории чата. Затем передай ID выбранных фото.'
+        end
+        if local_photo_lookup? && ImageGen::EditIntent.find_photo_then_edit?(@text) && history_ids.empty? && !effective_ctx[:photo_source_present]
+          return 'Сначала выбери фото из этой темы и передай его ID в source_message_ids.'
+        end
+        needs_references = @pending_image_references.include?(scope) || decision.image_reference_required ||
+          (scope.length == 1 && (@reference_search_required || compound_photo_search_edit?)) || input['reference_ids'].present?
+        if needs_references
+          @pending_image_references << scope
+          refs = selected_image_references(input['reference_ids'])
+          if (same_batch && @batch_reference_read) || !refs
+            return 'Сначала получи нужные референсы через google_search с media_type=reference. Затем передай их reference_ids в generate_image.'
+          end
+          return IMAGE_REFERENCE_MISSING unless (key = image_reference_key(scope))
+
+          @pending_image_references.delete(scope)
+          @resolved_image_references << scope
+          message_ids = refs.filter_map { |ref| ref[:message_id] }
+          unless referenced_attached_photo?
+            effective_ctx = effective_ctx.merge(image: nil, photo_source_present: false, photo_source_message_id: nil)
+          end
+          effective_ctx = effective_ctx.merge(image_reference_key: key, reference_images: refs.filter_map { |ref| ref[:image] },
+                                               reference_message_ids: message_ids, required_reference_count: refs.size)
+          input = input.merge('edit_source' => true, 'source_message_ids' => (Array(input['source_message_ids']) + message_ids).uniq)
+        elsif image_operation(input, effective_ctx) == 'edit' && replying_to_searched_photo?(effective_ctx)
+          effective_ctx = effective_ctx.merge(image_reference_key: image_reference_key(scope), required_reference_count: 1,
+                                               reference_message_ids: [@tool_ctx[:photo_source_message_id]])
+        end
+      end
 
       if ReadDependencies::KINDS.key?(decision.prerequisite)
         @action_prerequisites[scope] ||= {
@@ -1608,11 +1659,32 @@ module Agent
         @search_denial_fallback = nil
         @action_timeout_reply = nil
       end
-      if name == 'google_search' && %w[photo gif].include?(input['media_type'])
+      if name == 'google_search' && %w[photo gif reference].include?(input['media_type'])
         media_key = [input['media_type'], input['query'].strip.downcase.gsub(/\s+/, ' ')]
+        # A visible send may already have succeeded even when its receipt was lost.
+        media_key << input.fetch('reference_count', 1) if input['media_type'] == 'reference'
         return @media_search_results[media_key] if @media_search_results.key?(media_key)
       end
-      @photo_search_attempted = true if compound_photo
+      if name == 'google_search'
+        @reference_search_required = true if decision.image_reference_required
+        case input['media_type']
+        when 'reference'
+          return IMAGE_REFERENCE_MISSING if @search_photo_display_failed
+          @reference_deadline ||= WebSearch.now + WebSearch::MAX_IMAGE_REFERENCE_SECONDS
+          @batch_reference_read = true
+          images = @search_image_references.values.filter_map { |ref| ref[:image] }
+          effective_ctx = effective_ctx.merge(record_image_references: method(:record_image_references),
+            reference_deadline: @reference_deadline, reference_slots: WebSearch::MAX_IMAGE_REFERENCES - @search_image_references.size,
+            reference_bytes: WebSearch::PublicFetch::MAX_IMAGE_BYTES - images.sum { |ref| ref.fetch(:byte_size) },
+            reference_digests: images.map { |ref| ref.fetch(:digest) })
+        when 'photo'
+          if compound_photo_search_edit? || decision.image_reference_required
+            @batch_reference_read = true
+            @search_photo_display_failed = true
+            effective_ctx = effective_ctx.merge(record_search_photo_ids: method(:record_search_photo_ids))
+          end
+        end
+      end
       @text_search_queries << query if query
       multiple_outputs = scope.length > 1 || decision.multiple_instances
       if name == 'compose_song' && @user_initiated
@@ -1632,6 +1704,7 @@ module Agent
       end
       return yield(tool, input, effective_ctx, decision) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
+      @batch_history_photo_lookup = true if name == 'load_messages' && input['photos_only'] == true
       if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
         @batch_read_kinds.add(:web)
       elsif %i[read external_read].include?(tool.effect) || HindsightMemory::TOOLS.include?(name)
@@ -1651,9 +1724,6 @@ module Agent
       if name == 'fetch_page' && input['url'] == preferred_page_url
         @failed_direct_page = result == WebSearch::PAGE_UNAVAILABLE || Agent::ErrorReporter.tool_error_result?(result)
       end
-      if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'photo' && @photo_search_attempted && compound_photo_search_edit?
-        @photo_search_outcome = result.to_s
-      end
       record_weather_evidence(input, result) if name.to_s == 'weather'
       local_intent = case name.to_s
       when 'radio_current_track' then /(?:сейчас\s+игра|играет|в\s+эфир|что\s+звучит|playing\s+now|current\s+track)/i
@@ -1671,8 +1741,8 @@ module Agent
         expected = task_status_request_args
         @last_status_display = expected && expected['task_id'] == input['task_id'] ? result.display_text : nil
       end
+      @current_view_id = name == 'view_image' ? input['message_id'].to_i : nil
       if name == 'view_image'
-        @current_view_id = input['message_id'].to_i if input.is_a?(Hash)
         @unavailable_view = true if !result.is_a?(Agent::ToolResult) || !result.image?
       end
       materialized = materialize_result(result)
@@ -1716,9 +1786,6 @@ module Agent
       failure = Agent::ErrorReporter.tool_result(source: "tool.#{name}", error: e)
       @media_search_results[media_key] = failure if media_key
       @image_call_cache[cache_key] = failure if cache_key
-      if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'photo' && @photo_search_attempted
-        @photo_search_outcome = failure
-      end
       failure
     end
 
@@ -2005,6 +2072,7 @@ module Agent
                      inline_source_id: inline && inline_id.positive? ? inline_id : nil,
                      inline_digest: inline && Digest::SHA256.hexdigest(inline[:data].to_s),
                      inline_media_type: inline && inline[:media_type], source_identities: source_identities,
+                     reference_ids: args['reference_ids'],
                      missing_inline_source: edit_requested && photo_present && !inline && !inline_id.positive?)
     end
 
@@ -2013,8 +2081,9 @@ module Agent
     # Image blocks use the Anthropic shape everywhere; GptMaster rewrites
     # them to OpenAI `image_url` at the wire for openai-compat providers.
     def inject_pending_images(messages)
-      blocks = @pending_images.map do |img|
-        { type: 'image', source: { type: 'base64', media_type: img[:media_type], data: img[:data] } }
+      blocks = @pending_images.zip(@pending_image_source_ids).flat_map do |img, id|
+        image = { type: 'image', source: { type: 'base64', media_type: img[:media_type], data: img[:data] } }
+        id ? [{ type: 'text', text: "Фото из сообщения ##{id}:" }, image] : [image]
       end
       if anthropic?
         # Anthropic forbids two consecutive user turns — merge the image
@@ -2323,7 +2392,8 @@ module Agent
       args = {} unless args.is_a?(Hash)
       request = context[:user_initiated] && context[:request_text].present? ? context[:request_text] : args['prompt'].to_s
       photo_present = context[:photo_source_present] || context[:image].is_a?(Hash)
-      editing = Array(args['source_message_ids']).any? { |id| id.to_i.positive? } ||
+      editing = Array(args['reference_ids']).any? || compound_photo_search_edit? ||
+        Array(args['source_message_ids']).any? { |id| id.to_i.positive? } ||
         ImageGen::EditIntent.edit_requested?(args, request: request, photo_present: photo_present)
       editing ? 'edit' : 'create'
     end
@@ -2834,43 +2904,92 @@ module Agent
     end
 
     def photo_lookup_requested?
-      return false if @local_chat_lookup
+      return false if @local_chat_lookup || local_photo_lookup?
 
       return false if explicit_photo_message_ids.any?
       @user_initiated && @text.to_s.match?(/(?:найди|поищи|погугли|ищи|find|search|google).{0,80}#{PHOTO_MEDIA_TERM}|\A\s*(?:фото|photos?)\s+\S/i)
     end
 
     def compound_photo_search_edit?
-      @user_initiated && photo_lookup_requested? && ImageGen::EditIntent.find_photo_then_edit?(@text)
+      @user_initiated && !@local_chat_lookup && !local_photo_lookup? && @explicit_photo_ids.empty? &&
+        ImageGen::EditIntent.find_photo_then_edit?(@text)
     end
 
-    def perform_compound_photo_search
-      unless ToolRegistry.find('google_search')
-        @photo_search_attempted = true
-        @photo_search_outcome = nil
-        return
+    def local_photo_lookup?
+      return false unless @history_photo_request
+
+      prose = ImageGen::EditIntent.unquoted_prose(@text).gsub(ChatContext::LocalLookup::NEGATED_WEB_SOURCE, '')
+      prose.split(ChatContext::LocalLookup::NEXT_DIRECTIVE).none? do |clause|
+        clause.match?(/#{EXPLICIT_WEB_SEARCH}|#{ChatContext::LocalLookup::WEB_SOURCE}/i) &&
+          clause.match?(/#{ChatContext::LocalLookup::PHOTO_HISTORY_MEDIA}|референс|references?/i)
       end
-      execute_tool('google_search', { 'query' => Array(photo_lookup_subject).join(' '), 'media_type' => 'photo' })
     end
 
-    def compound_photo_search_reply
-      return @action_timeout_reply if @action_timeout_reply
-      return @search_denial_fallback || 'Пришли фото или уточни, какое изображение искать.' unless @photo_search_attempted
-      outcome = @photo_search_outcome.to_s
-      if outcome.match?(/\[media_delivery\s+status=(?:sent|partial)\b[^\]]*\baccepted_count=[1-9]\d*/i)
-        'Фото найдено и отправлено. Ответь на нужное фото и попроси нужную правку.'
-      elsif outcome.match?(/\[media_delivery\s+status=sent_untracked\b/i)
-        'Не могу подтвердить доставку фото. Если оно пришло, ответь на нужное фото и попроси правку.'
-      else
-        'Не удалось подтвердить доставку найденного фото. Пришли нужное фото или ответь на него, чтобы я мог его изменить.'
+    def selected_image_references(ids)
+      return if @search_photo_display_failed
+      return unless ids.is_a?(Array) && ids.size.between?(1, WebSearch::MAX_IMAGE_REFERENCES) && ids.uniq == ids
+
+      refs = ids.map { |id| @search_image_references[id] }
+      refs if refs.all? { |ref| ref && (Array(ref[:required_ids]) - ids).empty? }
+    end
+
+    def record_image_references(images)
+      ids = register_image_references(images.map { |img| { image: img } })
+      ids.each { |id| @search_image_references.fetch(id)[:required_ids] = ids }
+      ids
+    end
+
+    def record_search_photo_ids(ids)
+      scope = Message.where(chat_id: @chat_id, role: 'bot', message_id: ids)
+      if @tool_ctx[:forum_chat] || @tool_ctx[:forum_thread_id]
+        scope = scope.where(message_thread_id: @tool_ctx[:forum_thread_id])
       end
+      available = scope.where.not(attachment_photo_file_id: [nil, '']).pluck(:message_id)
+      return [] unless (ids - available).empty?
+
+      registered = register_image_references(ids.map { |id| { message_id: id } })
+      @search_photo_display_failed = false if registered.any?
+      registered
+    end
+
+    def register_image_references(refs)
+      return [] if refs.empty? || @search_image_references.size + refs.size > WebSearch::MAX_IMAGE_REFERENCES
+
+      refs.map do |ref|
+        id = "ref-#{@search_image_references.size + 1}"
+        @search_image_references[id] = ref
+        id
+      end
+    end
+
+    def image_reference_key(scope)
+      return unless @user_initiated && @message_id.to_i.positive?
+
+      _, origin, span = scope
+      span ? "#{@message_id}:#{origin || @message_id}:#{span.begin}:#{span.end}" : @message_id.to_s
+    end
+
+    def replying_to_searched_photo?(context)
+      id = context[:reply_to_message_id]
+      return false unless id && context[:photo_source_present] && context[:photo_source_message_id] == id
+
+      scope = Message.where(chat_id: @chat_id, role: 'bot', message_id: id)
+      if @tool_ctx[:forum_chat] || @tool_ctx[:forum_thread_id]
+        scope = scope.where(message_thread_id: @tool_ctx[:forum_thread_id])
+      end
+      scope.where.not(attachment_photo_file_id: [nil, '']).pick(:body).to_s.start_with?('[Поиск фото]', '[Google фото:')
     end
 
     def referenced_attached_photo?
-      @photo_source_present && @text.to_s.match?(/(?:эт(?:о|у|ом)|прикрепл[[:alpha:]]*|текущ[[:alpha:]]*|this|attached)(?:\s+[[:alpha:]]+){0,2}\s+(?:фото|фотограф|картинк|изображени|photo|image)/i)
+      return false unless @photo_source_present
+
+      modifier = /прикрепл[[:alpha:]]*|приложенн[[:alpha:]]*|текущ[[:alpha:]]*|attached|current/i
+      prose = ImageGen::EditIntent.unquoted_prose(@text)
+      prose.match?(/(?<![[:alpha:]])(?:(?:эт(?:о|у|ом|ой|ого|ому)|this)\s+(?:#{modifier}\s+)?|#{modifier}\s+)#{PHOTO_MEDIA_TERM}/i)
     end
 
     def attachment_only_edit?
+      return false if @history_photo_request
       return false unless @user_initiated && @photo_source_present && @explicit_photo_ids.empty? && ImageGen::EditIntent.requested?(@text)
       return false if @text.to_s.match?(/(?:объедин|соедин|совмест|смеша|вместе|друг[а-я]*\s+(?:фото|картин)|истори|раньше|ещ[её]\s+(?:фото|картин)|combine|merge|another\s+(?:photo|image))/i)
       true
@@ -2927,6 +3046,7 @@ module Agent
     # not count as instructions to draw.
     def existing_photo_lookup?
       return false unless photo_lookup_requested?
+      return false if compound_photo_search_edit? || ImageGen::EditIntent.use_reference?(@text)
       prose = routing_text.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
       prose = prose.gsub(/(?:не|без|don't|do not)\s+(?:на|до|от|пере|под|за|с)?рису(?:й|йте)|(?:не|без)\s+генериру\S*/i, ' ')
       prose = prose.gsub(/(?:don't|do not|never)\s+(?:generate|create|draw)\b/i, ' ')
@@ -2979,6 +3099,7 @@ module Agent
       end
       return 'silence' if result.to_s.empty?
       return 'fallback' if result == SAFE_FAILURE_REPLY
+      return 'reference_unavailable' if result.to_s.include?(IMAGE_REFERENCE_MISSING)
       return 'dependency_unavailable' if @pending_prerequisites.any? || result.to_s.include?(ReadDependencies::UNAVAILABLE)
       return 'authorization_timeout' if result == ToolAuthorization::TIMEOUT_REPLY
       return 'authorization_incomplete' if result == ToolAuthorization::INCOMPLETE_REPLY || @image_failure_notice == ToolAuthorization::INCOMPLETE_REPLY
