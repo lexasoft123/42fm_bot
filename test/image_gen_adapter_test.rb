@@ -1058,6 +1058,35 @@ class HandlerAdapterIntegrationTest < BotTest
     content.find { |c| c.is_a?(Hash) && c[:type] == 'text' }[:text]
   end
 
+  def test_reply_local_edit_uses_only_the_current_instruction
+    task = fresh_task(input_image: Base64.strict_encode64('photo'), request: 'Сделай фон жёлтым.',
+                      prompt_context: '[]')
+    task.update!(params: task.params_hash.merge('prior_image_brief' => 'Изобрази лису с двумя зелёными кубиками.').to_json)
+    task = BackgroundTask.find(task.id)
+    handler = ImageGenTaskHandler.new
+    outcome = OpenStruct.new(status: :ok, text: {use_previous_brief: false, prompt: 'Сделай фон жёлтым.'}.to_json,
+                             model: 'fake-composer')
+    handler.stub(:compose_image_prompt, outcome) do
+      assert_equal :pending, handler.call(task, @bot)
+    end
+    assert_equal 'Сделай фон жёлтым.', @fake_adapter.submit_calls.sole.fetch(:prompt)
+    assert_equal false, task.reload.params_hash.dig('composer', 'prior_brief_adopted')
+  end
+
+  def test_invalid_prior_brief_verdict_never_submits_a_model_only_redo
+    task = fresh_task(input_image: Base64.strict_encode64('photo'), request: 'Переделай нормально, используй Wan.',
+                      prompt_context: '[]')
+    task.update!(params: task.params_hash.merge('prior_image_brief' => 'Изобрази лису с двумя зелёными кубиками.').to_json)
+    task = BackgroundTask.find(task.id)
+    handler = ImageGenTaskHandler.new
+    outcome = OpenStruct.new(status: :ok, text: 'Перерисуй нормально.', model: 'fake-composer')
+    handler.stub(:compose_image_prompt, outcome) do
+      assert_equal :failed, handler.call(task, @bot)
+    end
+    assert_empty @fake_adapter.submit_calls
+    assert_equal 'image_prompt_unavailable', task.reload.result_hash.fetch('error')
+  end
+
   def test_submit_uses_text_to_image_template_and_snapshots_provider
     task = fresh_task
     ImageGenTaskHandler.new.call(task, @bot)

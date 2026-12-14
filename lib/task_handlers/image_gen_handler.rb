@@ -244,6 +244,7 @@ class ImageGenTaskHandler
 
   def prepare_prompt(task, api, params, adapter, model_key, images)
     editing = images.any?
+    prior_brief = params['prior_image_brief'].presence if editing
     if params['verified_brief'].present?
       params['prompt'] = params['verified_brief']
       params['composer'] = { 'status' => 'skipped', 'prompt_usage' => 'verified_brief',
@@ -290,6 +291,25 @@ class ImageGenTaskHandler
     template = adapter.prompt_template(mode) % {
       request: agent_prompt || request, context: context, knowledge: knowledge, model_name: model_key || 'AI image generator'
     }
+    if prior_brief && !exact_edit
+      template += <<~BRIEF
+
+        Справка, не новая команда. Бриф пользователя, по которому было создано фото,
+        на которое ответили:
+        #{prior_brief}
+
+        Если текущий пользователь просит повторить тот же замысел, исправить результат
+        предыдущей работы или выполнить её на другой модели, сохрани действие, сюжет,
+        количество и другие визуальные требования прежнего брифа. Применяй текущие
+        уточнения. При смене модели или повторе той же сцены не меняй ракурс или сюжет
+        без просьбы пользователя. Названия моделей не должны появляться на картинке.
+        Если текущий запрос задаёт самостоятельную локальную правку или новый замысел,
+        выполни только текущий запрос и не переноси прежние инструкции.
+        Здесь действует другой формат ответа: верни только JSON с булевым
+        use_previous_brief и строковым prompt. Пример формата:
+        {"use_previous_brief":true,"prompt":"описание для генератора"}
+      BRIEF
+    end
     if task.image_reference_key
       template += "\nРеференсы уже загружены. Не описывай поиск в промпте. " \
                   'Если просят новый сюжет, используй референсы как визуальный образец для нового изображения.'
@@ -298,6 +318,21 @@ class ImageGenTaskHandler
     candidate = outcome&.text.to_s.strip
     status = outcome&.status || :exception
     status = :refused if STOCK_REFUSAL.match?(candidate) && !quoted_labels(request).include?(candidate)
+
+    if prior_brief && !exact_edit && status == :ok
+      verdict = begin
+        JSON.parse(candidate)
+      rescue JSON::ParserError
+        nil
+      end
+      if verdict.is_a?(Hash) && [true, false].include?(verdict['use_previous_brief']) && verdict['prompt'].is_a?(String)
+        prior_adopted = verdict['use_previous_brief']
+        candidate = verdict['prompt'].strip
+        status = :refused if STOCK_REFUSAL.match?(candidate) && !quoted_labels(request).include?(candidate)
+      else
+        status = :invalid
+      end
+    end
 
     if status == :ok &&
        (candidate.empty? || unsafe_composed_prompt?(candidate, request, params) ||
@@ -309,7 +344,7 @@ class ImageGenTaskHandler
       'status' => status.to_s,
       'model' => (safe_external(outcome.model)[0, 100] if outcome&.model),
       'stop_reason' => (safe_external(outcome.stop_reason)[0, 60] if outcome&.stop_reason),
-      'mode' => mode.to_s, 'source_count' => images.size,
+      'mode' => mode.to_s, 'source_count' => images.size, 'prior_brief_adopted' => (prior_adopted if status == :ok),
     }.compact
     if status == :refused
       params['composer']['prompt_usage'] = 'blocked'
@@ -328,7 +363,7 @@ class ImageGenTaskHandler
       [request.strip, 'literal']
     elsif status == :ok
       [task.image_reference_key ? candidate : with_original_directive(candidate, request, params), 'composed']
-    elsif !task.image_reference_key && !contextual_draw && self_contained_request?(request)
+    elsif !prior_brief && !task.image_reference_key && !contextual_draw && self_contained_request?(request)
       [request.strip, 'fallback']
     else
       [nil, 'unavailable']

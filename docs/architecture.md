@@ -692,7 +692,7 @@ Service-adapter layer. The `ImageGenTaskHandler` is provider-agnostic; concrete 
 
 GPT Image 2.6 Sunburst and MiniMax H3 Image are opt-in Atlas entries. GPT Image 2.6 uses `size: WIDTHxHEIGHT` for generation and `images` for edit inputs. H3 uses `size: WIDTH*HEIGHT` and `reference_images` for edits. This catalog keeps Qwen Image 3 Pro as its default and resolves the unversioned Sunburst name to 2.5. [GPT Image 2.6 edit](https://www.atlascloud.ai/models/openai/gpt-image-2.6-sunburst/edit) · [MiniMax H3 edit](https://www.atlascloud.ai/models/minimax/h3-image/edit)
 
-The shared image prompt composer distinguishes a local edit from a redraw. Local edits preserve the rest of the source. When the request calls for a new version, the prompt uses the source as a reference and specifies a visible change while preserving the user's constraints.
+The shared image prompt composer distinguishes a local edit from a redraw. Local edits preserve the rest of the source. When the request calls for a new version, the prompt uses the source as a reference and specifies a visible change while preserving the user's constraints. For an authorized edit of a generated reply, the composer can use the user brief linked to its confirmed delivery in the same chat and topic. It carries the earlier visual requirements forward only when the current request continues that brief. The current instruction controls paid authorization, model selection, and any changes.
 
 ### Video generation — `lib/video_gen.rb` and `lib/task_handlers/video_gen_handler.rb`
 

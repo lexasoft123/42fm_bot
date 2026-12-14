@@ -167,6 +167,11 @@ Agent::ToolRegistry.register(
                missing_inline_source: !!(edit_requested && photo_present && inline.empty? && !inline_id.positive?),
                prompt_context: ImageGen::EnqueueSnapshot.capture(ctx[:image_prompt_context], limit: 8000, reply_to: ctx[:reply_to_message_id]),
                prompt_knowledge: ImageGen::EnqueueSnapshot.capture(ctx[:image_prompt_knowledge], limit: 4000, recent_first: false) }
+    reply_id = ctx[:reply_to_message_id]
+    if edit_intended && (source_ids.include?(reply_id) || (inline.any? && inline_id == reply_id))
+      prior_brief = ImageGen::EditSource.prior_request(ctx)
+      params[:prior_image_brief] = prior_brief if prior_brief
+    end
     visual_brief = args['visual_brief'].to_s.strip
     params[:visual_brief] = visual_brief unless visual_brief.empty?
     if ctx[:verified_sources]

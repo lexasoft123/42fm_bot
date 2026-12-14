@@ -143,14 +143,50 @@ module ImageGen
       intervening = intervening.where('message_id < ?', current_id) if current_id.positive?
       return if intervening.exists?
 
-      jobs = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'image_generate', status: 'done')
-      job = if (id = correlation[/\Aimage-task:(\d+)\z/, 1])
+      params = delivered_job(ctx[:chat_id], correlation)&.params_hash || {}
+      message_id if (params['origin_user_id'] || params['user_uid']).to_i == requester_id
+    end
+
+    def prior_request(ctx)
+      reply_id = ctx[:reply_to_message_id]
+      return unless ctx[:user_initiated] && reply_id.is_a?(Integer) && reply_id.positive?
+      return if ctx[:photo_source_message_id].to_i.positive? && ctx[:photo_source_message_id] != reply_id
+
+      messages = Message.where(chat_id: ctx[:chat_id])
+      scoped = ctx[:forum_chat] || !ctx[:forum_thread_id].nil?
+      messages = messages.where(message_thread_id: ctx[:forum_thread_id]) if scoped
+      photo = messages.find_by(message_id: reply_id, role: 'bot')
+      return unless photo&.attachment_photo_file_id.present? && photo.bg_task_external_id.present?
+
+      task = delivered_job(ctx[:chat_id], photo.bg_task_external_id)
+      return unless task&.delivery_status == 'delivered'
+
+      params = JSON.parse(task.params.to_s)
+      receipt = params['delivery_receipt'] if params.is_a?(Hash)
+      return unless receipt.is_a?(Hash) && receipt['message_id'] == reply_id
+      return if scoped && params['forum_thread_id'] != ctx[:forum_thread_id]
+
+      origin = params['origin_message_id']
+      uid = params['origin_user_id'] || params['user_uid']
+      return unless origin.is_a?(Integer) && origin.positive? && origin < reply_id && uid
+
+      author = messages.find_by(message_id: origin, role: 'user', user_uid: uid)
+      return unless author && !author.forwarded && params['request'].is_a?(String) && params['request'].present?
+
+      composer = params['composer']
+      inherited = params['prior_image_brief'] if composer.is_a?(Hash) && composer['prior_brief_adopted'] == true
+      [inherited, params['request']].grep(String).filter_map(&:presence).uniq.join("\n").last(4_096)
+    rescue JSON::ParserError
+      nil
+    end
+
+    def delivered_job(chat_id, correlation)
+      jobs = BackgroundTask.where(chat_id: chat_id, task_type: 'image_generate', status: 'done')
+      if (id = correlation[/\Aimage-task:(\d+)\z/, 1])
         jobs.find_by(id: id, external_id: [nil, ''])
       else
         jobs.find_by(external_id: correlation)
       end
-      params = job&.params_hash || {}
-      message_id if (params['origin_user_id'] || params['user_uid']).to_i == requester_id
     end
   end
 

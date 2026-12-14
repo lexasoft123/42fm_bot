@@ -2432,6 +2432,86 @@ class RunnerTest < BotTest
     refute_includes submitted.fetch(:prompt), old_caption
   end
 
+  def test_redrawing_a_delivered_image_carries_its_adopted_user_brief_to_wan
+    require_relative '../lib/image_gen'
+    require_relative '../lib/task_runner'
+    require_relative '../lib/task_handlers/image_gen_handler'
+
+    previous = 'Нарисуй лису, которая жонглирует двумя зелёными кубиками. Используй Nano Banana 2.'
+    request = 'Переделай нормально, используй Wan.'
+    caption = 'Добавь галстук и третий кубик.'
+    image = { data: Base64.strict_encode64('synthetic photo'), media_type: 'image/jpeg' }
+    Message.create!(chat_id: 100, message_thread_id: 7, message_id: 40, role: 'user',
+                    user_uid: @user.uid + 100, body: previous)
+    Message.create!(chat_id: 100, message_thread_id: 7, message_id: 41, role: 'bot',
+                    body: caption, attachment_photo_file_id: 'photo-41', bg_task_external_id: 'old-prediction')
+    original = BackgroundTask.create!(chat_id: 100, task_type: 'image_generate', status: 'done',
+      delivery_status: 'delivered', external_id: 'old-prediction', created_at: 21.minutes.ago,
+      params: { request: previous, origin_message_id: 40, origin_user_id: @user.uid + 100, forum_thread_id: 7,
+                delivery_receipt: { message_id: 41 }, prompt: caption }.to_json)
+    model_id = 'alibaba/wan-2.7/image-edit'
+    stub_settings!(auth: {}, image_gen: { 'models' => {
+      'wan-2.7' => { 'provider' => 'atlas', 'edit' => model_id },
+      'nano-banana-2' => { 'provider' => 'atlas', 'edit' => 'google/nano-banana-2/edit' }
+    } })
+    Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'generate_image' }.to_h)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], image_mode: 'edit', prerequisite: 'none' }
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('generate_image', { 'prompt' => caption, 'model' => 'nano-banana-2', 'edit_source' => true }),
+      anthropic_text('Редактирование поставлено в очередь.')
+    )
+    reply = build_runner(text: request, user: @user, message_id: 42, reply_to_message_id: 41,
+                         photo_source_message_id: 41, image: image, forum_thread_id: 7, forum_chat: true).run
+    task = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').where.not(id: original.id).sole
+    assert_includes reply, "##{task.id}"
+    assert_equal request, task.params_hash.fetch('request')
+    assert_equal previous, task.params_hash.fetch('prior_image_brief')
+    assert_equal 'wan-2.7', task.params_hash.fetch('model')
+    assert_equal [41], task.params_hash.fetch('input_images').map { |asset| asset.fetch('source_message_id') }
+
+    submissions = []
+    adapter = Object.new
+    adapter.define_singleton_method(:name) { 'atlas' }
+    adapter.define_singleton_method(:prompt_template) { |mode| ImageGen::PromptTemplates.for(mode) }
+    adapter.define_singleton_method(:synchronous?) { false }
+    adapter.define_singleton_method(:submit) { |**payload| submissions << payload; 'fake-wan-job' }
+    handler = ImageGenTaskHandler.new
+    final_prompt = 'Сохрани сцену с лисой, жонглирующей двумя зелёными кубиками.'
+    compose = ->(_task, _params, template, assets) do
+      assert_includes template, previous
+      assert_includes template, request
+      refute_includes template, caption
+      assert_equal [image.fetch(:data)], assets.map { |asset| asset.fetch(:data) }
+      result = { use_previous_brief: true, prompt: final_prompt }.to_json
+      @original_gpt_master::CallOutcome.new(status: :ok, text: result)
+    end
+    ImageGen.stub(:adapter_for, adapter) do
+      handler.stub(:compose_image_prompt, compose) { assert_equal :pending, handler.call(task, nil) }
+    end
+    assert_equal model_id, submissions.sole.fetch(:model)
+    assert_equal "#{request}\n#{final_prompt}", submissions.sole.fetch(:prompt)
+    assert task.reload.params_hash.dig('composer', 'prior_brief_adopted')
+  end
+
+  def test_prior_image_brief_requires_a_receipt_in_the_replied_topic
+    prior = 'Сова держит фонарь.'
+    Message.create!(chat_id: 100, message_thread_id: 7, message_id: 40, role: 'user',
+                    user_uid: @user.uid, body: prior)
+    Message.create!(chat_id: 100, message_thread_id: 7, message_id: 41, role: 'bot',
+                    attachment_photo_file_id: 'photo-41', bg_task_external_id: 'old-prediction')
+    job_params = { request: prior, origin_message_id: 40, origin_user_id: @user.uid, forum_thread_id: 7,
+                   delivery_receipt: { message_id: 41 } }
+    job = BackgroundTask.create!(chat_id: 100, task_type: 'image_generate', status: 'done',
+                                 delivery_status: 'delivered', external_id: 'old-prediction', params: job_params.to_json)
+    context = { chat_id: 100, reply_to_message_id: 41, forum_chat: true, forum_thread_id: 7,
+                user_initiated: true, user: @user }
+    assert_equal prior, ImageGen::EditSource.prior_request(context)
+    assert_nil ImageGen::EditSource.prior_request(context.merge(forum_thread_id: 8))
+    assert_nil ImageGen::EditSource.prior_request(context.merge(photo_source_message_id: 42))
+    job.update!(params: job_params.merge(delivery_receipt: { message_id: 43 }).to_json)
+    assert_nil ImageGen::EditSource.prior_request(context)
+  end
+
   def test_conflicting_or_malformed_dependency_returns_a_denial
     proposal = { name: 'generate_image', check_dependency: true }
     allow = { allow: true, source: nil, omit_flags: [] }
