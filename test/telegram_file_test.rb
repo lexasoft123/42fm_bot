@@ -60,4 +60,29 @@ class TelegramFileTest < Minitest::Test
       assert_equal png, Base64.strict_decode64(image[:data])
     end
   end
+  def test_visual_preview_validates_the_bytes_and_caps_the_download
+    api = FakeApi.new(->(_) { FileObj.new('stickers/preview') })
+    expected = "RIFF\x03\0\0\0WEBPx".b
+    [
+      [expected, 'image/webp'],
+      ['not an image', nil],
+      [expected + ('x' * TelegramFile::MAX_PREVIEW_BYTES), nil],
+    ].each do |bytes, mime|
+      streamed = lambda do |_url, stream_body:, no_follow:, **, &consume|
+        assert stream_body
+        assert no_follow
+        bytes.bytes.each_slice(200_000) { |slice| consume.call(slice.pack('C*')) }
+        Struct.new(:code).new(200)
+      end
+      HTTParty.stub(:get, streamed) do
+        preview = TelegramFile.download_visual_preview(api, 'visual-file', chat_id: 100)
+        if mime
+          assert_equal mime, preview[:media_type]
+          assert_equal bytes, Base64.strict_decode64(preview[:data])
+        else
+          assert_nil preview
+        end
+      end
+    end
+  end
 end

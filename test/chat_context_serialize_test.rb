@@ -1,6 +1,8 @@
 require_relative 'test_helper'
 LOGGER ||= Logger.new(IO::NULL) unless defined?(LOGGER)
+require 'telegram/bot'
 require_relative '../lib/chat_context'
+require_relative '../lib/bot_dispatcher'
 
 # ChatContext.serialize_msg shapes the per-message JSON the agent sees in
 # the {CONTEXT} placeholder. The `audio: true` flag tells the agent that
@@ -174,5 +176,108 @@ class ChatContextSerializeTest < BotTest
     h = ChatContext.serialize_msg(make(attachment_file_id: 'AAA'))
     assert_equal true, h[:audio]
     refute h.key?(:audio_meta), 'audio_meta should be omitted when nothing to surface'
+  end
+end
+
+class ChatContextReactionsTest < BotTest
+  CHAT = -901
+  OTHER_CHAT = -902
+  DATE = 1_798_000_000
+  AUTHOR = { id: 7001, first_name: 'Лена', username: 'lena', is_bot: false }.freeze
+  SETTINGS = { 'context_messages_size' => 10 }.freeze
+
+  def setup
+    super
+    Chat.create!(chat_id: CHAT, title: 'Main', chat_type: 'supergroup', authorized: true)
+    @message = Message.create!(chat_id: CHAT, message_id: 17, message_thread_id: 30, role: 'bot', body: 'Ответ')
+    Settings.define_singleton_method(:chat_gpt) { SETTINGS } unless Settings.respond_to?(:chat_gpt)
+  end
+
+  def event(id: 17, chat_id: CHAT, old: [], new: [], user: AUTHOR, actor_chat: nil, date: DATE)
+    Telegram::Bot::Types::MessageReactionUpdated.new({
+      chat: { id: chat_id, type: 'supergroup' }, message_id: id, date: date,
+      user: user, actor_chat: actor_chat, old_reaction: old, new_reaction: new
+    }.compact)
+  end
+
+  def dispatch_reaction(event, update_id)
+    bot = Struct.new(:options).new({ offset: update_id + 1 })
+    BotDispatcher.dispatch(bot, event)
+  end
+
+  def context(chat_id = CHAT, thread_id: 30, include_reactions: true)
+    reader = Object.new.extend(ChatContext)
+    Settings.stub(:chat_gpt, SETTINGS) do
+      JSON.parse(reader.get_chat_context(chat_id, thread_id: thread_id, forum_chat: true, include_reactions: include_reactions))
+    end
+  end
+
+  def emoji(value)
+    { type: 'emoji', emoji: value }
+  end
+
+  def test_swap_removal_and_same_second_replay
+    added = event(new: [emoji('👍')])
+    swapped = event(old: [emoji('👍')], new: [emoji('❤️')])
+
+    dispatch_reaction(added, 100)
+    assert_equal 1, @message.reload.reactions_count
+    dispatch_reaction(swapped, 101)
+    assert_equal 1, @message.reload.reactions_count
+    dispatch_reaction(added, 100)
+
+    assert_equal [
+      { 'who' => { 'username' => 'lena', 'first_name' => 'Лена' },
+        'types' => [{ 'type' => 'emoji', 'emoji' => '❤️' }] }
+    ], context.first.fetch('reactions')
+
+    dispatch_reaction(event(old: [emoji('❤️')]), 102)
+    dispatch_reaction(swapped, 101)
+    dispatch_reaction(event(new: [emoji('🔥')], date: DATE - 1), 200)
+    refute context.first.key?('reactions')
+    assert_equal 1, MessageReaction.where(message_id: @message.id).count
+  end
+
+  def test_reactions_follow_the_target_chat_topic_and_actor
+    Chat.create!(chat_id: OTHER_CHAT, title: 'Other', chat_type: 'supergroup', authorized: true)
+    Message.create!(chat_id: CHAT, message_id: 18, message_thread_id: 40, role: 'user', body: 'Elsewhere')
+    other_message = Message.create!(chat_id: OTHER_CHAT, message_id: 17, message_thread_id: 30, role: 'user', body: 'Other chat')
+
+    BotDispatcher.handle_reaction(event(user: nil, actor_chat: { id: -2001, type: 'channel', title: 'Студия' },
+                                        new: [{ type: 'custom_emoji', custom_emoji_id: '9912345' }]))
+    BotDispatcher.handle_reaction(event(new: [emoji('👍')]))
+    BotDispatcher.handle_reaction(event(id: 18, new: [emoji('👎')]))
+    BotDispatcher.handle_reaction(event(chat_id: OTHER_CHAT, new: [{ type: 'paid' }]))
+    BotDispatcher.handle_reaction(event(user: nil, new: [emoji('🔥')]))
+
+    reactions = context.first.fetch('reactions')
+    assert_equal 2, reactions.size
+    assert_includes reactions, { 'who' => { 'chat_title' => 'Студия' }, 'types' => [{ 'type' => 'custom_emoji' }] }
+    refute_includes reactions.to_json, '9912345'
+    assert_equal '👎', context(thread_id: 40).first.dig('reactions', 0, 'types', 0, 'emoji')
+    assert_equal 'paid', context(OTHER_CHAT).first.dig('reactions', 0, 'types', 0, 'type')
+    refute context(include_reactions: false).first.key?('reactions')
+
+    Chat.find_by!(chat_id: OTHER_CHAT).update!(authorized: false)
+    BotDispatcher.handle_reaction(event(chat_id: OTHER_CHAT, new: [emoji('👍')]))
+    refute context(OTHER_CHAT).first.key?('reactions')
+    saved = MessageReaction.find_by!(actor_key: 'user:7001', message_id: other_message.id)
+    assert_equal [{ 'type' => 'paid' }], saved.reaction_types
+  end
+
+  def test_caps_context_and_deletes_state_when_the_message_is_deleted
+    count = MessageReaction::MAX_CONTEXT_ACTORS
+    (count + 1).times do |index|
+      user = { id: index + 10, first_name: "User #{index}", is_bot: false }
+      dispatch_reaction(event(user: user, new: [emoji('👍')]), index + 100)
+    end
+
+    reactions = context.first.fetch('reactions')
+    assert_equal count, reactions.size
+    assert_equal "User #{count}", reactions.first.dig('who', 'first_name')
+    assert_equal 'User 1', reactions.last.dig('who', 'first_name')
+
+    @message.delete
+    refute MessageReaction.where(message_id: @message.id).exists?
   end
 end

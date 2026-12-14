@@ -35,6 +35,8 @@ TEST_FILES := \
 	test/cover_art_tool_test.rb \
 	test/admin_menu_test.rb \
 	test/bot_dispatcher_test.rb \
+	test/telegram_interaction_routing_test.rb \
+	test/telegram_turn_commands_test.rb \
 	test/rate_limiter_test.rb \
 	test/model_provider_client_test.rb \
 	test/image_prompt_templates_test.rb \

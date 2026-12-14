@@ -26,7 +26,8 @@ module Commands
       # supergroups. Only a confirmed forum chat turns it into a topic scope.
       forum_chat = AudioAttachment.forum?(message)
       thread_id = message.message_thread_id if forum_chat
-      super(chat_id, thread_id: thread_id, forum_chat: forum_chat, through_message_id: message.message_id)
+      super(chat_id, thread_id: thread_id, forum_chat: forum_chat, through_message_id: message.message_id,
+            include_reactions: true)
     end
 
     def get_relevant_knowledge(query)

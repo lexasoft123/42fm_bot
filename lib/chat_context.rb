@@ -9,7 +9,7 @@ module ChatContext
                 'messages.attachment_photo_file_id, ' \
                 'users.uid, users.name, users.first_name, users.last_name'.freeze
 
-  def get_chat_context(chat_id, thread_id: nil, forum_chat: false, through_message_id: nil)
+  def get_chat_context(chat_id, thread_id: nil, forum_chat: false, through_message_id: nil, include_reactions: false)
     scope = Message.left_outer_joins(:user).select(ChatContext::SELECT_COLS).where(chat_id: chat_id)
     # Callers pass thread_id only after confirming that the live Telegram chat
     # is a forum. A nil value preserves the full-chat behavior needed by normal
@@ -36,7 +36,13 @@ module ChatContext
 
     backfill = missing.empty? ? [] : scope.where(message_id: missing).to_a
 
-    (backfill + rows).map { |r| ChatContext.serialize_msg(r) }.to_json
+    messages = backfill + rows
+    reactions = include_reactions ? MessageReaction.for_context(chat_id, messages) : {}
+    messages.map do |row|
+      serialized = ChatContext.serialize_msg(row)
+      serialized[:reactions] = reactions[row.id].map(&:context_entry) if reactions.key?(row.id)
+      serialized
+    end.to_json
   rescue => e
     LOGGER.warn "[chat=#{chat_id}] #{self.class.name}#get_chat_context: #{e.message}"
     ''
