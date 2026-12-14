@@ -1,3 +1,5 @@
+require_relative '../lib/rate_limiter'
+
 class Chat < ActiveRecord::Base
   self.primary_key = :chat_id
 
@@ -56,8 +58,8 @@ class Chat < ActiveRecord::Base
   # Bulk-populate Chat rows from Settings.auth.chats. Called at bot startup so
   # Chat.all is sensible even for chats that haven't sent a message yet.
   #
-  # title/audio/rate_limits get overwritten from config (settings is the source
-  # of truth for those). `authorized` is only set on first creation — so a
+  # Config sets title/audio and overrides the rate-limit buckets it names.
+  # `authorized` is only set on first creation — so a
   # runtime deauthorization (UPDATE chats SET authorized=0 WHERE chat_id=...)
   # survives restarts even though settings.yml still lists the chat. Doesn't
   # touch last_seen_at; only touch_seen advances that.
@@ -69,7 +71,11 @@ class Chat < ActiveRecord::Base
         chat.authorized  = true if chat.new_record?
         chat.title       = c['name'] if c['name'] && !unknown_title?(c['name'])
         chat.audio       = !!c['audio']
-        chat.rate_limits = c['rate_limits'].to_json if c['rate_limits']
+        if (configured_limits = c['rate_limits'])
+          saved_limits = RateLimiter.parse_rate_limits(chat.rate_limits)
+          saved_limits = {} unless saved_limits.is_a?(Hash)
+          chat.rate_limits = saved_limits.merge(configured_limits).to_json
+        end
         chat.first_seen_at ||= Time.now
         chat.save!
       end

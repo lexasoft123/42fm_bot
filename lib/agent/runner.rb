@@ -20,7 +20,7 @@ require_relative 'song_revision'
 module Agent
   class Runner
     OPTIONAL_REVIEW_SECONDS = 3
-    IMAGE_AUTHORIZATION_SECONDS = 12
+    MEDIA_AUTHORIZATION_SECONDS = { 'generate_image' => 12, 'view_image' => 12, 'generate_video' => 20 }.freeze
     PUBLIC_TEXT_AUTHORIZATION_SECONDS = 12
     STATISTIC_SOURCE_SECONDS = 5
     STATISTIC_SOURCE_LIMIT = 3
@@ -1657,7 +1657,7 @@ module Agent
         end
         @route_rejected = true
         if decision.denial_reason == :timeout
-          if %w[generate_image view_image].include?(name)
+          if MEDIA_AUTHORIZATION_SECONDS.key?(name)
             @timed_out_tools << name
           else
             @timed_out_proposal = [name, input]
@@ -2578,12 +2578,12 @@ module Agent
       decision = @tool_decisions[cache_key] ||= begin
         # A schema repair shares the authorization deadline with the first call.
         seconds = proposal[:check_dependency] || (name == 'google_search' && args['media_type'] == 'text') || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
-        image_tool = %w[generate_image view_image].include?(name)
+        media_seconds = MEDIA_AUTHORIZATION_SECONDS[name]
         public_text_read = !proposal[:public_query_required] &&
           (name == 'fetch_page' || (name == 'google_search' && args['media_type'] == 'text'))
-        seconds = IMAGE_AUTHORIZATION_SECONDS if image_tool
+        seconds = media_seconds if media_seconds
         seconds = PUBLIC_TEXT_AUTHORIZATION_SECONDS if public_text_read
-        options = image_tool || public_text_read ? { extended_thinking: false } : {}
+        options = media_seconds || public_text_read ? { extended_thinking: false } : {}
         Timeout.timeout(seconds) do
           ToolAuthorization.decide(context, @text, proposal) do |payload|
             interrupt_for_correction!

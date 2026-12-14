@@ -541,6 +541,29 @@ class AdminMenuTextInputHandlerTest < BotTest
     refute AdminMenu::Session.awaiting_input?(ME), 'should clear awaiting_input after success'
   end
 
+  def test_video_limit_is_editable_in_the_menu_and_survives_config_sync
+    seed = { 'image' => { 'max' => 2, 'window_minutes' => 5 } }
+    Settings.auth['chats'] = [{ 'id' => CHAT, 'rate_limits' => seed }]
+    Chat.sync_from_config!
+
+    AdminMenu::CallbackHandler.handle(@bot, make_query(uid: ME, data: "adm:chat_limits:#{CHAT}"))
+    keyboard = @bot.api.calls.reverse.find { |name, _| name == :editMessageText }[1][:reply_markup]
+    button = keyboard.inline_keyboard.flatten.find { |item| item.callback_data.end_with?(':video') }
+    assert_equal 'video: max=1, окно=20мин', button.text
+
+    AdminMenu::CallbackHandler.handle(@bot, make_query(uid: ME, data: button.callback_data))
+    assert AdminMenu::TextInputHandler.handle(@bot, fake_msg('2,5'), @user)
+    Chat.sync_from_config!
+
+    assert_equal({ 'max' => 2, 'window_minutes' => 5 }, RateLimiter.limit_for(CHAT, 'video'))
+    assert_equal seed['image'], RateLimiter.limit_for(CHAT, 'image')
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'video_generate', created_at: 6.minutes.ago)
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'video_generate', created_at: 1.minute.ago)
+    refute RateLimiter.exceeded?(CHAT, 'video')
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'video_generate')
+    assert RateLimiter.exceeded?(CHAT, 'video')
+  end
+
   def test_bad_inputs
     %w[abc 5 5,abc 0,30 -1,5 5,0 1.5,30 5,30,extra].each do |bad|
       AdminMenu::TextInputHandler.handle(@bot, fake_msg(bad), @user)

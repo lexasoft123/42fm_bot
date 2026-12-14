@@ -1,4 +1,5 @@
 require 'set'
+require_relative '../rate_limiter'
 
 module AdminMenu
   module Views
@@ -74,14 +75,12 @@ module AdminMenu
       chat = Chat.find_by(chat_id: chat_id)
       return { text: "Чат #{chat_id} не найден", reply_markup: inline([[btn('⬅️ Назад', 'adm:chats:0')]]) } unless chat
 
-      current = (JSON.parse(chat.rate_limits.to_s) rescue {}) || {}
-      buckets = %w[image suno]
-      rows = buckets.map { |b|
-        v = current[b] || Settings.auth.dig('rate_limits', b) || {}
-        max = v['max'] || '?'
-        win = v['window_minutes'] || '?'
-        [btn("#{b}: max=#{max}, окно=#{win}мин", "adm:chat_limit_edit:#{chat_id}:#{b}")]
-      }
+      rows = RateLimiter::TASK_TYPES.each_key.map do |bucket|
+        limit = RateLimiter.limit_for(chat_id, bucket)
+        max = limit['max'] || '?'
+        win = limit['window_minutes'] || '?'
+        [btn("#{bucket}: max=#{max}, окно=#{win}мин", "adm:chat_limit_edit:#{chat_id}:#{bucket}")]
+      end
       rows << [btn('⬅️ Назад', "adm:chat:#{chat_id}")]
 
       text = "Лимиты для «#{display_title(chat)}»\n\nНажми бакет, чтобы изменить."

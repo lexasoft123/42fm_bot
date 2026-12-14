@@ -2755,6 +2755,36 @@ class RunnerTest < BotTest
     end
   end
 
+  def test_video_authorization_disables_thinking_and_does_not_repeat_a_timeout
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    checks = []
+    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; raise Timeout::Error }
+    first = { 'mode' => 'image', 'source_message_ids' => [41], 'prompt' => 'Animate the photo.' }
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('generate_video', first),
+      anthropic_tool_call('generate_video', first.merge('prompt' => 'Bring the still image to life.'))
+    )
+    constructor = FakeGptMaster.method(:new)
+    thinking_options = []
+    build_gpt = ->(*args, **options) {
+      thinking_options << options.fetch(:extended_thinking, true) if options[:system_prompt] == Agent::ToolAuthorization::PROMPT
+      constructor.call(*args, **options)
+    }
+    runner = build_runner(text: 'Оживи это фото', user: @user, message_id: 42, reply_to_message_id: 41,
+                          video_references: { 41 => { image_file_id: 'photo-41' } })
+
+    FakeGptMaster.stub(:new, build_gpt) do
+      assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.run
+    end
+    assert_equal 1, checks.size
+    assert_equal [false], thinking_options
+    assert_empty BackgroundTask.where(task_type: 'video_generate')
+    assert_equal 'authorization_timeout', runner.last_turn_metrics[:status]
+  end
+
   def test_incomplete_video_model_verdict_is_repaired_before_the_job_is_queued
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
