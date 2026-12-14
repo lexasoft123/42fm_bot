@@ -3,6 +3,7 @@ require 'json'
 require 'tempfile'
 require 'concurrent-ruby'
 require_relative 'telegram_rich_client'
+require_relative '../models/telegram_job_status'
 
 # A replacement and its preview are two confirmed Telegram deliveries. Keep
 # their receipts on the database volume until both history rows commit.
@@ -70,6 +71,30 @@ module TelegramReplyReceipts
     write(job_status_path(task_id), [attrs.merge(job_status: { task_id: task_id, version: version })])
   end
 
+  def pending_preview(chat, origin)
+    JSON.parse(File.read(preview_path(chat, origin))).first
+  rescue Errno::ENOENT, JSON::ParserError
+    nil
+  end
+
+  def message_id(response)
+    return response.message_id if response.respond_to?(:message_id)
+
+    response.dig('result', 'message_id') || response['message_id'] if response.is_a?(Hash)
+  end
+
+  def record_shared_status(id, attrs, closed)
+    write(shared_status_path(id), [attrs.merge(shared_status: { id: id, closed: closed })])
+  end
+
+  def shared_status_pending?(id)
+    File.file?(shared_status_path(id))
+  end
+
+  def shared_status_path(id)
+    File.join(directory, "shared-job-#{Integer(id)}.json")
+  end
+
   def job_status_pending?(task_id)
     File.file?(job_status_path(task_id))
   end
@@ -110,9 +135,16 @@ module TelegramReplyReceipts
         Message.transaction do
           rows.each do |attrs|
             status = attrs.delete('job_status')
+            shared = attrs.delete('shared_status')
             replace_body = attrs.delete('replace_body')
             message = Message.find_or_create_by!(attrs.slice('chat_id', 'message_id')) { |row| row.assign_attributes(attrs) }
             message.update!(body: attrs.fetch('body')) if replace_body && message.body != attrs.fetch('body')
+            if shared
+              status_id = shared.fetch('id')
+              closed = shared.fetch('closed') && !BackgroundTask.pending.where(telegram_job_status_id: status_id).exists?
+              TelegramJobStatus.where(id: status_id, chat_id: attrs.fetch('chat_id'), message_id: -1)
+                               .update_all(message_id: attrs.fetch('message_id'), closed: closed)
+            end
             if status
               BackgroundTask.where(id: status.fetch('task_id'), chat_id: attrs.fetch('chat_id'),
                                    task_type: 'image_generate', telegram_status_message_id: -1)

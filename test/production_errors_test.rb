@@ -1131,6 +1131,70 @@ class GptHelpersWrapperTest < BotTest
     assert_equal 1, Message.where(chat_id: 100, role: 'bot').count
   end
 
+  def test_live_status_survives_two_jobs_when_one_worker_finishes_before_handoff
+    events = []
+    rich = Object.new
+    rich.define_singleton_method(:send_preview) do |**payload|
+      events << [:preview, payload[:text]]
+      { 'message_id' => 490 }
+    end
+    rich.define_singleton_method(:edit_preview) do |**payload|
+      events << [:edit, payload[:message_id], payload[:text]]
+      true
+    end
+    rich.define_singleton_method(:close) { }
+    api = Object.new
+    api.define_singleton_method(:sendMessage) { |**payload| events << [:unexpected_send, payload] }
+    api.define_singleton_method(:deleteMessage) { |**payload| events << [:unexpected_delete, payload] }
+    responder = deliver_responder(api: api, thread_id: 99)
+    progress = TelegramReplyProgress.new(api: api, chat_id: 100, message_id: 7, thread_id: 99)
+    jobs = []
+    status = nil
+    done = Class.new do
+      def call(task, _api)
+        task.mark_done!({}, delivery_status: 'delivered')
+        :done
+      end
+    end
+
+    dispatch = lambda do |_|
+      progress.track do
+        assert progress.live_reply.flush(drafts: false, rich: true, thinking: true, status: 'Думаю…\n✓ Проверил запрос')
+        status = TelegramJobStatus.prepare(100, 7, 99)
+        context = { chat_id: 100, user_initiated: true, message_id: 7, telegram_job_status: -> { status } }
+        jobs = %w[image_generate suno_generate].map do |kind|
+          BackgroundTask.enqueue_agent_media!(context, task_type: kind, max_attempts: 60, params: {})
+        end
+        TaskRunner.stub(:handler_for, done) { TaskRunner.new(api).process_one(jobs.first.id) }
+        assert_equal [:preview], events.map(&:first)
+        CommandResult.text('', reply_to_message_id: 7, reply_progress: progress)
+      end
+    end
+
+    Dir.mktmpdir do |dir|
+      TelegramReplyReceipts.stub(:directory, dir) do
+        TelegramRichClient.stub(:new, rich) do
+          responder.stub(:dispatch, dispatch) { responder.respond }
+          progress.live_reply.abandon
+          assert_equal [:preview, :edit], events.map(&:first)
+          assert_equal 490, events.last[1]
+          assert_includes events.last[2], '✓ Проверил запрос'
+          assert_includes events.last[2], "Картинка ##{jobs.first.id} · доставлено"
+          assert_includes events.last[2], "Песня ##{jobs.last.id} · в очереди"
+
+          TaskRunner.stub(:handler_for, done) { TaskRunner.new(api).process_one(jobs.last.id) }
+          TelegramReplyReceipts.flush_pending
+        end
+      end
+    end
+
+    assert_equal [:preview, :edit, :edit, :edit], events.map(&:first)
+    assert_equal [490, 490, 490], events.drop(1).map { |event| event[1] }
+    assert_includes events.last[2], "Песня ##{jobs.last.id} · доставлено"
+    assert status.reload.closed?
+    assert_equal [[490, 99, events.last[2]]], Message.where(chat_id: 100, role: 'bot').pluck(:message_id, :message_thread_id, :body)
+  end
+
   # Text replies thread the originating message_thread_id into both the
   # Telegram send and the persisted row (forum-topic correctness).
   def test_deliver_text_propagates_thread_id

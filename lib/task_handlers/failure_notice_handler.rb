@@ -11,7 +11,7 @@ class FailureNoticeHandler
     receipt = p['delivery_receipt']
 
     if task.parent_task_id && !receipt
-      case ImageJobStatus.sync_failure_notice(task, api)
+      case TelegramJobStatus.sync_failure_notice(task, api)
       when :synced
         task.mark_done!({ replied: false, user_notified: true }, delivery_status: 'delivered')
         return :done

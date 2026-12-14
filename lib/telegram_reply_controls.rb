@@ -192,7 +192,7 @@ module TelegramReplyControls
   end
 
   def topic(message)
-    message.message_thread_id if message.chat.type == 'private' || AudioAttachment.forum?(message)
+    message.message_thread_id if message.chat&.type == 'private' || AudioAttachment.forum?(message)
   end
 
   def scope(message)
@@ -213,6 +213,9 @@ module TelegramReplyControls
     scheduler.drain(seconds).each do |turn|
       chat, thread = scope(turn.source)
       origin = turn.source.message_id
+      job_status = TelegramJobStatus.for_request(chat, origin)
+      next if job_status&.jobs&.exists?
+
       text = 'Бот перезапустился. Если ответ ещё нужен, повтори запрос.'
       if (id = turn.preview_id)
         attrs = { chat_id: chat, message_id: id, message_thread_id: thread, reply_to_message_id: origin,

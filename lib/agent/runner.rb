@@ -79,7 +79,7 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, visual_preview: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil, video_references: {})
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, visual_preview: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil, video_references: {}, telegram_job_status: nil)
       @progress = progress if user_initiated
       @text       = text
       @context    = context
@@ -196,6 +196,9 @@ module Agent
                      photo_source_present: @photo_source_present,
                      photo_source_message_id: photo_source_message_id,
                      can_view_image: can_view_image? }
+      if telegram_job_status && user_initiated && message_id.to_i.positive?
+        @tool_ctx[:telegram_job_status] = -> { prepare_telegram_job_status(telegram_job_status[:thread_id]) }
+      end
     end
 
     def pick_setting
@@ -220,6 +223,32 @@ module Agent
     end
 
     attr_reader :last_turn_metrics, :deferred_recall_receipt
+
+    def telegram_answer(reply)
+      return reply unless @shared_job_status
+
+      jobs = @shared_job_status.jobs.pluck(:id)
+      return reply if jobs.empty?
+      return '' if reply.to_s.strip.casecmp?('(skip)')
+
+      receipts = @trusted_action_payloads.keys.filter_map do |json|
+        action = JSON.parse(json)
+        action['message'] if action['status'] == 'queued' && jobs.include?(action['task_id'])
+      end
+      receipts += jobs.map { |id| "Задача ##{id} поставлена в очередь." }
+      answer = reply.to_s
+      receipts.uniq.each { |receipt| answer = answer.gsub(receipt, '') }
+      answer.gsub(/.+?(?:[.!?]+(?=\s|\z)|(?=\n|\z))/) do |sentence|
+        shared_receipt = sentence.match(/\A(.+)[,;]\s*(?:а|и|но)\s+([^,;]+)\z/i)
+        if shared_receipt && queued_job_acknowledgement?(shared_receipt[2], jobs)
+          shared_receipt[1].rstrip + sentence[/[.!?]+\z/].to_s
+        elsif queued_job_acknowledgement?(sentence, jobs)
+          ''
+        else
+          sentence
+        end
+      end.strip.gsub(/\n{3,}/, "\n\n")
+    end
 
     def run
       @deferred_recall_receipt = nil
@@ -955,8 +984,31 @@ module Agent
                     debug_dump: !@web_tool_seen && referenced_urls.empty?, **options)
     end
 
+    def queued_job_acknowledgement?(clause, job_ids)
+      text = clause.strip.gsub(/\A[*_`]+|[*_`]+\z/, '')
+      id = explicit_task_id(text)
+      return false if id && !job_ids.include?(id)
+
+      text.match?(/\A(?:задач|картинк|изображени|видео|трек|генераци|песн|кав[её]р|поиск|ревизи)\p{L}*(?:\s+[^,;]+)?\s+в очеред\p{L}*[.!?]*\z/i) ||
+        text.match?(/\A(?:поставил[аи]? в очередь|пришлю ответ отдельно)(?:\s*\(задача #\d+\))?[.!?]*\z/i)
+    end
+
+    def prepare_telegram_job_status(thread_id)
+      @shared_job_status ||= TelegramJobStatus.prepare(@chat_id, @message_id, thread_id).tap do
+        live = @progress.live_reply if @progress.respond_to?(:live_reply)
+        if live&.message_id
+          TelegramJobStatus.remember_preview(@chat_id, @message_id, live.message_id, live.last_status)
+        end
+      end
+    end
+
     def request_model(messages, system_prompt, tools, live_answer: false)
       interrupt_for_correction!
+      if @shared_job_status && !@job_status_nudged && @shared_job_status.jobs.exists?
+        append_user_nudge(messages, 'Ход и номера фоновых задач уже видны в статусе Telegram. ' \
+                                    'Ответь только на отдельную содержательную часть запроса. Если требуется лишь фоновая работа, верни (skip).')
+        @job_status_nudged = true
+      end
       response = if @progress.respond_to?(:during_provider_request)
         @progress.during_provider_request { call_model(messages, system_prompt, tools, live_answer: live_answer) }
       else
@@ -3493,6 +3545,7 @@ module Agent
       matched = claims.filter_map { |claim| evidence_for_claim(claim) }
       records = claims.empty? || matched.empty? ? @latest_evidence_batch : matched
       ids = records.filter_map { |record| record[:task_id] }.uniq
+      ids -= @shared_job_status.jobs.pluck(:id) if @shared_job_status
       return text if ids.empty?
       missing = ids.reject { |id| text.match?(/(?:задач[аи]?\s*#?\s*|#)#{Regexp.escape(id.to_s)}\b/i) }
       return text if missing.empty?

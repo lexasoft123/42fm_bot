@@ -40,7 +40,7 @@ module ImageJobStatus
     response = TaskDeliveryErrors.with_connection_retry do
       Timeout.timeout(TIMEOUT) { api.sendMessage(**target) }
     end
-    id = telegram_message_id(response)
+    id = TelegramReplyReceipts.message_id(response)
     if id.is_a?(Integer) && id.positive?
       TelegramReplyReceipts.record_job_status(task.id, {
         chat_id: task.chat_id, message_id: id, message_thread_id: thread_id,
@@ -144,12 +144,6 @@ module ImageJobStatus
     when 'delivering', 'persisting_delivery' then "#{prefix}: отправляю картинку."
     else "#{prefix}: готовлю картинку."
     end
-  end
-
-  def telegram_message_id(response)
-    return response.message_id if response.respond_to?(:message_id)
-
-    response.dig('result', 'message_id') || response['message_id'] if response.is_a?(Hash)
   end
 
   def release_unsent(scope, task_id)

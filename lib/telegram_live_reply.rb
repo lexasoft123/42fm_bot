@@ -12,7 +12,7 @@ class TelegramLiveReply
   GROUP_CURSOR = ' ▍'.freeze
   THINKING_TEXT = 'Думаю…'.freeze
 
-  attr_reader :message_id, :last_text, :rich_client, :delivery_error
+  attr_reader :message_id, :last_text, :last_status, :rich_client, :delivery_error
 
   def initialize(api:, target:, origin:, clock:, send_draft:, turn: nil)
     @api = api
@@ -101,6 +101,12 @@ class TelegramLiveReply
     preview_failed(e)
   end
 
+  def relinquish_message
+    @message_id = nil
+    @turn.preview_id = nil if @turn
+    close
+  end
+
   def close
     @rich_client&.close
   end
@@ -146,6 +152,7 @@ class TelegramLiveReply
       LOGGER.debug "[chat=#{@target[:chat_id]}] Telegram live reply started: #{stage}"
       TelegramReplyReceipts.record_preview(@target.fetch(:chat_id), @origin,
                                             @target.merge(message_id: id, reply_to_message_id: @origin, role: 'bot', body: text))
+      TelegramJobStatus.remember_preview(@target.fetch(:chat_id), @origin, id, status)
     end
     @last_text = snapshot
     @last_status = status

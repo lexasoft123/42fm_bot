@@ -19,7 +19,7 @@ module Commands
         task_id: task_id, chat_id: chat_id, user_id: user.uid,
         forum_thread_id: forum_thread_id
       )
-      if outcome[:status] == :cancelled && bot&.api && ImageJobStatus.sync(task_id, bot.api) == :synced
+      if outcome[:status] == :cancelled && bot&.api && TelegramJobStatus.sync_task(task_id, bot.api) == :synced
         return CommandResult.none
       end
 

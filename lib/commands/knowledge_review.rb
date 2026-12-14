@@ -13,11 +13,12 @@ module Commands
       if BackgroundTask.where(task_type: 'knowledge_review', chat_id: chat_id, status: 'pending').exists?
         return CommandResult.text('Ревизия уже в очереди.')
       end
+      status = TelegramJobStatus.prepare(chat_id, message.message_id, message.message_thread_id)
       BackgroundTask.create!(
-        task_type: 'knowledge_review', chat_id: chat_id,
+        task_type: 'knowledge_review', chat_id: chat_id, telegram_job_status_id: status.id,
         params: { 'notify' => true }.to_json
       )
-      CommandResult.text('Поставил ревизию базы знаний в очередь.')
+      CommandResult.none
     end
   end
 end

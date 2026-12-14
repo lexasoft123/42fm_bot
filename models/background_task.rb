@@ -1,3 +1,5 @@
+require_relative 'telegram_job_status'
+
 class BackgroundTask < ActiveRecord::Base
   # A terminal task result is known, but its parent failure + notification
   # record could not be committed atomically. TaskRunner must retry this state
@@ -18,7 +20,9 @@ class BackgroundTask < ActiveRecord::Base
       params = params.merge(origin_message_id: origin)
     end
     attributes = { task_type: task_type, max_attempts: max_attempts, params: params.to_json }
-    if task_type == 'image_generate' && params[:origin_message_id]
+    if context[:telegram_job_status] && params[:origin_message_id]
+      attributes[:telegram_job_status_id] = context[:telegram_job_status].call.id
+    elsif task_type == 'image_generate' && params[:origin_message_id]
       attributes[:telegram_status_message_id] = 0
     end
     keys = { song_request_key: song_request_key, image_reference_key: image_reference_key, video_request_key: video_request_key }.compact

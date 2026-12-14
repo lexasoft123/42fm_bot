@@ -73,7 +73,7 @@ class TelegramReplyProgress
                                         send_draft: method(:show_live_draft), turn: turn)
   end
 
-  attr_reader :live_reply
+  attr_reader :live_reply, :job_status_handed_off
 
   def track
     checkpoint!
@@ -92,7 +92,12 @@ class TelegramReplyProgress
     # Finish any generation status update before the answer draft starts.
     @progress_lock.synchronize { @finished = true }
     @pinned_activity&.finish
-    if @turn&.interrupted?
+    status = TelegramJobStatus.for_request(@target[:chat_id], @message_id)
+    if status&.handoff(@api, live: @live_reply, thread_id: @target[:message_thread_id],
+                       activity: @live_reply.last_status.presence || @activity.status.text)
+      @job_status_handed_off = true
+      @live_reply.relinquish_message
+    elsif @turn&.interrupted?
       @live_reply.close
     elsif !completed
       @live_reply.abandon

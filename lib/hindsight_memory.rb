@@ -107,7 +107,8 @@ module HindsightMemory
     return 'По этому сообщению поиск уже завершён.' if task && task.status != 'pending'
     unless task
       return 'В очереди уже есть запросы к памяти. Попробуй позже.' if scope.pending.limit(3).count >= 3
-      task = scope.create!(max_attempts: 24, delivery_status: 'pending', params: {
+      job_status = ctx[:telegram_job_status]&.call
+      task = scope.create!(max_attempts: 24, delivery_status: 'pending', telegram_job_status_id: job_status&.id, params: {
         mode: mode, origin: origin, question: question, ticket: SecureRandom.hex(16),
         context_refs: mode == 'recall' ? context_refs(ctx[:image_prompt_knowledge], ctx[:chat_id]) : [],
         recall_subject: (ctx[:recall_subject].presence if mode == 'recall' && !author_lookup),

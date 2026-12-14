@@ -114,9 +114,10 @@ module Commands
           message_id: message.message_id,
           video_references: video_references(photo_message, file_id, forum_chat: forum_chat),
           forum_thread_id: thread_id, forum_chat: forum_chat,
-          private_chat: message.chat&.type == 'private', progress: progress
+          private_chat: message.chat&.type == 'private', progress: progress, telegram_job_status: { thread_id: TelegramReplyControls.topic(message) }
         )
         reply = runner.run
+        reply = runner.telegram_answer(reply) if runner.respond_to?(:telegram_answer)
         return CommandResult.none if runner.deferred_recall_receipt && reply == runner.deferred_recall_receipt
 
         CommandResult.text(reply, reply_to_message_id: message.message_id, reply_progress: progress)

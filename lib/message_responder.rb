@@ -134,6 +134,14 @@ class MessageResponder
   def deliver_response(result, ordered: false)
     return unless result
 
+    progress = result.meta[:reply_progress]
+    status = TelegramJobStatus.for_request(@chat_id, message.message_id)
+    if progress.try(:job_status_handed_off) || status&.handoff(@bot.api, thread_id: TelegramReplyControls.topic(message))
+      return if result.payload.to_s.strip.empty? || result.type == :none
+
+      result = CommandResult.new(type: result.type, payload: result.payload, meta: result.meta.except(:reply_progress))
+    end
+
     if @matched_command == Commands::GptChat && result&.type == :text
       jobs = BackgroundTask.agent_media_for_message(@chat_id, message.message_id)
                             .where(task_type: 'image_generate').where.not(telegram_status_message_id: nil)
@@ -210,6 +218,9 @@ class MessageResponder
   def acknowledge_replayed_media
     return false unless message.message_id.is_a?(Integer) && message.message_id.positive?
 
+    shared = TelegramJobStatus.for_request(@chat_id, message.message_id)
+    return true if shared&.handoff(@bot.api)
+
     since = Time.at(message.date.to_i) - 60
     tasks = BackgroundTask.agent_media_for_message(@chat_id, message.message_id)
                           .where('created_at >= ?', since).to_a
@@ -271,7 +282,7 @@ class MessageResponder
       return deliver_response(result)
     end
 
-    deliver(pending_audio_command&.execute)
+    deliver_response(pending_audio_command&.execute)
   end
 
   def pending_audio_command

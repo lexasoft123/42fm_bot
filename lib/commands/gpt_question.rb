@@ -13,13 +13,16 @@ module Commands
     def execute
       text = cmd.match(PATTERN)[:text]
       with_reply_progress(forum_chat: AudioAttachment.forum?(message)) do |progress|
-        reply = Agent::Runner.new(
+        runner = Agent::Runner.new(
           text: text, context: get_chat_context,
           knowledge: get_relevant_knowledge(text),
           radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,
-          message_id: message.message_id, progress: progress
-        ).run
-        CommandResult.text("@#{user.name} #{reply}", reply_progress: progress)
+          message_id: message.message_id, forum_thread_id: (message.message_thread_id if AudioAttachment.forum?(message)),
+          progress: progress, telegram_job_status: { thread_id: TelegramReplyControls.topic(message) }
+        )
+        reply = runner.run
+        reply = runner.telegram_answer(reply) if runner.respond_to?(:telegram_answer)
+        CommandResult.text(reply.present? ? "@#{user.name} #{reply}" : '', reply_progress: progress)
       end
     end
   end

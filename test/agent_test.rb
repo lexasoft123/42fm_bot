@@ -3167,6 +3167,26 @@ class RunnerTest < BotTest
     assert_equal 1, read_calls
   end
 
+  def test_shared_telegram_status_consumes_committed_queue_receipts_without_erasing_answer_text
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(_args, ctx) {
+      task = BackgroundTask.enqueue_agent_media!(ctx, task_type: 'image_generate', max_attempts: 6, params: {})
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: task.id,
+                               task_type: task.task_type, phase: :queued, user_text: 'Поставил в очередь.')
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'кошка' }),
+                          anthropic_text('Поставил в очередь. Кошки видят лучше человека при слабом свете.'))
+    runner = build_runner(text: 'Нарисуй кошку и расскажи, как она видит в темноте', user: @user,
+                          message_id: 471, telegram_job_status: {})
+
+    assert_equal 'Кошки видят лучше человека при слабом свете.', runner.telegram_answer(runner.run)
+    status = TelegramJobStatus.for_request(100, 471)
+    job = status.jobs.sole
+    assert_nil job.telegram_status_message_id
+    assert_equal '', runner.telegram_answer("Задача ##{job.id} поставлена в очередь.")
+    assert_equal 'По Ubuntu: загляни в sources.list.',
+                 runner.telegram_answer('По Ubuntu: загляни в sources.list, а картинка в очереди.')
+  end
+
   def test_generic_image_generation_preserves_a_requested_written_answer
     Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) {
       Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 5813,

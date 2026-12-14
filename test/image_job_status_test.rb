@@ -1,4 +1,5 @@
 require_relative 'test_helper'
+require_relative '../lib/settings'
 require 'ostruct'
 require 'telegram/bot'
 require 'tmpdir'
@@ -106,6 +107,92 @@ class ImageJobStatusTest < BotTest
 
     assert_equal [:send, :edit], @requests.map(&:first)
     assert_equal 'done/completed/delivered', @job.reload.telegram_status_version
+  end
+
+  def test_shared_status_recovers_the_original_preview_after_restart
+    status = TelegramJobStatus.prepare(-1001, 31, 8)
+    @job.update!(telegram_job_status_id: status.id, telegram_status_message_id: nil)
+    @job.mark_done!({}, delivery_status: 'delivered')
+    edits = []
+    client = Object.new
+    client.define_singleton_method(:edit_preview) { |**params| edits << params; true }
+    client.define_singleton_method(:close) { }
+
+    with_receipts do
+      TelegramReplyReceipts.record_preview(-1001, 31, chat_id: -1001, message_id: 500,
+        message_thread_id: 8, reply_to_message_id: 31, role: 'bot', body: 'Проверяю запрос')
+      TelegramJobStatus.recover_open
+      settings = Settings.instance_variable_get(:@_settings)
+      Settings.instance_variable_set(:@_settings, OpenStruct.new(telegram: { 'token' => 'TEST' }))
+      begin
+        TelegramRichClient.stub(:new, client) { assert_equal :synced, TelegramJobStatus.sync(status.id, @api) }
+      ensure
+        Settings.instance_variable_set(:@_settings, settings)
+      end
+      TelegramReplyReceipts.flush_pending
+    end
+
+    assert_empty @requests
+    assert_equal [500], edits.map { |edit| edit[:message_id] }
+    assert_includes edits.first[:text], 'Проверяю запрос'
+    assert_equal edits.first[:text], Message.find_by!(chat_id: -1001, message_id: 500).body
+  end
+
+  def test_shared_status_without_a_published_preview_sends_only_one_message
+    status = TelegramJobStatus.prepare(-1001, 31, nil)
+    @job.update!(telegram_job_status_id: status.id, telegram_status_message_id: nil)
+    with_receipts do
+      assert status.handoff(@api, activity: 'Думаю…', thread_id: 8)
+      @job.mark_done!({}, delivery_status: 'delivered')
+      assert_equal :synced, TelegramJobStatus.sync(status.id, @api)
+      TelegramJobStatus.sync_pending(@api)
+    end
+
+    assert_equal [:send, :edit], @requests.map(&:first)
+    assert_equal 8, @requests.first.last[:message_thread_id]
+    assert_equal 501, @requests.last.last[:message_id]
+    assert_includes @requests.first.last[:text], 'Думаю…'
+  end
+
+  def test_failure_notice_waits_when_the_first_status_send_has_a_pending_receipt
+    status = TelegramJobStatus.prepare(-1001, 31, 8)
+    @job.update!(telegram_job_status_id: status.id, telegram_status_message_id: nil)
+    @job.mark_failed!('failure', delivery_status: 'failed')
+    notice = BackgroundTask.create!(chat_id: -1001, task_type: 'failure_notice', parent_task_id: @job.id,
+                                    params: { text: 'Не удалось создать картинку' }.to_json)
+    with_receipts do
+      Message.stub(:transaction, ->(*) { raise ActiveRecord::StatementInvalid, 'database is locked' }) do
+        assert status.handoff(@api)
+      end
+      assert_equal(-1, status.reload.message_id)
+      assert_equal :pending, FailureNoticeHandler.new.call(notice, @api)
+      TelegramReplyReceipts.flush_pending
+      assert_equal :synced, status.sync(@api)
+      assert_equal :done, FailureNoticeHandler.new.call(notice, @api)
+    end
+    assert_equal [:send], @requests.map(&:first)
+  end
+
+  def test_retrying_status_writes_leave_room_for_later_statuses
+    failing = 5.times.map do |offset|
+      chat = -2000 - offset
+      status = TelegramJobStatus.prepare(chat, 31, nil)
+      @job.class.create!(chat_id: chat, task_type: 'image_generate', telegram_job_status_id: status.id)
+      status.update!(ready: true, message_id: 501)
+      status.id
+    end
+    ready = TelegramJobStatus.prepare(-1001, 31, 8)
+    @job.update!(telegram_job_status_id: ready.id, telegram_status_message_id: nil)
+    ready.update!(ready: true)
+    with_receipts do
+      @api.stub(:editMessageText, ->(**) { raise Timeout::Error }) do
+        TelegramJobStatus.sync_pending(@api)
+        assert_empty @requests
+        TelegramJobStatus.sync_pending(@api)
+      end
+    end
+    assert_equal 5, TelegramJobStatus.where(id: failing).where.not(retry_at: nil).count
+    assert_equal [:send], @requests.map(&:first)
   end
 
   def test_preexisting_image_jobs_keep_their_legacy_delivery

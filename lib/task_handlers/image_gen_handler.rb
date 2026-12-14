@@ -574,7 +574,11 @@ class ImageGenTaskHandler
       return :failed
     end
 
-    ImageJobStatus.sync(task.id, api) if task.telegram_status_message_id&.positive?
+    if task.telegram_job_status_id
+      TelegramJobStatus.sync(task.telegram_job_status_id, api)
+    elsif task.telegram_status_message_id&.positive?
+      ImageJobStatus.sync(task.id, api)
+    end
     send_result = send_photo(api, task.chat_id, url, caption_for(p),
                              forum_thread_id: p['forum_thread_id']) do
       next false if p['delivery_ambiguous']

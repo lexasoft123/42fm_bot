@@ -439,16 +439,20 @@ class SunoTaskHandler
     end
     return if already
 
-    ActiveRecord::Base.connection_pool.with_connection do
+    BackgroundTask.transaction do
       BackgroundTask.create!(
         task_type: 'suno_cover_art',
         chat_id: task.chat_id,
+        telegram_job_status_id: task.telegram_job_status_id,
         max_attempts: 60,
         params: { source_task_id: task.external_id,
                   source_title:   title,
                   forum_thread_id: params['forum_thread_id'],
                   user_uid:       params['user_uid'] }.to_json
       )
+      if task.telegram_job_status_id
+        TelegramJobStatus.where(id: task.telegram_job_status_id, closed: true, uneditable: false).update_all(closed: false)
+      end
     end
     LOGGER.info "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: chained suno_cover_art for #{task.external_id}"
   rescue => e

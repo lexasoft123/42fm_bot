@@ -35,7 +35,7 @@ class AgentEventHandler
     end
 
     if task.parent_task_id && !p['reply_receipt']
-      case ImageJobStatus.sync_failure_notice(task, api)
+      case TelegramJobStatus.sync_failure_notice(task, api)
       when :synced
         task.mark_done!({ event_type: event_type, replied: false, user_notified: true }, delivery_status: 'delivered')
         return :done

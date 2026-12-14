@@ -209,8 +209,12 @@ class KnowledgeReviewTest < BotTest
     cmd = Commands::KnowledgeReview.allocate
     cmd.define_singleton_method(:admin?) { true }
     cmd.define_singleton_method(:chat_id) { CHAT }
-    cmd.execute
-    assert_equal 1, BackgroundTask.where(task_type: 'knowledge_review', chat_id: CHAT).count
+    cmd.define_singleton_method(:message) { Struct.new(:message_id, :message_thread_id).new(17, 8) }
+    assert_equal :none, cmd.execute.type
+    job = BackgroundTask.find_by!(task_type: 'knowledge_review', chat_id: CHAT)
+    status = TelegramJobStatus.for_request(CHAT, 17)
+    assert_equal status.id, job.telegram_job_status_id
+    assert_equal 8, status.message_thread_id
     assert_empty FakeGptMaster.calls, 'must not call the LLM on the listen loop'
     assert_match(/уже в очереди/, cmd.execute.payload.to_s)
     assert_equal 1, BackgroundTask.where(task_type: 'knowledge_review', chat_id: CHAT).count

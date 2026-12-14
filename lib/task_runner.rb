@@ -88,7 +88,8 @@ class TaskRunner
           @runner&.update_api(bot_api)
           return @thread
         end
-        @runner = new(bot_api)
+        TelegramJobStatus.recover_open unless @runner
+      @runner = new(bot_api)
         @thread = Thread.new do
           loop do
             @runner.poll_cycle
@@ -116,6 +117,7 @@ class TaskRunner
   def poll_cycle
     dispatch_pending
     ImageJobStatus.sync_pending(@api)
+    TelegramJobStatus.sync_pending(@api)
   rescue => e
     LOGGER.error "#{self.class.name}: #{e.class}: #{e.message}"
     Agent::ErrorReporter.report_global(source: 'task_runner.poller', error: e)
@@ -157,6 +159,7 @@ class TaskRunner
       task.reload
     end
     ImageJobStatus.sync(task.id, @api) if task.telegram_status_message_id&.positive?
+    TelegramJobStatus.sync(task.telegram_job_status_id, @api)
 
     handler_class = self.class.handler_for(task.task_type)
     unless handler_class
@@ -231,6 +234,7 @@ class TaskRunner
     end
   ensure
     ImageJobStatus.sync(task.id, @api) if task&.telegram_status_message_id&.positive?
+    TelegramJobStatus.sync(task&.telegram_job_status_id, @api)
   end
 
   def deterministic_failure_event?(task)
@@ -267,7 +271,11 @@ class TaskRunner
       end
     else
       task.mark_failed!(reason)
-      status_available = task.telegram_status_message_id&.positive? && task.telegram_status_version != 'uneditable'
+      status_available = if task.telegram_job_status_id
+        TelegramJobStatus.sync(task.telegram_job_status_id, @api) != :unavailable
+      else
+        task.telegram_status_message_id&.positive? && task.telegram_status_version != 'uneditable'
+      end
       unless task.task_type == 'web_search' || status_available
         notify_chat(task.chat_id, notice, forum_thread_id: Agent::ErrorReporter.task_forum_thread_id(task))
       end
