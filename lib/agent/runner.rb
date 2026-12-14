@@ -1605,7 +1605,14 @@ module Agent
           @video_mode_retry = "Повтори generate_video с mode=#{decision.video_mode}. Сохрани запрошенные исходники."
           return @video_mode_retry
         end
+        if decision.allowed && input['mode'] == 'reference' &&
+           input.fetch('model', VideoGen::DEFAULT_MODEL) != decision.video_model
+          @video_mode_retry = "Повтори generate_video с model=#{decision.video_model}. " \
+                              'Сохрани исходники и укажи их в запросе в формате этой модели.'
+          return @video_mode_retry
+        end
         @video_mode_retry = nil
+        input = input.merge('model' => decision.video_model) if decision.allowed
       end
       if name == 'generate_video' && decision.allowed && same_batch && input['source_message_ids'].present? &&
          (@batch_history_photo_lookup || @batch_history_video_lookup)

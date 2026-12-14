@@ -2709,7 +2709,7 @@ class RunnerTest < BotTest
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
     })
     load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference' }
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference', video_model: 'wan-3.0' }
     FakeGptMaster.enqueue(
       anthropic_tool_call('generate_video', { 'mode' => 'text', 'prompt' => 'Лиса танцует' }, id: 'without-source'),
       -> {
@@ -2731,6 +2731,80 @@ class RunnerTest < BotTest
     assert_includes reply, "##{job.id}"
   end
 
+  def test_video_uses_the_authorized_model_instead_of_the_agents_proposal
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    cases = [
+      ['Сделай видео с луной', 'seedance-2.5-flash', 'wan-3.0'],
+      ['Сделай видео с луной в Seedance', 'wan-3.0', 'seedance-2.5-flash']
+    ]
+    cases.each_with_index do |(request, proposed, authorized), index|
+      FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'text', video_model: authorized }
+      FakeGptMaster.enqueue(
+        anthropic_tool_call('generate_video', { 'mode' => 'text', 'model' => proposed, 'prompt' => 'Moon rising' }),
+        anthropic_text('Видео в очереди.')
+      )
+
+      message_id = 42 + index
+      build_runner(text: request, user: @user, message_id: message_id).run
+      job = BackgroundTask.where(task_type: 'video_generate', video_request_key: message_id.to_s).sole
+      assert_equal authorized, job.params_hash.fetch('model')
+      job.update!(created_at: 21.minutes.ago)
+    end
+  end
+
+  def test_incomplete_video_model_verdict_is_repaired_before_the_job_is_queued
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    checks = []
+    FakeGptMaster.tool_decision = ->(proposal) {
+      checks << proposal['name']
+      assert_empty BackgroundTask.where(task_type: 'video_generate')
+      verdict = { allow: true, source: nil, omit_flags: [], video_mode: 'text' }
+      verdict[:video_model] = 'seedance-2.5-flash' if checks.size == 2
+      verdict
+    }
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('generate_video', { 'mode' => 'text', 'prompt' => 'Moon rising' }),
+      anthropic_text('Видео в очереди.')
+    )
+
+    build_runner(text: 'Сделай видео с луной в Seedance', user: @user, message_id: 42).run
+    assert_equal %w[generate_video generate_video], checks
+    assert_equal 'seedance-2.5-flash', BackgroundTask.where(task_type: 'video_generate').sole.params_hash.fetch('model')
+  end
+
+  def test_video_reference_prompt_is_revised_for_the_authorized_model
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference',
+                                    video_model: 'seedance-2.5-flash' }
+    first = { 'mode' => 'reference', 'source_message_ids' => [41], 'prompt' => 'Copy the motion from Video 1.' }
+    fixed = first.merge('model' => 'seedance-2.5-flash', 'prompt' => 'Copy the motion from @Video1.')
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('generate_video', first),
+      -> {
+        assert_empty BackgroundTask.where(task_type: 'video_generate')
+        assert_includes JSON.generate(FakeGptMaster.calls.last.fetch(:messages)), 'model=seedance-2.5-flash'
+        anthropic_tool_call('generate_video', fixed)
+      },
+      anthropic_text('Видео в очереди.')
+    )
+
+    build_runner(text: 'В Seedance сделай новый ролик с такими же движениями', user: @user,
+                 message_id: 42, reply_to_message_id: 41,
+                 video_references: { 41 => { video_file_id: 'clip-41' } }).run
+    params = BackgroundTask.where(task_type: 'video_generate').sole.params_hash
+    assert_equal ['seedance-2.5-flash', 'Copy the motion from @Video1.', ['clip-41']],
+                 params.values_at('model', 'prompt', 'video_file_ids')
+  end
+
   def test_video_recovers_correct_mode_when_original_proposal_is_denied
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
@@ -2740,7 +2814,7 @@ class RunnerTest < BotTest
     FakeGptMaster.tool_decision = ->(proposal) {
       checked_modes << proposal.dig('arguments', 'mode')
       allowed = checked_modes.last == 'reference'
-      { allow: allowed, source: nil, omit_flags: [], denial_scope: 'proposal', video_mode: 'reference' }
+      { allow: allowed, source: nil, omit_flags: [], denial_scope: 'proposal', video_mode: 'reference', video_model: 'wan-3.0' }
     }
     FakeGptMaster.enqueue(
       anthropic_tool_call('generate_video', { 'mode' => 'image', 'prompt' => 'A group plays on stage',
@@ -2787,7 +2861,7 @@ class RunnerTest < BotTest
     Message.create!(chat_id: 100, message_id: 40, role: 'user', body: 'Другая лиса', message_thread_id: 9,
                     attachment_video_file_id: 'clip-40')
     Message.create!(chat_id: 100, message_id: 42, role: 'user', body: request)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference' }
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference', video_model: 'wan-3.0' }
     action = { 'mode' => 'reference', 'prompt' => 'A fox dances like @Video1', 'source_message_ids' => [41] }
     FakeGptMaster.enqueue(
       anthropic_multi_tool([

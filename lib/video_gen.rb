@@ -2,6 +2,7 @@ require 'base64'
 require 'faraday'
 require 'faraday/multipart'
 require 'json'
+require 'stringio'
 require 'tempfile'
 require 'timeout'
 require 'uri'
@@ -16,7 +17,16 @@ module VideoGen
   MAX_PROMPT_CHARS = 2_000
   MAX_ATTEMPTS = 80
   DURATION = 5
-  MODEL_FAMILY = 'bytedance/seedance-2.5-flash'.freeze
+  DEFAULT_MODEL = 'wan-3.0'.freeze
+  SEEDANCE_MODEL = 'seedance-2.5-flash'.freeze
+  MODELS = {
+    DEFAULT_MODEL => 'alibaba/wan-3.0',
+    SEEDANCE_MODEL => 'bytedance/seedance-2.5-flash'
+  }.freeze
+  REFERENCE_EXTENSIONS = {
+    'image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp',
+    'video/mp4' => 'mp4', 'video/quicktime' => 'mov'
+  }.freeze
   MODES = { 'text' => 'text-to-video', 'image' => 'image-to-video', 'reference' => 'reference-to-video' }.freeze
   NETWORK_ERRORS = [Timeout::Error, SocketError, IOError, SystemCallError, OpenSSL::SSL::SSLError,
                     Faraday::Error, JSON::ParserError].freeze
@@ -60,7 +70,7 @@ module VideoGen
     false
   end
 
-  def self.image_data_uri(image)
+  def self.image_bytes(image)
     data = image[:data] if image.is_a?(Hash)
     unless data.is_a?(String) && data.bytesize.between?(1, 4 * (MAX_IMAGE_BYTES + 2) / 3)
       raise InvalidInput, 'invalid_image_reference'
@@ -72,7 +82,7 @@ module VideoGen
       raise InvalidInput, 'invalid_image_reference'
     end
 
-    "data:#{mime};base64,#{data}"
+    [bytes, mime]
   rescue ArgumentError
     raise InvalidInput, 'invalid_image_reference'
   end
@@ -120,11 +130,15 @@ module VideoGen
         request.headers['Authorization'] = "Bearer #{@cfg.fetch('api_key')}"
         request.options.open_timeout = 10
         request.options.timeout = 45
-        extension = media_type == 'video/quicktime' ? 'mov' : 'mp4'
+        extension = REFERENCE_EXTENSIONS.fetch(media_type)
         request.body = { file: Faraday::UploadIO.new(file, media_type, "reference.#{extension}") }
       end
       data = JSON.parse(response.body, exception: false) if response.success?
-      url = data['url'] || (data['data']['url'] if data['data'].is_a?(Hash)) if data.is_a?(Hash)
+      if data.is_a?(Hash)
+        media = data['data']
+        url = media['download_url'] || media['url'] if media.is_a?(Hash)
+        url ||= data['url']
+      end
       return url if VideoGen.https_media_url?(url)
 
       raise UploadFailed, 'video_reference_upload_failed'
@@ -132,16 +146,24 @@ module VideoGen
       raise UploadFailed, 'video_reference_upload_failed'
     end
 
-    def submit(prompt:, mode:, images:, videos:)
-      body = { model: "#{MODEL_FAMILY}/#{MODES.fetch(mode)}", prompt: prompt, duration: DURATION,
-               resolution: '720p', output_format: 'mp4', ratio: 'adaptive' }
+    def submit(prompt:, mode:, images:, videos:, model:)
+      body = { model: "#{MODELS.fetch(model)}/#{MODES.fetch(mode)}", prompt: prompt, duration: DURATION,
+               resolution: '720p' }
+      seedance = model == SEEDANCE_MODEL
+      body[:output_format] = 'mp4' if seedance
+      body[:ratio] = 'adaptive' if seedance || mode != 'image'
       case mode
       when 'image'
         body[:image] = images.first
       when 'reference'
-        body[:omni_reference_task_type] = 'reference'
-        body[:reference_images] = images unless images.empty?
-        body[:reference_videos] = videos unless videos.empty?
+        if seedance
+          body[:omni_reference_task_type] = 'reference'
+          body[:reference_images] = images unless images.empty?
+          body[:reference_videos] = videos unless videos.empty?
+        else
+          body[:refers] = images.map { |url| { url: url, type: 'image' } } +
+                          videos.map { |url| { url: url, type: 'video' } }
+        end
       end
       response = @client.post('/api/v1/model/generateVideo', body)
       result = prediction(response)

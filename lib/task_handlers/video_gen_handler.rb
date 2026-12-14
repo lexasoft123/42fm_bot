@@ -31,6 +31,8 @@ class VideoGenTaskHandler
   def submit(task, api, params)
     prompt = params['prompt']
     mode = params['mode']
+    model = params.fetch('model', VideoGen::SEEDANCE_MODEL) # Jobs queued before model selection used Seedance.
+    raise VideoGen::InvalidInput, 'invalid_video_model' unless VideoGen::MODELS.key?(model)
     images = file_ids(params.fetch('image_file_ids', []))
     videos = file_ids(params.fetch('video_file_ids', []))
     unless prompt.is_a?(String) && prompt.strip.length.between?(1, VideoGen::MAX_PROMPT_CHARS) &&
@@ -40,7 +42,12 @@ class VideoGenTaskHandler
 
     adapter = VideoGen::AtlasAdapter.new
     images = images.map do |id|
-      VideoGen.image_data_uri(TelegramFile.download_image(api, id, chat_id: task.chat_id))
+      bytes, mime = VideoGen.image_bytes(TelegramFile.download_image(api, id, chat_id: task.chat_id))
+      if model == VideoGen::SEEDANCE_MODEL
+        "data:#{mime};base64,#{Base64.strict_encode64(bytes)}"
+      else
+        adapter.upload_reference(StringIO.new(bytes), mime)
+      end
     end
     videos = videos.map do |id|
       VideoGen.with_telegram_video(api, id, chat_id: task.chat_id) { |file, mime| adapter.upload_reference(file, mime) }
@@ -49,7 +56,7 @@ class VideoGenTaskHandler
     # Never submit again after a crash or an unconfirmed paid response.
     params['submit_in_flight'] = true
     task.update_lifecycle!('processing', params: params.to_json)
-    id = adapter.submit(prompt: prompt.strip, mode: mode, images: images, videos: videos)
+    id = adapter.submit(prompt: prompt.strip, mode: mode, images: images, videos: videos, model: model)
     params.delete('submit_in_flight')
     task.update!(external_id: id, params: params.to_json)
     :pending

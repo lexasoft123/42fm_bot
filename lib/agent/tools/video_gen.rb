@@ -45,6 +45,9 @@ module VideoGen
         return failure("Видеореференс должен быть не больше #{MAX_VIDEO_BYTES / 1_000_000} МБ.")
       end
 
+      model = args.fetch('model', DEFAULT_MODEL)
+      return failure('Доступные модели: Wan 3.0 и Seedance 2.5 Flash.') unless MODELS.key?(model)
+
       mode = args['mode']
       unless VideoGen.valid_sources?(mode, images, videos)
         return failure('Для режима «первый кадр» выбери одно фото. Для режима «референс» выбери фото или видео.')
@@ -64,7 +67,7 @@ module VideoGen
         end
 
         task = BackgroundTask.enqueue_agent_media!(ctx, task_type: TASK_TYPE, max_attempts: MAX_ATTEMPTS,
-          video_request_key: key, params: { prompt: prompt, mode: mode, image_file_ids: images, video_file_ids: videos,
+          video_request_key: key, params: { prompt: prompt, mode: mode, model: model, image_file_ids: images, video_file_ids: videos,
             user_uid: ctx[:user].uid, origin_user_id: ctx[:user].uid,
             forum_chat: ctx[:forum_chat], forum_thread_id: ctx[:forum_thread_id] }.compact)
         receipt(task)
@@ -101,15 +104,17 @@ Agent::ToolRegistry.register(
   description: 'Создаёт новый видеофрагмент 5 секунд, 720p. Используй только по запросу на создание видео. ' \
                'text: видео по описанию, без исходников. image: оживи одно указанное фото как первый кадр. ' \
                'reference: создай новую сцену по выбранным фото и/или одному видеореференсу, ' \
-               'например, чтобы перенести движение или стиль. Для точных ссылок на источники используй ' \
-               '@Image1, @Image2, @Image3 и @Video1 в порядке ID каждого типа. Укажи только нужные исходники. ' \
+               'например, чтобы перенести движение или стиль. Для Wan используй Image 1, Image 2, Image 3 и Video 1; ' \
+               'для Seedance используй @Image1, @Image2, @Image3 и @Video1. Нумеруй в порядке переданных ID каждого типа. ' \
                'Бери ID из контекста, текущего вложения или сообщения, на которое ответили. ' \
                'Для более ранних роликов используй load_messages и выбирай сообщения с video=true. ' \
                'Если пользователь просит использовать референс и нужный исходник ещё не найден, уточни запрос. ' \
                'Монтаж и продление существующего ролика этим инструментом недоступны.',
   parameters: {
-    'prompt' => { type: 'string', description: 'Напиши описание сцены, действия, движения камеры и звука для Seedance по-английски. Реплики и надписи пользователя сохрани дословно. Для новых реплик и надписей соблюдай запрошенный язык.' },
+    'prompt' => { type: 'string', description: 'Напиши описание сцены, действия, движения камеры и звука по-английски. Реплики и надписи пользователя сохрани дословно. Для новых реплик и надписей соблюдай запрошенный язык.' },
     'mode' => { type: 'string', enum: VideoGen::MODES.keys, description: 'Текст, стартовое фото или визуальные референсы для нового ролика.' },
+    'model' => { type: 'string', enum: VideoGen::MODELS.keys, optional: true,
+                 description: 'По умолчанию wan-3.0. Выбирай seedance-2.5-flash только по явной просьбе пользователя.' },
     'source_message_ids' => { type: 'array', items: { type: 'integer' }, optional: true,
                               description: 'ID выбранных сообщений с фото или видео. Обязательны для image и reference.' },
   },

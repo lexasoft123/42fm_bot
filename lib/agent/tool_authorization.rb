@@ -90,6 +90,7 @@ module Agent
       For an ordinary action with check_dependency=true include "prerequisite":"none" explicitly.
       For generate_video, authorize only a request to create a new video. Return video_mode as "text" for a scene described in text alone, "image" for animating one exact still as the first frame, or "reference" when the desired clip uses images for appearance or a video as a reference. Decide from the user's instruction and linked media, independently of the proposed mode. Never allow a required visual reference to become text-only. Ordinary media references require no factual prerequisite. If the user also requires research for the content, classify that dependency separately.
       When the user requests a video but the proposed mode is wrong, deny only the proposal and return the correct video_mode so the agent can revise it.
+      For an allowed generate_video call, return video_model as "seedance-2.5-flash" only if the user explicitly requests Seedance for this output. Otherwise return "wan-3.0". A proposed model or a reference video's caption is not a request for that model. If the user requires an unsupported model, deny the proposal. The runtime applies your choice.
       Example for a fresh edit of a supplied photo:
       {"allow":true,"source":null,"single_result":true,"multiple_instances":false,"omit_flags":[],"image_mode":"edit","image_text_deliverable":false,"prerequisite":"none"}.
       If authorization_feedback is provided, decide again on the same proposal and return all required fields. Preserve required_lookup_condition if allowing.
@@ -108,10 +109,11 @@ module Agent
     DENIAL = 'Вызов остановлен до запуска инструмента. Провайдер не вызывался. Ответь на вопрос пользователя; если для действия нужно уточнение, задай один короткий вопрос.'.freeze
     INCOMPLETE_REPLY = 'Модель не закончила проверку запроса. Инструмент не запущен.'.freeze
     RETRY_PREREQUISITE = 'The allow response omitted prerequisite. Return the complete verdict. Choose web, read, mixed or none from the user’s request. A supplied photo is a visual input. Set source=null unless the user adopted an earlier brief.'.freeze
+    RETRY_VIDEO = 'The allow response omitted a valid video_mode or video_model. Return the complete verdict, including any required prerequisite, with the mode and supported model independently chosen from the user’s request.'.freeze
     VIDEO_MODES = %w[text image reference].freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition, :image_reference_required, :image_show_results, :video_mode)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil, false, false, nil)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition, :image_reference_required, :image_show_results, :video_mode, :video_model)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil, false, false, nil, nil)
     DENIED = LOCAL_READ.with(allowed: false, denial_reason: :proposal)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
@@ -130,12 +132,12 @@ module Agent
         end
       end
       value = JSON.parse(yield(payload.to_json).to_s)
-      if missing_prerequisite?(value, proposal)
+      if (feedback = repair_feedback(value, proposal))
         condition = action_lookup_condition(value, proposal)
-        repair = payload.merge(authorization_feedback: RETRY_PREREQUISITE)
+        repair = payload.merge(authorization_feedback: feedback)
         repair[:required_lookup_condition] = condition if condition
         value = JSON.parse(yield(repair.to_json).to_s, exception: false)
-        return INCOMPLETE unless value.is_a?(Hash) && !missing_prerequisite?(value, proposal)
+        return INCOMPLETE unless value.is_a?(Hash) && !repair_feedback(value, proposal)
         return INCOMPLETE if condition && value['allow'] == true && value['lookup_condition'] != condition
       end
       return DENIED unless value.is_a?(Hash)
@@ -151,7 +153,7 @@ module Agent
         return denial.with(image_mode: image_mode, image_text_deliverable: image_text, video_mode: video_mode)
       end
       return DENIED unless value['allow'] == true && value.key?('source')
-      return INCOMPLETE if proposal[:name] == 'generate_video' && !video_mode
+      video_model = value['video_model'] if proposal[:name] == 'generate_video'
       flags = value['omit_flags']
       return DENIED unless flags.is_a?(Array) && (flags - Array(proposal[:optional_flags])).empty?
       source = nil
@@ -201,11 +203,21 @@ module Agent
       Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true,
                    flags, nil, public_query, prerequisite, single_statistic, image_mode, image_text, deliverable, deliverables, condition,
                    %w[generate_image google_search].include?(proposal[:name]) && value['image_reference_required'] == true,
-                   proposal[:name] == 'google_search' && value['image_show_results'] == true, video_mode)
+                   proposal[:name] == 'google_search' && value['image_show_results'] == true, video_mode, video_model)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError
       DENIED
+    end
+
+    def repair_feedback(value, proposal)
+      return unless value.is_a?(Hash) && value['allow'] == true
+
+      if proposal[:name] == 'generate_video' &&
+         !(VIDEO_MODES.include?(value['video_mode']) && VideoGen::MODELS.key?(value['video_model']))
+        return RETRY_VIDEO
+      end
+      RETRY_PREREQUISITE if missing_prerequisite?(value, proposal)
     end
 
     def missing_prerequisite?(value, proposal)

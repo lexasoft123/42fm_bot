@@ -13,6 +13,7 @@ end
 
 class VideoGenHandlerTest < BotTest
   OUTPUT = 'https://cdn.example.com/output.mp4?signature=test'.freeze
+  IMAGE_URL = 'https://uploads.example.com/reference.jpg?signature=test'.freeze
   CLIP_URL = 'https://uploads.example.com/reference.mp4?signature=test'.freeze
   MP4_HEADER = "\x00\x00\x00\x18ftypisom".b.freeze
 
@@ -21,19 +22,27 @@ class VideoGenHandlerTest < BotTest
   end
 
   def test_atlas_uses_the_endpoint_and_fields_for_each_mode
-    cases = {
-      'text' => [[], [], { model: 'bytedance/seedance-2.5-flash/text-to-video' }],
-      'image' => [['image-uri'], [], { model: 'bytedance/seedance-2.5-flash/image-to-video', image: 'image-uri' }],
-      'reference' => [['image-uri'], [CLIP_URL], { model: 'bytedance/seedance-2.5-flash/reference-to-video',
-                                                 reference_images: ['image-uri'], reference_videos: [CLIP_URL],
-                                                 omni_reference_task_type: 'reference' }]
-    }
-    common = { prompt: 'кот на Луне', duration: 5, resolution: '720p', output_format: 'mp4', ratio: 'adaptive' }
-    cases.each do |mode, (images, videos, fields)|
+    cases = [
+      ['wan-3.0', 'text', [], [], { model: 'alibaba/wan-3.0/text-to-video', ratio: 'adaptive' }],
+      ['wan-3.0', 'image', [IMAGE_URL], [], { model: 'alibaba/wan-3.0/image-to-video', image: IMAGE_URL }],
+      ['wan-3.0', 'reference', [IMAGE_URL], [CLIP_URL],
+       { model: 'alibaba/wan-3.0/reference-to-video', ratio: 'adaptive',
+         refers: [{ url: IMAGE_URL, type: 'image' }, { url: CLIP_URL, type: 'video' }] }],
+      ['seedance-2.5-flash', 'text', [], [],
+       { model: 'bytedance/seedance-2.5-flash/text-to-video', ratio: 'adaptive', output_format: 'mp4' }],
+      ['seedance-2.5-flash', 'image', ['image-uri'], [],
+       { model: 'bytedance/seedance-2.5-flash/image-to-video', ratio: 'adaptive', output_format: 'mp4', image: 'image-uri' }],
+      ['seedance-2.5-flash', 'reference', ['image-uri'], [CLIP_URL],
+       { model: 'bytedance/seedance-2.5-flash/reference-to-video', ratio: 'adaptive', output_format: 'mp4',
+         reference_images: ['image-uri'], reference_videos: [CLIP_URL], omni_reference_task_type: 'reference' }]
+    ]
+    common = { prompt: 'кот на Луне', duration: 5, resolution: '720p' }
+    cases.each do |model, mode, images, videos, fields|
       client = Minitest::Mock.new
       client.expect(:post, { 'data' => { 'id' => 'prediction-1' } }, ['/api/v1/model/generateVideo', common.merge(fields)])
       ModelProviderClient.stub(:new, client) do
-        assert_equal 'prediction-1', VideoGen::AtlasAdapter.new.submit(prompt: 'кот на Луне', mode: mode, images: images, videos: videos)
+        assert_equal 'prediction-1', VideoGen::AtlasAdapter.new.submit(prompt: 'кот на Луне', mode: mode,
+                                                                      images: images, videos: videos, model: model)
       end
       client.verify
     end
@@ -53,7 +62,7 @@ class VideoGenHandlerTest < BotTest
     atlas_upload.define_singleton_method(:post) do |path, &configure|
       raise unless path == '/api/v1/model/uploadMedia'
       configure.call(request)
-      OpenStruct.new(success?: true, body: { 'url' => CLIP_URL }.to_json)
+      OpenStruct.new(success?: true, body: { 'code' => 200, 'data' => { 'download_url' => CLIP_URL } }.to_json)
     end
     telegram_url = 'https://api.telegram.org/file/bot-only-for-telegram/source.mp4'
     TelegramFile.stub(:public_url, telegram_url) do
@@ -74,7 +83,7 @@ class VideoGenHandlerTest < BotTest
 
   def test_paid_result_is_cached_then_delivery_receipt_is_persisted_without_a_second_send
     provider = Minitest::Mock.new
-    provider.expect(:submit, 'prediction-1', [], prompt: 'кот на Луне', mode: 'text', images: [], videos: [])
+    provider.expect(:submit, 'prediction-1', [], prompt: 'кот на Луне', mode: 'text', images: [], videos: [], model: 'seedance-2.5-flash')
     provider.expect(:poll, :pending, ['prediction-1'])
     provider.expect(:poll, OUTPUT, ['prediction-1'])
     telegram = Minitest::Mock.new
@@ -109,10 +118,13 @@ class VideoGenHandlerTest < BotTest
     provider = Minitest::Mock.new
     jpeg = "\xff\xd8\xffimage".b
     still = Base64.strict_encode64(jpeg)
+    provider.expect(:upload_reference, IMAGE_URL) do |file, mime|
+      file.is_a?(StringIO) && file.read == jpeg && mime == 'image/jpeg'
+    end
     provider.expect(:upload_reference, CLIP_URL, [:downloaded_file, 'video/mp4'])
     provider.expect(:submit, 'prediction-2', [], prompt: 'Движение как в @Video1, декор как у @Image1', mode: 'reference',
-                    images: ["data:image/jpeg;base64,#{still}"], videos: [CLIP_URL])
-    task = make_task('mode' => 'reference', 'prompt' => 'Движение как в @Video1, декор как у @Image1',
+                    images: [IMAGE_URL], videos: [CLIP_URL], model: 'wan-3.0')
+    task = make_task('model' => 'wan-3.0', 'mode' => 'reference', 'prompt' => 'Движение как в @Video1, декор как у @Image1',
                      'image_file_ids' => ['photo-id'], 'video_file_ids' => ['video-id'])
     load_clip = lambda do |_api, id, chat_id:, &upload|
       assert_equal ['video-id', 123], [id, chat_id]
@@ -132,7 +144,7 @@ class VideoGenHandlerTest < BotTest
   end
 
   def test_missing_reference_never_submits_or_falls_back_to_prompt_only
-    task = make_task('mode' => 'image', 'image_file_ids' => ['unavailable'])
+    task = make_task('model' => 'wan-3.0', 'mode' => 'image', 'image_file_ids' => ['unavailable'])
     empty_provider = Object.new
     VideoGen::AtlasAdapter.stub(:new, empty_provider) do
       TelegramFile.stub(:download_image, nil) { assert_equal :failed, run_fresh(task) }

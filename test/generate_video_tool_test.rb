@@ -39,6 +39,7 @@ class GenerateVideoToolTest < BotTest
     assert_equal 1, BackgroundTask.where(chat_id: CHAT, task_type: 'video_generate').count
     assert_equal ORIGIN.to_s, task.video_request_key
     assert_equal 'text', task.params_hash.fetch('mode')
+    assert_equal 'wan-3.0', task.params_hash.fetch('model')
     assert_equal 'Облака пролетают над башней.', task.params_hash.fetch('prompt')
     assert_empty task.params_hash.fetch('image_file_ids')
     assert_empty task.params_hash.fetch('video_file_ids')
