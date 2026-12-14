@@ -4,6 +4,8 @@ services:
     build: .
     restart: unless-stopped
     network_mode: host
+    environment:
+      REFUSELESS_API_KEY: ${REFUSELESS_API_KEY:-}
     volumes:
       - ./config/settings.yml:/app/config/settings.yml:ro
       - ./db:/app/db

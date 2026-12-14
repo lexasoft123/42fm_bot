@@ -1,5 +1,9 @@
 require_relative 'test_helper'
 require 'yaml'
+require 'tmpdir'
+require 'ostruct'
+require_relative '../lib/settings'
+require_relative '../lib/gpt_master'
 
 class ModelSettingsTest < BotTest
   ROOT = File.expand_path('..', __dir__)
@@ -9,13 +13,66 @@ class ModelSettingsTest < BotTest
     @settings = YAML.load_file(File.join(ROOT, 'config/settings.common.yml'))
   end
 
-  def test_all_active_deepseek_roles_use_v41_flash
+  def test_agent_roles_use_refuseless_and_background_roles_stay_on_deepseek
     settings = @settings.dig('chat_gpt', 'settings')
     deepseek_roles = settings.select { |_name, cfg| cfg['provider'] == 'deepseek' }
 
-    assert_equal %w[agent agent_vision knowledge knowledge_review], deepseek_roles.keys.sort
+    assert_equal %w[agent agent_vision], settings.select { |_, cfg| cfg['provider'] == 'refuseless' }.keys.sort
+    %w[agent agent_vision].each do |role|
+      assert_equal 'deepseek-v4.1-flash-abliterated', settings.dig(role, 'model')
+    end
+    assert_equal %w[knowledge knowledge_review], deepseek_roles.keys.sort
     deepseek_roles.each do |name, cfg|
       assert_equal 'deepseek-flash', cfg['model'], "#{name} must use the V4.1 Flash API id"
+    end
+  end
+
+  def with_refuseless_config
+    previous = Settings._settings
+    key = ENV.delete('REFUSELESS_API_KEY')
+    Dir.mktmpdir do |root|
+      Dir.mkdir(File.join(root, 'config'))
+      file = File.join(root, 'config/settings.yml')
+      File.write(file, (Settings::REQUIRED_KEYS - @settings.keys).to_h { |name| [name, {}] }.to_yaml)
+      File.write(file.sub('.yml', '.common.yml'), @settings.to_yaml)
+      yield file, File.join(root, '.env')
+    end
+  ensure
+    ENV['REFUSELESS_API_KEY'] = key
+    Settings.instance_variable_set(:@_settings, previous)
+  end
+
+  def test_refuseless_auth_request_and_pricing
+    with_refuseless_config do |file, env|
+      File.write(env, "UNRELATED_KEY=ignore\nREFUSELESS_API_KEY='local-test'\n")
+      Settings.load!(file)
+      gpt = GptMaster.new([], setting: 'agent')
+      assert_equal 'Bearer local-test', gpt.send(:headers)['Authorization']
+      assert_equal 'https://api.refuseless.com/v1/chat/completions', GptMaster.resolve_setting('agent')[:api_url]
+      body = gpt.send(:build_body)
+      assert_equal 'deepseek-v4.1-flash-abliterated', body[:model]
+      assert_equal 'off', body[:reasoning_effort]
+      refute body.key?(:thinking)
+      assert_equal BigDecimal('58.9'), ApiUsage.compute_cost(body[:model], input: 1_000_000, output: 1_000_000,
+                                                           cache_read: 1_000_000)
+      ENV['REFUSELESS_API_KEY'] = 'compose-test'
+      Settings.load!(file)
+      assert_equal 'compose-test', GptMaster.resolve_setting('agent_vision')[:api_key]
+      assert_nil GptMaster.resolve_setting('knowledge')[:api_key]
+      Settings.chat_gpt['settings']['agent']['thinking']['type'] = 'enabled'
+      assert_equal 'low', GptMaster.new([], setting: 'agent').send(:build_body)[:reasoning_effort]
+      turn = GptMaster.new([], setting: 'agent', extended_thinking: false)
+      assert_equal 'off', turn.send(:build_body)[:reasoning_effort]
+    end
+  end
+
+  def test_missing_refuseless_key_fails_before_network_only_for_that_provider
+    with_refuseless_config do |file, env|
+      File.write(env, "REFUSELESS_API_KEY=  \n")
+      Settings.load!(file)
+      error = assert_raises(RuntimeError) { GptMaster.new([], setting: 'agent') }
+      assert_includes error.message, 'REFUSELESS_API_KEY'
+      assert GptMaster.new([], setting: 'knowledge')
     end
   end
 

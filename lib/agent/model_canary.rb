@@ -26,7 +26,12 @@ module Agent
     end
 
     def targets
-      [closerouter_target, deepseek_target]
+      agent = @settings.dig('settings', 'agent') || {}
+      targets = [closerouter_target, deepseek_target]
+      if agent['provider'] == 'refuseless'
+        targets << target('refuseless', 'refuseless', agent['model'].to_s, 'Refuseless model is not configured')
+      end
+      targets
     end
 
     private
@@ -98,13 +103,13 @@ module Agent
 
     def tool_definitions(provider)
       names = %w[google_search task_status]
-      return names.map { |name| { name: name, description: 'Read-only canary tool', input_schema: { type: 'object', properties: {} } } } unless provider == 'closerouter' || provider == 'deepseek'
+      return names.map { |name| { name: name, description: 'Read-only canary tool', input_schema: { type: 'object', properties: {} } } } unless @settings.dig('providers', provider, 'api_type') == 'openai'
       names.map { |name| { type: 'function', function: { name: name, description: 'Read-only canary tool', parameters: { type: 'object', properties: {} } } } }
     end
 
     def extract(raw, provider)
       return ['', []] unless raw.is_a?(Hash)
-      if provider == 'closerouter' || provider == 'deepseek'
+      if @settings.dig('providers', provider, 'api_type') == 'openai'
         message = raw.dig('choices', 0, 'message') || {}
         [message['content'].to_s, Array(message['tool_calls']).filter_map { |c| c.dig('function', 'name') }]
       else

@@ -23,6 +23,9 @@ chat_gpt:
     deepseek:
       api_type: openai
       api_url: 'https://api.deepseek.com/chat/completions'
+    refuseless:
+      api_type: openai
+      api_url: 'https://api.refuseless.com/v1/chat/completions'
     grok:
       api_type: openai
       api_url: 'https://api.x.ai/v1/chat/completions'
@@ -39,11 +42,8 @@ chat_gpt:
     # `Unknown chat_gpt setting: main` error at boot/first-call rather than
     # silently picking some other model.
     agent:
-      provider: deepseek
-      # V4.1 Flash is the intentional default: newer agent/tool performance,
-      # native vision, higher throughput, and substantially lower cost than
-      # the still-available text-only V4-Pro-0813 model.
-      model: deepseek-flash
+      provider: refuseless
+      model: deepseek-v4.1-flash-abliterated
       # Ordinary tool routing should stay fast and bounded.
       max_tokens: 4096
       thinking:
@@ -62,8 +62,8 @@ chat_gpt:
     # not improve tool routing; explicit image edits have a deterministic
     # generate_image fallback in Runner when the model returns no tool call.
     agent_vision:
-      provider: deepseek
-      model: deepseek-flash
+      provider: refuseless
+      model: deepseek-v4.1-flash-abliterated
       max_tokens: 4096
       thinking:
         type: disabled
@@ -142,6 +142,12 @@ chat_gpt:
       input: 0.02
       output: 0
       cache_read: 0
+      cache_write: 0
+    # https://api.refuseless.com/models/deepseek-v4.1-flash-abliterated
+    deepseek-v4.1-flash-abliterated:
+      input: 0.12
+      output: 0.45
+      cache_read: 0.019
       cache_write: 0
     # DeepSeek pricing per 1M tokens (USD). Source: api-docs.deepseek.com/quick_start/pricing.
     # cache_write is 0 — DeepSeek caching is implicit (no separate write fee,

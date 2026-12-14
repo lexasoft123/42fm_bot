@@ -295,14 +295,14 @@ Reads audio file tags via `wahwah` (pure Ruby, no native deps), populates the `s
 Per-chat, per-service rate limiting (counts `BackgroundTask` rows in a rolling window). The admin menu lists all rate-limit buckets and displays the effective chat limit for each. Startup applies explicit chat configuration per bucket and preserves other saved buckets. Per-role overrides: `Settings.auth['rate_limits']['admin'][service]` overrides the regular bucket when `RateLimiter.exceeded?(..., role: 'admin')` is called with `role: 'admin'`. Agent tools pass `ctx[:user]&.role`. Counters stay per-chat-shared (no per-user counter). For **admins** the effective limit is the **more permissive** (higher max-per-minute) of the per-chat bucket and `auth.rate_limits.admin.<svc>` — so a super-admin *raising* their own cap via the /admin menu applies, but a *restrictive* per-chat/config-seeded value can't drop an admin below the admin override. Non-admins use the per-chat bucket directly. (Menu edits and config seeds share the `chat.rate_limits` column via `Chat.sync_from_config!`, so they're indistinguishable — hence "more permissive", not "menu edit wins".) Order — non-admin: `chat.rate_limits.<svc>` → `auth.rate_limits.<svc>` → hard-coded `{max:1,window:20}`; admin: `more_permissive(per-chat, admin-override)` → default → hard-coded.
 
 ### GptMaster — `lib/gpt_master.rb`
-HTTP client (HTTParty) supporting both Anthropic and OpenAI-compatible APIs. Provider selected via `settings.yml` `chat_gpt.provider`. One class-method interface:
+HTTP client (HTTParty) supporting both Anthropic and OpenAI-compatible APIs. Each `chat_gpt.settings.<role>.provider` selects a `chat_gpt.providers` entry. One class-method interface:
 
 - `GptMaster.ask(text, prompt:, setting:, chat_id:, purpose:)` — caller supplies prompt template (`{REQUEST}` only). Used for one-off tasks like translation, knowledge extraction/compaction, suno lyrics/tags/parse, and image prompt generation. No context, no cache split.
 
 Chat commands go through `Agent::Runner` directly (which instantiates `GptMaster` with `setting: 'agent'`, `system_prompt:`, and tools); there is no `GptMaster.chat` class method anymore.
 
 **Anthropic specifics:** uses `x-api-key` + `anthropic-version` headers, requires `max_tokens`, optionally enables extended thinking via `thinking_budget`. Extracts the `text` block from the `content` array (skipping thinking blocks). When a `system_prompt:` is supplied, it is sent as a `system` array with `cache_control: { type: 'ephemeral' }` on its single text block. When `call_raw(tools:)` is invoked, `cache_control` is attached to the **last** tool definition — caching the entire tools array as one prefix segment.
-**OpenAI/DeepSeek specifics:** uses `Authorization: Bearer` and sends the configured `thinking` shape. `system_prompt:` is converted into a leading `{role: 'system'}` message. No explicit cache markers (these providers auto-cache). The active provider can opt into `max_completion_tokens` and `reasoning_effort` through `completion_options.<provider>`. Other providers use their own settings and legacy `max_tokens`. For media workers, `call_with_outcome` reports model and stop reason with typed success, refusal, blank, invalid, provider error, or transport error. The worker owns fallback and retry policy. All active DeepSeek settings intentionally use `deepseek-flash` (V4.1 Flash). The ordinary `agent` and `agent_vision` paths disable thinking and cap output at 4096 to keep the synchronous Telegram loop responsive; background knowledge stays at 32000 for its observed long extraction tail. `lyrics` and `image_prompt` use GPT-6.2 Sol with low reasoning effort and completion caps of 16000 and 2048 respectively. The still-available text-only V4-Pro remains priced in config as an optional fallback. On any setting that enables DeepSeek thinking, reasoning counts toward the output cap. Every successful and unusable-200 NDJSON record includes a top-level `took_ms` (unusable bodies remain truncated).
+**OpenAI/DeepSeek specifics:** uses `Authorization: Bearer` and sends the configured `thinking` shape. `system_prompt:` is converted into a leading `{role: 'system'}` message. No explicit cache markers (these providers auto-cache). The active provider can opt into `max_completion_tokens` and `reasoning_effort` through `completion_options.<provider>`. Other providers use their own settings and legacy `max_tokens`. For media workers, `call_with_outcome` reports model and stop reason with typed success, refusal, blank, invalid, provider error, or transport error. The worker owns fallback and retry policy. The default `agent` and `agent_vision` roles use Refuseless `deepseek-v4.1-flash-abliterated` with a 4096-token limit. [Refuseless chat completions](https://docs.refuseless.com/api/chat-completions) accept OpenAI tools, SSE, and inline base64 images. GptMaster sends `reasoning_effort: off` for disabled thinking (including bounded follow-ups) and defaults to `low` for enabled thinking unless `completion_options.refuseless.reasoning_effort` specifies another level. Background knowledge defaults to direct DeepSeek `deepseek-flash` with a 32000-token extraction limit. `lyrics` and `image_prompt` use GPT-6.2 Sol with low reasoning effort and completion caps of 16000 and 2048 respectively. The still-available text-only V4-Pro remains priced in config as an optional fallback. On any setting that enables DeepSeek thinking, reasoning counts toward the output cap. Every successful and unusable-200 NDJSON record includes a top-level `took_ms` (unusable bodies remain truncated).
 
 When a provider returns an explicit HTTP content-filter rejection, the agent reports the refusal once. A confirmed task receipt takes precedence if an earlier tool call already started work. The error bridge skips these refusals so it does not send a second, speculative diagnosis.
 
@@ -310,7 +310,7 @@ When a provider returns an explicit HTTP content-filter rejection, the agent rep
 
 **Telemetry:** every successful response's `usage` block is extracted (Anthropic: `input_tokens`/`output_tokens`/`cache_creation_input_tokens`/`cache_read_input_tokens`; OpenAI: `prompt_tokens` minus `prompt_tokens_details.cached_tokens`, `completion_tokens`) and persisted as an `ApiUsage` row tagged with `chat_id` and `purpose`. `gpt.log` retains per-call `took_ms`. Runner additionally emits one `METRIC` JSON line per whole turn with total latency, iterations, LLM/tool calls, integrity corrections, final status, and final setting—even on early return or exception. Telemetry errors are swallowed and never block a reply.
 
-**Local model canary:** `bin/agent-model-canary` performs four harmless real-token checks (tool routing, factual correction, task-status routing, terse chaos) without executing Runner or any tool handler. It compares the configured CloseRouter agent (or an explicitly supplied `CANARY_CLOSEROUTER_MODEL`) with DeepSeek V4.1 Flash, reports only scores/timing/tool names—not prompts, responses, or credentials—and returns structured skips for missing models, keys, or network availability.
+**Local model canary:** `bin/agent-model-canary` performs four harmless real-token checks (tool routing, factual correction, task-status routing, terse chaos) without executing Runner or any tool handler. It includes the configured Refuseless agent when selected and compares the configured CloseRouter agent (or an explicitly supplied `CANARY_CLOSEROUTER_MODEL`) with DeepSeek V4.1 Flash, reports only scores/timing/tool names—not prompts, responses, or credentials—and returns structured skips for missing models, keys, or network availability.
 
 **Pricing:** `Settings.chat_gpt['pricing']` is a hash keyed by exact model id with `input`/`output`/`cache_read`/`cache_write` prices in USD per 1M tokens. Unknown models are logged and persisted with `cost_cents = 0`.
 
@@ -1039,6 +1039,8 @@ Settings are split into two files, deep-merged (`settings.yml` overrides `settin
 - `config/settings.common.yml` — non-secret defaults (prompts, models, URLs); committed to git
 - `config/settings.yml` — secrets & overrides (API keys, chat IDs); gitignored
 
+Set `REFUSELESS_API_KEY` in the gitignored project `.env`. Compose passes this variable to the bot at runtime. Standalone Ruby reads the literal assignment from the same file when the process variable is blank. The environment takes precedence over a YAML key. Recreate the container after key changes. Existing provider and model overrides for `agent` and `agent_vision` must be updated together to switch a deployment.
+
 Key setting groups:
 
 ```yaml
@@ -1062,6 +1064,9 @@ chat_gpt:
     openai:
       api_key: sk-...
       api_type: openai
+    refuseless:
+      api_type: openai
+      api_url: https://api.refuseless.com/v1/chat/completions
     deepseek:
       api_key: sk-...
       api_type: openai
@@ -1072,8 +1077,8 @@ chat_gpt:
     # so any forgotten caller fails loudly with `Unknown chat_gpt setting:
     # main` at first call rather than silently picking some other model.
     agent:                        # Agent::Runner tool loop + general text work
-      provider: deepseek
-      model: deepseek-flash
+      provider: refuseless
+      model: deepseek-v4.1-flash-abliterated
       max_tokens: 4096
       thinking: { type: disabled }
     image_prompt:                 # bounded T2I/edit prompt composition
@@ -1084,8 +1089,8 @@ chat_gpt:
           max_completion_tokens: 2048
           reasoning_effort: low
     agent_vision:                 # Agent::Runner picks this when @image is attached
-      provider: deepseek
-      model: deepseek-flash
+      provider: refuseless
+      model: deepseek-v4.1-flash-abliterated
       max_tokens: 4096
       thinking: { type: disabled }
     knowledge:                    # KnowledgeBase extract + compact (background, frequent)

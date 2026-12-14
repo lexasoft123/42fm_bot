@@ -51,7 +51,7 @@ PID file: `pids/42fm_bot.pid`.
 | `Dockerfile` | `ruby:4.0-slim` + `ffmpeg` + `opus-tools` (both required for TTS) + sqlite3/libxml2; installs gems, runs entrypoint |
 | `docker-entrypoint.sh` | Runs `rake db:migrate` then execs `bundle exec ruby lib/bot.rb` as PID 1 |
 | `docker-compose.yml` | `network_mode: host` + bind mounts for `db/`, `config/settings.yml` (ro), `log/`, and music library |
-| `.env` | Gitignored host-local config: `DEPLOY_HOST` and `MUSIC_PATH` (see `.env.example`) |
+| `.env` | Gitignored host-local config: `DEPLOY_HOST`, `MUSIC_PATH`, and `REFUSELESS_API_KEY` (see `.env.example`) |
 | `.env.example` | Committed template documenting required `.env` variables |
 
 `network_mode: host` is required so the container can reach Liquidsoap on `localhost:1234` (the radio telnet interface) — without it, `localhost` resolves to the container itself. The bot exposes no inbound ports, so host networking has no downside.
@@ -75,7 +75,8 @@ make deploy
 ```bash
 git clone <repo> && cd 42fm_bot
 cp /path/to/settings.yml config/settings.yml
-cp .env.example .env   # edit DEPLOY_HOST and MUSIC_PATH as needed
+cp .env.example .env   # set REFUSELESS_API_KEY, DEPLOY_HOST and MUSIC_PATH
+chmod 600 .env
 docker compose up -d --build
 docker compose logs -f
 ```

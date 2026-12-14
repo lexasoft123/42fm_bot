@@ -40,6 +40,15 @@ class GptMaster
       @thinking = { 'type' => 'disabled' }
       @reasoning_effort = nil
     end
+    if cfg[:provider] == 'refuseless'
+      raise 'Missing REFUSELESS_API_KEY' if @api_key.to_s.strip.empty?
+
+      # Refuseless controls reasoning via reasoning_effort, including on
+      # follow-up turns that explicitly disable extended thinking.
+      @reasoning_effort = 'off' if @thinking&.dig('type') == 'disabled'
+      @reasoning_effort ||= 'low' if @thinking&.dig('type') == 'enabled'
+      @thinking = nil
+    end
     @output_config   = cfg[:output_config]
     @messages        = messages
     @chat_id         = chat_id
@@ -164,6 +173,7 @@ class GptMaster
       completion_options = setting.dig('completion_options', provider_name) || {}
 
       {
+        provider:        provider_name,
         api_key:         provider['api_key'],
         api_type:        provider['api_type'] || provider_name,
         api_url:         provider['api_url'] || DEFAULT_URLS[provider['api_type'] || provider_name],

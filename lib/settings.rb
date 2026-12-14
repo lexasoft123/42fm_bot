@@ -17,6 +17,12 @@ module Settings
 
     missing = REQUIRED_KEYS - data.keys
     raise "Missing required settings keys: #{missing.join(', ')}" unless missing.empty?
+    provider = data.dig('chat_gpt', 'providers', 'refuseless')
+    if provider
+      key = ENV['REFUSELESS_API_KEY'].to_s.strip
+      key = local_refuseless_key(filename) if key.empty?
+      provider['api_key'] = key unless key.empty?
+    end
     @_settings = OpenStruct.new(data)
   end
 
@@ -30,6 +36,19 @@ module Settings
   end
 
   private
+
+  # Compose injects this key. For standalone Ruby entry points read only the
+  # literal assignment, without sourcing the rest of the developer's .env.
+  def local_refuseless_key(filename)
+    path = File.expand_path('../.env', File.dirname(filename))
+    return '' unless File.file?(path)
+
+    File.foreach(path) do |line|
+      match = line.match(/\A\s*(?:export\s+)?REFUSELESS_API_KEY\s*=\s*(["']?)([^\s"'#]+)\1\s*(?:#.*)?\z/)
+      return match[2] if match
+    end
+    ''
+  end
 
   def deep_merge(base, override)
     base.merge(override) do |_key, old_val, new_val|
