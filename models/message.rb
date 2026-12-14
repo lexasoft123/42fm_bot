@@ -31,7 +31,7 @@ class Message < ActiveRecord::Base
   end
 
   def self.persist_bot_reply(chat_id:, body:, response:, reply_to: nil, bg_task_external_id: nil,
-                             message_thread_id: nil, image_document_file_id: nil)
+                             message_thread_id: nil, image_document_file_id: nil, video_file_id: nil, video_file_size: nil)
     return unless response
     mid = response.respond_to?(:message_id) ? response.message_id :
           (response.is_a?(Hash) ? (response.dig('result', 'message_id') || response['message_id']) : nil)
@@ -43,7 +43,8 @@ class Message < ActiveRecord::Base
       create(role: 'bot', chat_id: chat_id, body: body, message_id: mid,
              message_thread_id: tid, reply_to_message_id: reply_to,
              bg_task_external_id: bg_task_external_id,
-             attachment_photo_file_id: photo_file_id_from(response) || image_document_file_id)
+             attachment_photo_file_id: photo_file_id_from(response) || image_document_file_id,
+             attachment_video_file_id: video_file_id, attachment_video_file_size: video_file_size)
     end
   rescue => e
     LOGGER.warn "Message.persist_bot_reply failed: #{e.class}: #{e.message}" if defined?(LOGGER)
@@ -57,6 +58,13 @@ class Message < ActiveRecord::Base
     photos = msg.respond_to?(:photo) ? msg.photo :
              (msg.is_a?(Hash) ? (msg.dig('result', 'photo') || msg['photo']) : nil)
     pick_photo_file_id(photos)
+  end
+
+  def self.video_attachment(msg)
+    return msg.video if msg.respond_to?(:video) && msg.video
+
+    document = msg.document if msg.respond_to?(:document)
+    document if document&.respond_to?(:mime_type) && %w[video/mp4 video/quicktime].include?(document.mime_type)
   end
 
   # Pick which PhotoSize's file_id to persist: the largest ≤1280px

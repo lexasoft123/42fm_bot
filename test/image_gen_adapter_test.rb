@@ -392,33 +392,46 @@ class AtlasAdapterTest < Minitest::Test
 
   def test_submit_text_to_image_gpt_image_sunburst_uses_x_size_field
     fake = FakeModelProviderClient.new(post_returns: { 'data' => { 'id' => 'gpt-image-id' } })
+    models = %w[2.5 2.6].map { |version| "openai/gpt-image-#{version}-sunburst/text-to-image" }
     with_fake_client(fake) do
-      ImageGen::AtlasAdapter.new.submit(
-        prompt: 'precise poster',
-        model: 'openai/gpt-image-2.5-sunburst/text-to-image'
-      )
+      adapter = ImageGen::AtlasAdapter.new
+      models.each { |model| adapter.submit(prompt: 'precise poster', model: model) }
     end
-    _, _, body = fake.calls.first
-    assert_equal 'openai/gpt-image-2.5-sunburst/text-to-image', body[:model]
-    assert_equal '1024x1024', body[:size]
-    refute body.key?(:width), 'GPT Image uses `size`, not width'
-    refute body.key?(:height), 'GPT Image uses `size`, not height'
+    models.zip(fake.calls).each do |model, (_, _, body)|
+      assert_equal({ model: model, prompt: 'precise poster', size: '1024x1024' }, body)
+    end
   end
 
   def test_submit_image_edit_gpt_image_sunburst_uses_images_array
     fake = FakeModelProviderClient.new(post_returns: { 'data' => { 'id' => 'gpt-image-edit' } })
+    models = %w[2.5 2.6].map { |version| "openai/gpt-image-#{version}-sunburst/edit" }
+    inputs = [{ data: 'B64A', media_type: 'image/jpeg' }, { data: 'B64B', media_type: 'image/png' }]
     with_fake_client(fake) do
-      ImageGen::AtlasAdapter.new.submit(
-        prompt: 'preserve the faces',
-        input_images: [{ data: 'B64A', media_type: 'image/jpeg' },
-                       { data: 'B64B', media_type: 'image/png' }],
-        model: 'openai/gpt-image-2.5-sunburst/edit'
-      )
+      adapter = ImageGen::AtlasAdapter.new
+      models.each { |model| adapter.submit(prompt: 'preserve the faces', input_images: inputs, model: model) }
     end
+    models.zip(fake.calls).each do |model, (_, _, body)|
+      assert_equal({ model: model, prompt: 'preserve the faces',
+                     images: ['data:image/jpeg;base64,B64A', 'data:image/png;base64,B64B'] }, body)
+    end
+  end
+
+  def test_submit_minimax_h3_text_to_image_preserves_prompt_and_uses_star_size
+    fake = FakeModelProviderClient.new(post_returns: { 'data' => { 'id' => 'h3-image' } })
+    model = 'minimax/h3-image/text-to-image'
+    with_fake_client(fake) { ImageGen::AtlasAdapter.new.submit(prompt: 'write «Радио» exactly', model: model) }
     _, _, body = fake.calls.first
-    assert_equal 'openai/gpt-image-2.5-sunburst/edit', body[:model]
-    assert_equal ['data:image/jpeg;base64,B64A', 'data:image/png;base64,B64B'], body[:images]
-    refute body.key?(:image), 'GPT Image reads plural `images`, not singular `image`'
+    assert_equal({ model: model, prompt: 'write «Радио» exactly', size: '1024*1024', enable_prompt_expansion: false }, body)
+  end
+
+  def test_submit_minimax_h3_edit_sends_ordered_reference_images
+    fake = FakeModelProviderClient.new(post_returns: { 'data' => { 'id' => 'h3-edit' } })
+    model = 'minimax/h3-image/edit'
+    inputs = [{ data: 'B64A', media_type: 'image/jpeg' }, { data: 'B64B', media_type: 'image/png' }]
+    with_fake_client(fake) { ImageGen::AtlasAdapter.new.submit(prompt: 'use image 1 in image 2', input_images: inputs, model: model) }
+    _, _, body = fake.calls.first
+    assert_equal({ model: model, prompt: 'use image 1 in image 2',
+                   reference_images: ['data:image/jpeg;base64,B64A', 'data:image/png;base64,B64B'] }, body)
   end
 
   def test_submit_text_to_image_qwen_3_uses_size_field
@@ -585,9 +598,14 @@ class AtlasAdapterTest < Minitest::Test
     assert_equal :pending, out
   end
 
-  def test_poll_classifies_explicit_green_net_rejections
-    %w[input output].each do |side|
-      fake = FakeModelProviderClient.new(get_returns: [200, { 'data' => { 'status' => 'failed', 'error' => "Green net check rejected image (#{side})" } }])
+  def test_poll_classifies_explicit_atlas_content_rejections
+    messages = [
+      'Green net check rejected image (input)',
+      'Green net check rejected image (output)',
+      'Content violates platform security policy and has been blocked. Please adjust your prompt or reference media and try again.',
+    ]
+    messages.each do |message|
+      fake = FakeModelProviderClient.new(get_returns: [200, { 'data' => { 'status' => 'failed', 'error' => message } }])
       out = with_fake_client(fake) { ImageGen::AtlasAdapter.new.poll_once('p') }
       assert_equal 'moderation', out[:failure_reason]
     end
@@ -2344,7 +2362,13 @@ class HandlerAdapterIntegrationTest < BotTest
     @fake_adapter.poll_returns = { failed: true, failure_reason: 'moderation' }
     assert_equal :failed, handler.call(BackgroundTask.find(task.id), @bot)
     assert_equal 'moderation', BackgroundTask.find(task.id).result_hash['failure_reason']
-    assert_equal 'moderation', BackgroundTask.where(parent_task_id: task.id).first.params_hash['failure_reason']
+    event = BackgroundTask.where(parent_task_id: task.id).sole.params_hash
+    assert_equal 'moderation', event['failure_reason']
+    notice = ImageFailureNotice.render(event_type: event.fetch('event_type'), parent_task_id: task.id,
+                                       stage: event.fetch('failure_stage'), reason: event.fetch('failure_reason'))
+    assert_includes notice, 'провайдер сообщил об ограничении содержимого'
+    assert_includes notice, 'Проверьте описание и исходные изображения.'
+    refute_includes notice, 'попробовать ещё раз позже'
   end
 
   def test_async_explicit_model_conflict_fails_without_submit

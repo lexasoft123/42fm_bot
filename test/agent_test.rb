@@ -2704,6 +2704,67 @@ class RunnerTest < BotTest
     assert_includes FakeGptMaster.calls.last[:messages].inspect, Agent::ToolAuthorization::DENIAL
   end
 
+  def test_video_authorization_preserves_the_requested_reference_mode
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference' }
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('generate_video', { 'mode' => 'text', 'prompt' => 'Лиса танцует' }, id: 'without-source'),
+      -> {
+        assert_empty BackgroundTask.where(task_type: 'video_generate')
+        anthropic_tool_call('generate_video', { 'mode' => 'reference', 'prompt' => 'Лиса повторяет движение из @Video1',
+                                               'source_message_ids' => [41] }, id: 'with-source')
+      },
+      anthropic_text('Видео уже готово.'),
+      anthropic_text('Видео в очереди.')
+    )
+
+    reply = build_runner(text: 'Сделай новый ролик, где лиса повторяет движения из этого видео', user: @user,
+                         message_id: 42, reply_to_message_id: 41,
+                         video_references: { 41 => { video_file_id: 'clip-41', video_file_size: 500 } }).run
+    job = BackgroundTask.where(task_type: 'video_generate').sole
+    assert_equal 'reference', job.params_hash.fetch('mode')
+    assert_equal ['clip-41'], job.params_hash.fetch('video_file_ids')
+    refute_includes reply, 'Видео уже готово'
+    assert_includes reply, "##{job.id}"
+  end
+
+  def test_video_can_use_an_older_clip_selected_from_same_topic_history
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    %w[load_messages video_gen].each { |tool| load File.expand_path("../lib/agent/tools/#{tool}.rb", __dir__) }
+    Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'task_status' }.to_h)
+    assert_equal({}, build_runner(text: 'Где видео?', user: @user).send(:task_status_request_args))
+    request = 'Найди в этом чате видео с лисой и сделай на его основе ролик'
+    Message.create!(chat_id: 100, message_id: 41, role: 'user', body: 'Лиса', attachment_video_file_id: 'clip-41')
+    Message.create!(chat_id: 100, message_id: 40, role: 'user', body: 'Другая лиса', message_thread_id: 9,
+                    attachment_video_file_id: 'clip-40')
+    Message.create!(chat_id: 100, message_id: 42, role: 'user', body: request)
+    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference' }
+    action = { 'mode' => 'reference', 'prompt' => 'A fox dances like @Video1', 'source_message_ids' => [41] }
+    FakeGptMaster.enqueue(
+      anthropic_multi_tool([
+        { id: 'early-video', name: 'generate_video', input: action },
+        { id: 'video-history', name: 'load_messages', input: { 'anchor_id' => 42, 'videos_only' => true } }
+      ]),
+      -> {
+        assert_empty BackgroundTask.where(task_type: 'video_generate')
+        call = FakeGptMaster.calls.last
+        assert_includes call[:tools].map { |tool| tool[:name] }, 'generate_video'
+        history = call[:messages].flat_map { |msg| Array(msg[:content]) }
+          .find { |block| block.is_a?(Hash) && block[:tool_use_id] == 'video-history' }
+        assert_equal [[41, true]], JSON.parse(history.fetch(:content)).map { |row| row.values_at('id', 'video') }
+        anthropic_tool_call('generate_video', action, id: 'chosen-video')
+      },
+      anthropic_text('Видео в очереди.')
+    )
+    build_runner(text: request, user: @user, message_id: 42, forum_chat: true).run
+    assert_equal ['clip-41'], BackgroundTask.where(task_type: 'video_generate').sole.params_hash.fetch('video_file_ids')
+  end
+
   def test_explicitly_declining_audio_work_blocks_other_paid_suno_tools
     FakeGptMaster.tool_decision = { allow: false }
     Agent::ToolRegistry.register(name: 'separate_vocals', description: 'split', handler: ->(*_args) { flunk 'unsolicited task' })

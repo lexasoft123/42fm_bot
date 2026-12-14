@@ -79,13 +79,14 @@ module Agent
                       'Не утверждай статус очереди, генерации или доставки, если он не подтверждён ' \
                       'результатом уже выполненного инструмента.'.freeze
 
-    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, visual_preview: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil)
+    def initialize(text:, context:, knowledge:, radio:, chat_id:, user:, requester_uid: nil, api: nil, image: nil, visual_preview: nil, phrase: nil, audio: nil, reply_to_message_id: nil, message_id: nil, photo_source_present: false, photo_source_message_id: nil, original_request_text: nil, memory_question: nil, user_initiated: true, forum_thread_id: nil, forum_chat: false, private_chat: false, tools_enabled: true, excluded_tools: [], persist_deferred_intents: true, report_errors: true, local_chat_lookup: false, public_nickname_search: nil, progress: nil, video_references: {})
       @progress = progress if user_initiated
       @text       = text
       @context    = context
       @knowledge  = knowledge
       @local_chat_lookup = local_chat_lookup
       @history_photo_request = user_initiated && ChatContext::LocalLookup.photo_history_request?(text)
+      @history_video_request = user_initiated && ChatContext::LocalLookup.video_history_request?(text)
       @public_nickname_search = public_nickname_search
       @photo_source_present = photo_source_present || !image.nil?
       @image      = image if image.is_a?(Hash) && image[:data].to_s != ''
@@ -171,7 +172,7 @@ module Agent
       @photo_subject_matched = false
       @search_nudged = false
       LOGGER.warn "[chat=#{chat_id}] Agent::Runner initialized without Telegram api — tools that send media will fail" unless api
-      @tool_ctx  = { radio: radio, chat_id: chat_id, user: user, api: api,
+      @tool_ctx  = { radio: radio, chat_id: chat_id, user: user, api: api, video_references: video_references,
                      image: image, audio: audio,
                      audio_source: audio && audio[:source],
                      # Tools that pick an IMPLIED source (no reply/attachment)
@@ -318,11 +319,13 @@ module Agent
       @correction_context = [messages, system_prompt] if @progress.respond_to?(:finish_corrections)
       tools    = if @tools_enabled
         exclusions = @excluded_tools.dup
+        exclusions << 'generate_video' unless @user_initiated && defined?(VideoGen) && VideoGen.enabled?
         exclusions |= HindsightMemory::TOOLS unless @user_initiated && HindsightMemory.available_for_lookup?(@chat_id)
         exclusions |= %w[google_search fetch_page] if personal_event_context?
         if local_search_only?
           local_tools = ['load_messages']
           local_tools.concat(%w[view_image generate_image]) if @history_photo_request
+          local_tools << 'generate_video' if @history_video_request
           local_tools << 'google_search' if public_nickname_web?
           exclusions |= ToolRegistry.tools.map(&:name) - local_tools
         end
@@ -627,6 +630,7 @@ module Agent
         @batch_read_kinds.clear
         @batch_reference_read = false
         @batch_history_photo_lookup = false
+        @batch_history_video_lookup = false
         if parallel_read_batch?(tool_calls) || (tool_calls.one? && inline_recall_call?(tool_calls.first))
           append_parallel_reads(messages, tool_calls)
           next
@@ -859,8 +863,8 @@ module Agent
       end
       return if value.match?(/(?:\b(?:example|quote|quoted|translate|git|http)\b|пример|цитат|перевед|что\s+значит|объясни|в\s+истори|из\s+истори|history\s+(?:says|said)|previous\s+message)/i)
 
-      subject = /(?:задач|генераци|картинк|изображени|песн|трек|кавер|аудио)\w*|\b(?:task|job|generation|image|song|track|cover|audio)\b/i
-      explicit_status = /(?:статус|состоян|прогресс|очеред|выполня|обрабаты|достав|что\s+(?:там\s+)?с|(?:как|где)\s+(?:там\s+)?(?:задач|генераци|картинк|изображени|песн|трек|кавер|аудио)|\b(?:status|state|progress|queued|running|processing|delivered)\b|\b(?:how|where)\s+is\b|\bwhat(?:'s|\s+is)\s+happening\s+with\b)/i
+      subject = /(?:задач|генераци|картинк|изображени|видео|песн|трек|кавер|аудио)\w*|\b(?:task|job|generation|image|video|song|track|cover|audio)\b/i
+      explicit_status = /(?:статус|состоян|прогресс|очеред|выполня|обрабаты|достав|что\s+(?:там\s+)?с|(?:как|где)\s+(?:там\s+)?(?:задач|генераци|картинк|изображени|видео|песн|трек|кавер|аудио)|\b(?:status|state|progress|queued|running|processing|delivered)\b|\b(?:how|where)\s+is\b|\bwhat(?:'s|\s+is)\s+happening\s+with\b)/i
       completion = /(?:готов|заверш|сделан|закончен|упал|ошибк)\w*|\b(?:done|ready|finished|complete|failed)\b/i
       request_frame = /\?|(?:^|\s)(?:проверь|скажи|покажи|узнай|что|как|где|есть\s+ли|готова?\s+ли)\b|\b(?:check|show|tell|is|are|was|were|what|how|where)\b/i
       return unless value.match?(subject)
@@ -1095,6 +1099,15 @@ module Agent
         content += "\nТекущий запрос отправлен в ответ на это сообщение из истории: #{JSON.generate(reply)}."
         if target['role'] == 'user'
           content += " Когда пользователь просит характеристику «этого человека» без имени или другого уточнения, имеется в виду отправитель этой реплики (reply_author_profile). Если просит о том, кого упомянули в реплике, предметом запроса является упомянутый человек."
+        end
+      end
+      if @user_initiated && @tools_enabled && defined?(VideoGen) && VideoGen.enabled?
+        videos = @tool_ctx[:video_references].filter_map { |id, source| id if source[:video_file_id] }
+        if videos.any?
+          content += "\nПрикреплённые или отвеченные видео: сообщения #{videos.join(', ')}. Если пользователь просит новый ролик по этому видео, передай соответствующий ID в generate_video.source_message_ids."
+        end
+        if @history_video_request
+          content += "\nВыбирай ранее присланный ролик из истории этой темы. Если его нет в контексте, вызови load_messages с videos_only=true от сообщения ##{@message_id}. Для нового ролика с найденным видеореференсом передай соответствующий ID в generate_video."
         end
       end
       if @user_initiated && @tools_enabled && Settings.chat_gpt&.fetch('parallel_reads', true) &&
@@ -1392,7 +1405,8 @@ module Agent
       public_lookup = name == 'google_search' && public_nickname_web? && !private_proof_followup?
       input = { 'query' => @public_nickname_search.fetch(:query), 'media_type' => 'text' } if public_lookup
       history_image_tool = @history_photo_request && %w[view_image generate_image].include?(name)
-      if local_search_only? && name != 'load_messages' && !history_image_tool && !public_lookup
+      history_video_tool = @history_video_request && name == 'generate_video'
+      if local_search_only? && name != 'load_messages' && !history_image_tool && !history_video_tool && !public_lookup
         return 'Проверяй переписку по сообщениям этого чата. Внешний поиск для этой проверки не нужен.'
       end
       if name == 'google_search' && local_photo_lookup? && input.is_a?(Hash) && %w[photo reference gif].include?(input['media_type'])
@@ -1524,6 +1538,13 @@ module Agent
       if name == 'google_search' && decision.allowed && input['media_type'] == 'photo' &&
          (compound_photo_search_edit? || decision.image_reference_required) && !decision.image_show_results
         return 'Для генерации ищи референсы с media_type=reference. Отправляй найденные фото отдельно только по просьбе пользователя.'
+      end
+      if name == 'generate_video' && decision.allowed && decision.video_mode != input['mode']
+        return "Повтори вызов с mode=#{decision.video_mode}. Сохрани запрошенные исходники."
+      end
+      if name == 'generate_video' && decision.allowed && same_batch && input['source_message_ids'].present? &&
+         (@batch_history_photo_lookup || @batch_history_video_lookup)
+        return 'Сначала посмотри результаты поиска в истории. Затем передай ID выбранных источников.'
       end
       if name == 'generate_image' && decision.allowed && decision.omit_flags.any?
         input = input.merge(decision.omit_flags.to_h { |key| [key, false] })
@@ -1705,6 +1726,7 @@ module Agent
       return yield(tool, input, effective_ctx, decision) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
       @batch_history_photo_lookup = true if name == 'load_messages' && input['photos_only'] == true
+      @batch_history_video_lookup = true if name == 'load_messages' && input['videos_only'] == true
       if name == 'fetch_page' || (name == 'google_search' && input['media_type'] == 'text')
         @batch_read_kinds.add(:web)
       elsif %i[read external_read].include?(tool.effect) || HindsightMemory::TOOLS.include?(name)
@@ -2408,7 +2430,7 @@ module Agent
     def trusted_simple_acknowledgement
       payload = @last_action_payload
       return unless payload.is_a?(Hash)
-      return unless %w[generate_image make_award compose_song add_vocals cover_audio cover_art convert_to_wav separate_vocals cancel_task].include?(@last_action_tool.to_s)
+      return unless %w[generate_image generate_video make_award compose_song add_vocals cover_audio cover_art convert_to_wav separate_vocals cancel_task].include?(@last_action_tool.to_s)
       status = (payload[:status] || payload['status']).to_s
       return unless %w[queued cancelled].include?(status)
       phase = (payload[:phase] || payload['phase']).to_s
@@ -3336,8 +3358,8 @@ module Agent
 
     def operational_claim_kinds(value)
       kinds = []
-      subject = '(?:картинк|изображени|задач|трек|генераци)\\w*'
-      en_subject = '(?:image|task|track|generation)'
+      subject = '(?:картинк|изображени|видео|задач|трек|генераци)\\w*'
+      en_subject = '(?:image|video|task|track|generation)'
       kinds << :queued if value.match?(/#{en_subject}.{0,40}\b(?:queued|enqueued)\b|#{subject}.{0,50}(?:в\s+очеред|поставлен\w*\s+в\s+очеред)|поставил\w*\s+в\s+очеред/i)
       kinds << :retrying if value.match?(/#{en_subject}.{0,40}\bretrying\b|#{subject}.{0,50}(?:повторн\w*\s+попыт|перезапущ)/i)
       kinds << :running if value.match?(/#{en_subject}.{0,40}\b(?:running|processing|still\s+in\s+(?:the\s+)?oven)\b|#{subject}.{0,60}(?:в\s+работ|обрабаты|генериру(?:ется|ю|ем)|рису(?:ется|ю|ем)|в\s+печ)|(?:ещ[её]|вс[её])\s+(?:в\s+)?печ/i)
@@ -3347,6 +3369,7 @@ module Agent
       completed_ru = '(?:' \
                      "картинка\\b#{completion_link}(?<!будет\\s)(?:готова|сгенерирована|завершена)|" \
                      "изображение\\b#{completion_link}(?<!будет\\s)(?:готово|сгенерировано|завершено)|" \
+                     "видео\\b#{completion_link}(?<!будет\\s)(?:готово|сгенерировано|завершено)|" \
                      "задача\\b#{completion_link}(?<!будет\\s)(?:готова|завершена)|" \
                      "трек\\b#{completion_link}(?<!будет\\s)(?:готов|сгенерирован|заверш[её]н)|" \
                      "генерация\\b#{completion_link}(?<!будет\\s)(?:готова|завершена)" \
@@ -3381,8 +3404,8 @@ module Agent
         action = hash['action'].to_s
         task_type = hash['task_type'].to_s.empty? ? hash['type'].to_s : hash['task_type'].to_s
         identified = task_id.is_a?(Integer) && task_id.positive?
-        identified ||= action.match?(/\A(?:generate_image|compose_song|add_vocals|cover_audio|cover_art|convert_to_wav|separate_vocals)\z/)
-        identified ||= task_type.match?(/\A(?:image_generate|suno_[a-z0-9_]+)\z/)
+        identified ||= action.match?(/\A(?:generate_image|generate_video|compose_song|add_vocals|cover_audio|cover_art|convert_to_wav|separate_vocals)\z/)
+        identified ||= task_type.match?(/\A(?:image_generate|video_generate|suno_[a-z0-9_]+)\z/)
         return nested unless identified
 
         phase = hash['phase'].to_s
@@ -3441,6 +3464,7 @@ module Agent
     def claim_task_type(text)
       value = text.to_s
       return :image if value.match?(/картинк|изображени|image|рисунк/i)
+      return :video if value.match?(/видео|video/i)
       return :audio if value.match?(/трек|песн|аудио|song|track|music/i)
       nil
     end
@@ -3450,6 +3474,7 @@ module Agent
       value = actual.to_s
       case requested
       when :image then value.include?('image') || value.include?('cover_art')
+      when :video then value == 'video_generate'
       when :audio
         return false if value == 'suno_cover_art' || value.include?('cover_art')
         value.include?('suno') || value.include?('audio') || value.include?('vocal') || value.include?('separation')
@@ -3458,7 +3483,7 @@ module Agent
     end
 
     def operational_followup_request?
-      @text.to_s.match?(/(?:где|готов|пришл|пришла|отправ|достав|статус|задач|картинк|изображени|трек|ещ[её]|what.*status|where.*(?:image|task|track))/i)
+      @text.to_s.match?(/(?:где|готов|пришл|пришла|отправ|достав|статус|задач|картинк|изображени|видео|трек|ещ[её]|what.*status|where.*(?:image|video|task|track))/i)
     end
 
     def append_trusted_task_ids(text)

@@ -1,0 +1,13 @@
+---
+paths:
+  - "lib/video_gen.rb"
+  - "lib/agent/tools/video_gen.rb"
+  - "lib/task_handlers/video_gen_handler.rb"
+---
+
+# Video generation
+
+- Authorize the requested input mode before enqueue. `text` uses the brief alone, `image` needs exactly one still, and `reference` needs at least one selected still or clip. Missing sources stop the job before provider submission.
+- Resolve Telegram file IDs from the current chat and confirmed forum topic. Keep file IDs and authenticated Telegram download URLs out of model context. Download source clips in the worker and upload their bytes to Atlas.
+- Acquire the SQLite writer lock before checking the per-chat video quota and inserting the request. The unique request key makes replay of an originating message return the original task.
+- Persist the submit checkpoint before the paid Atlas request and the delivery receipt before writing the chat row. An ambiguous submit or send must never cause a duplicate. Persist a delivered video's Telegram file ID for future replies and history lookup.

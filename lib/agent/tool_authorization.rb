@@ -88,6 +88,7 @@ module Agent
       This classification also authorizes reading a small number of public pages discovered by the approved
       query. Do not set it if the user restricts reading or requests a particular page or publication.
       For an ordinary action with check_dependency=true include "prerequisite":"none" explicitly.
+      For generate_video, authorize only a request to create a new video. Return video_mode as "text" for a scene described in text alone, "image" for animating one exact still as the first frame, or "reference" when the desired clip uses images for appearance or a video as a reference. Decide from the user's instruction and linked media, independently of the proposed mode. Never allow a required visual reference to become text-only. Ordinary media references require no factual prerequisite. If the user also requires research for the content, classify that dependency separately.
       Example for a fresh edit of a supplied photo:
       {"allow":true,"source":null,"single_result":true,"multiple_instances":false,"omit_flags":[],"image_mode":"edit","image_text_deliverable":false,"prerequisite":"none"}.
       If authorization_feedback is provided, decide again on the same proposal and return all required fields. Preserve required_lookup_condition if allowing.
@@ -106,9 +107,10 @@ module Agent
     DENIAL = 'Вызов остановлен до запуска инструмента. Провайдер не вызывался. Ответь на вопрос пользователя; если для действия нужно уточнение, задай один короткий вопрос.'.freeze
     INCOMPLETE_REPLY = 'Модель не закончила проверку запроса. Инструмент не запущен.'.freeze
     RETRY_PREREQUISITE = 'The allow response omitted prerequisite. Return the complete verdict. Choose web, read, mixed or none from the user’s request. A supplied photo is a visual input. Set source=null unless the user adopted an earlier brief.'.freeze
+    VIDEO_MODES = %w[text image reference].freeze
     TIMEOUT_REPLY = 'Проверка заняла слишком много времени. Инструмент не запущен.'.freeze
-    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition, :image_reference_required, :image_show_results)
-    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil, false, false)
+    Decision = Data.define(:allowed, :source, :single_result, :multiple_instances, :omit_flags, :denial_reason, :public_query, :prerequisite, :single_public_statistic, :image_mode, :image_text_deliverable, :deliverable, :deliverables, :lookup_condition, :image_reference_required, :image_show_results, :video_mode)
+    LOCAL_READ = Decision.new(true, nil, false, false, [].freeze, nil, nil, nil, false, nil, nil, nil, nil, nil, false, false, nil)
     DENIED = LOCAL_READ.with(allowed: false, denial_reason: :proposal)
 
     TOOL_DENIED = DENIED.with(denial_reason: :tool)
@@ -121,6 +123,11 @@ module Agent
       rows = linked_replies(ctx)
       payload = { request: text, replies: rows, user: ctx[:user]&.uid, user_initiated: ctx[:user_initiated],
                   proposed_call: proposal, attached_photo_id: ctx[:photo_source_message_id], audio: ctx[:audio]&.slice(:source, :message_id, :title) }
+      if proposal[:name] == 'generate_video'
+        payload[:video_sources] = ctx.fetch(:video_references, {}).map do |id, source|
+          { id: id, photo: source[:image_file_id].present?, video: source[:video_file_id].present? }
+        end
+      end
       value = JSON.parse(yield(payload.to_json).to_s)
       if missing_prerequisite?(value, proposal)
         condition = action_lookup_condition(value, proposal)
@@ -140,6 +147,10 @@ module Agent
         return denial.with(image_mode: image_mode, image_text_deliverable: image_text)
       end
       return DENIED unless value['allow'] == true && value.key?('source')
+      if proposal[:name] == 'generate_video'
+        video_mode = value['video_mode']
+        return INCOMPLETE unless VIDEO_MODES.include?(video_mode)
+      end
       flags = value['omit_flags']
       return DENIED unless flags.is_a?(Array) && (flags - Array(proposal[:optional_flags])).empty?
       source = nil
@@ -189,7 +200,7 @@ module Agent
       Decision.new(true, source, value['single_result'] == true, value['multiple_instances'] == true,
                    flags, nil, public_query, prerequisite, single_statistic, image_mode, image_text, deliverable, deliverables, condition,
                    %w[generate_image google_search].include?(proposal[:name]) && value['image_reference_required'] == true,
-                   proposal[:name] == 'google_search' && value['image_show_results'] == true)
+                   proposal[:name] == 'google_search' && value['image_show_results'] == true, video_mode)
     rescue Timeout::Error
       TIMED_OUT
     rescue JSON::ParserError, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError

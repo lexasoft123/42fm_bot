@@ -29,7 +29,7 @@ module ChatContext
     # nil leaves the regular route available. A result keeps the lookup in
     # chat even if memory has no matches.
     def self.resolve(request, history:, chat_id:, message_id:)
-      return if photo_history_request?(request)
+      return if photo_history_request?(request) || video_history_request?(request)
 
       lookup = LOOKUP.match(request.to_s)
       return unless lookup
@@ -81,9 +81,17 @@ module ChatContext
     end
 
     def self.photo_history_request?(request)
+      history_media_request?(request, PHOTO_HISTORY_MEDIA)
+    end
+
+    def self.video_history_request?(request)
+      history_media_request?(request, /(?<![[:alpha:]])(?:видео[[:alpha:]]*|ролик[[:alpha:]]*|клип[[:alpha:]]*|videos?|clips?)(?![[:alpha:]])/i)
+    end
+
+    def self.history_media_request?(request, media)
       prose = request.to_s.gsub(/```.*?```|`[^`]*`|«[^»]*»|“[^”]*”|"[^"]*"/m, ' ')
       prose.split(NEXT_DIRECTIVE).any? do |part|
-        part.match?(PHOTO_HISTORY_SOURCE) && part.match?(PHOTO_HISTORY_MEDIA)
+        part.match?(PHOTO_HISTORY_SOURCE) && part.match?(media)
       end
     end
 
@@ -111,6 +119,6 @@ module ChatContext
                .select { |topic, fact| topic.to_s.match?(token) || fact.to_s.match?(token) }
     end
 
-    private_class_method :lookup_subject, :recent_mention?, :matching_facts
+    private_class_method :lookup_subject, :recent_mention?, :matching_facts, :history_media_request?
   end
 end

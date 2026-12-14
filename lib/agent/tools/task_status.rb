@@ -9,12 +9,13 @@ module Agent
     OMITTED = Object.new.freeze
 
     USER_FACING_TASK_TYPES = %w[
-      image_generate suno_generate suno_add_vocals suno_cover_audio
+      image_generate video_generate suno_generate suno_add_vocals suno_cover_audio
       suno_cover_art suno_wav_convert suno_separate_vocals web_search
     ].freeze
 
     ACTION_BY_TASK_TYPE = {
       'image_generate' => 'generate_image',
+      'video_generate' => 'generate_video',
       'suno_generate' => 'compose_song',
       'suno_add_vocals' => 'add_vocals',
       'suno_cover_audio' => 'cover_audio',

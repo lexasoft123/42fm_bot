@@ -7,12 +7,12 @@ class BackgroundTask < ActiveRecord::Base
 
   LIFECYCLE_PHASES = %w[queued processing retrying delivering persisting_delivery completed failed cancelled].freeze
   DELIVERY_STATUSES = %w[unknown pending delivered failed].freeze
-  AGENT_MEDIA_TYPES = %w[image_generate suno_generate suno_add_vocals suno_cover_audio
+  AGENT_MEDIA_TYPES = %w[image_generate video_generate suno_generate suno_add_vocals suno_cover_audio
                          suno_cover_art suno_wav_convert suno_separate_vocals].freeze
 
   scope :pending, -> { where(status: 'pending') }
 
-  def self.enqueue_agent_media!(context, task_type:, max_attempts:, params:, song_request_key: nil, image_reference_key: nil)
+  def self.enqueue_agent_media!(context, task_type:, max_attempts:, params:, song_request_key: nil, image_reference_key: nil, video_request_key: nil)
     origin = context[:message_id]
     if context[:user_initiated] && origin.is_a?(Integer) && origin.positive?
       params = params.merge(origin_message_id: origin)
@@ -21,9 +21,9 @@ class BackgroundTask < ActiveRecord::Base
     if task_type == 'image_generate' && params[:origin_message_id]
       attributes[:telegram_status_message_id] = 0
     end
-    key = { song_request_key: song_request_key, image_reference_key: image_reference_key }.compact
-    if key.any?
-      return find_or_create_by!(chat_id: context[:chat_id], **key) do |row|
+    keys = { song_request_key: song_request_key, image_reference_key: image_reference_key, video_request_key: video_request_key }.compact
+    if keys.any?
+      return find_or_create_by!(chat_id: context[:chat_id], **keys) do |row|
         row.assign_attributes(attributes)
       end
     end

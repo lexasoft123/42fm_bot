@@ -163,6 +163,34 @@ class ImageGenCatalogTest < Minitest::Test
     assert_equal 'qwen-image-3.0-pro/edit', atlas['image_edit_model']
   end
 
+  def test_shipped_opt_in_models_resolve_by_name_and_never_serve_as_automatic_fallbacks
+    common = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__))
+    Settings.image_gen = common.fetch('image_gen')
+    ImageGen::Catalog.reset!
+
+    assert_equal 'gpt-image-2.5-sunburst', ImageGen::Catalog.requested_key('через Sunburst')
+    assert_equal 'gpt-image-2.6-sunburst', ImageGen::Catalog.requested_key('в GPT Image 2.6')
+    assert_equal 'gpt-image-2.6-sunburst', ImageGen::Catalog.requested_key('используй Sunburst 2.6')
+    assert_equal ['gpt-image-2.6-sunburst'], ImageGen::Catalog.excluded_keys('без GPT Image 2.6 Sunburst')
+    assert_equal 'minimax-h3-image', ImageGen::Catalog.requested_key('через MiniMax H3')
+    assert_equal 'minimax-h3-image', ImageGen::Catalog.requested_key('using H3 Image')
+
+    routes = {
+      'gpt-image-2.6-sunburst' => 'openai/gpt-image-2.6-sunburst',
+      'minimax-h3-image' => 'minimax/h3-image',
+    }
+    routes.each do |key, prefix|
+      assert_includes ImageGen::Catalog.enum, key
+      assert_equal "#{prefix}/text-to-image", ImageGen::Catalog.model_id_for(key, :text_to_image)
+      assert_equal "#{prefix}/edit", ImageGen::Catalog.model_id_for(key, :edit)
+      assert_equal ImageGen::MAX_EDIT_IMAGES, ImageGen::Catalog.image_capacity(key)
+      assert_equal 'qwen-image-3-pro', ImageGen::Catalog.allowed_key(key)
+    end
+    excluded = ImageGen::Catalog.keys - routes.keys
+    assert_nil ImageGen::Catalog.allowed_key(nil, excluded)
+    assert_nil ImageGen::Catalog.capable_model_for(2, excluded: excluded)
+  end
+
   def test_enum_and_describe_options
     assert_equal %w[nano-banana-2 wan-2.7 qwen-image-3-pro gpt-image-2.5-sunburst flux-2-pro], ImageGen::Catalog.enum
     desc = ImageGen::Catalog.describe_options

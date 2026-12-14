@@ -3,16 +3,7 @@ require_relative '../agent/error_reporter'
 
 module ImageGen
   # Atlas Cloud image generation. Targets Atlas's uniform endpoint
-  # (POST /api/v1/model/generateImage + GET /api/v1/model/prediction/{id})
-  # and is named after the *platform*, not the model — switching from Wan to
-  # Seedream/Ideogram/Qwen-Image/etc. is a config change, not a code change.
-  #
-  # v1 hardcodes Wan 2.7's `input.prompt` request schema. Other Atlas models
-  # may use a flat `prompt` field; if we add such a model, branch on the model
-  # id (or split into a sub-adapter).
-  #
-  # SHELL: methods raise NotImplementedError until step 5 of the plan implements
-  # them. The adapter exists now so the registry in lib/image_gen.rb resolves.
+  # (POST /api/v1/model/generateImage + GET /api/v1/model/prediction/{id}).
   class AtlasAdapter < Adapter
     NAME = 'atlas'
 
@@ -49,8 +40,8 @@ module ImageGen
     #   edit body : { model: '...image-edit',    prompt: '...', <image field> }
     #
     # T2I SIZING IS PER-MODEL: Wan/nano-banana take width+height integers;
-    # Seedream and Qwen Image 3.0 take a single `size: "WIDTH*HEIGHT"` string;
-    # GPT Image 2.5 Sunburst takes `size: "WIDTHxHEIGHT"` (letter x).
+    # Seedream, Qwen Image 3.0 and MiniMax H3 take `size: "WIDTH*HEIGHT"`;
+    # GPT Image Sunburst takes `size: "WIDTHxHEIGHT"` (letter x).
     #
     # THE EDIT IMAGE FIELD IS PER-MODEL (this differs by model family — getting
     # it wrong makes the model silently ignore the source and regenerate from
@@ -58,8 +49,9 @@ module ImageGen
     #   - Wan 2.7          → singular  `image:  'data:...;base64,...'`  (confirmed live 2026-04-30)
     #   - nano-banana/*    → plural    `images: ['data:...;base64,...', ...]`  (confirmed live 2026-06-24)
     #   - seedream-v5.0/*  → plural    `images: ['data:...;base64,...', ...]`  (Atlas docs: up to 10 refs)
-    #   - gpt-image-2.5/*  → plural    `images: ['data:...;base64,...', ...]`  (Atlas docs: up to 16 refs)
+    #   - GPT Image Sunburst → plural  `images: ['data:...;base64,...', ...]`  (Atlas docs: up to 16 refs)
     #   - qwen-image-3.0/* → plural    `reference_image_urls: [...]`          (Atlas docs: up to 3 refs)
+    #   - minimax/h3-image/edit → plural `reference_images: [...]`            (Atlas docs: up to 16 refs)
     # All accept base64 data URIs (no public-URL/upload step). nano-banana &
     # Seedream accept up to ~10 images (combine); Qwen 3.0 accepts 3; Wan reads
     # a single image. Min res varies by model.
@@ -81,6 +73,8 @@ module ImageGen
         if edit_model.to_s.include?('qwen-image-3.0')
           raise ArgumentError, "Qwen Image 3.0 accepts at most 3 references" if data_uris.length > 3
           base.merge(reference_image_urls: data_uris)
+        elsif edit_model == 'minimax/h3-image/edit'
+          base.merge(reference_images: data_uris)
         elsif edit_model.to_s.match?(/nano-banana|seedream|gpt-image/)
           base.merge(images: data_uris)
         else
@@ -94,6 +88,8 @@ module ImageGen
         # 3.0 use `*`; Wan/nano-banana take width/height integers.
         if t2i_model.to_s.include?('gpt-image')
           base.merge(size: "#{@width}x#{@height}")
+        elsif t2i_model == 'minimax/h3-image/text-to-image'
+          base.merge(size: "#{@width}*#{@height}", enable_prompt_expansion: false)
         elsif t2i_model.to_s.match?(/seedream|qwen-image-3\.0/)
           base.merge(size: "#{@width}*#{@height}")
         else
@@ -133,9 +129,9 @@ module ImageGen
         reason = safe(data['error'].to_s)[0, 400]
         LOGGER.warn("AtlasAdapter: prediction #{safe(external_id)} failed: #{reason}")
         result = { failed: true, error: reason }
-        # Atlas's Green net check explicitly identifies a content rejection;
-        # do not infer moderation from generic provider errors.
-        result[:failure_reason] = 'moderation' if reason.match?(/\AGreen net check rejected image \((?:input|output)\)\z/i)
+        if reason.match?(/\A(?:Green net check rejected image \((?:input|output)\)\z|Content violates platform security policy and has been blocked(?:\.|\z))/i)
+          result[:failure_reason] = 'moderation'
+        end
         result
       else
         self.class.note_unknown_status(external_id, data['status'])

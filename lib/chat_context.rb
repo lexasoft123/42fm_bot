@@ -6,7 +6,7 @@ module ChatContext
                 'messages.role, messages.body, messages.attachment_file_id, ' \
                 'messages.attachment_mime_type, messages.attachment_title, ' \
                 'messages.attachment_performer, messages.attachment_duration, ' \
-                'messages.attachment_photo_file_id, ' \
+                'messages.attachment_photo_file_id, messages.attachment_video_file_id, ' \
                 'users.uid, users.name, users.first_name, users.last_name'.freeze
 
   def get_chat_context(chat_id, thread_id: nil, forum_chat: false, through_message_id: nil, include_reactions: false)
@@ -113,6 +113,7 @@ module ChatContext
     # The file_id itself stays DB-internal — it's an opaque handle and would
     # only bloat the context.
     h[:photo] = true if r.try(:attachment_photo_file_id)
+    h[:video] = true if r.try(:attachment_video_file_id)
     h[:who] = (r.role == 'bot') ? { name: 'Жзяцля' } : identity_for_row(r)
     h[:msg] = r.body
     h

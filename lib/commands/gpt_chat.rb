@@ -112,6 +112,7 @@ module Commands
           photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,
           reply_to_message_id: message.reply_to_message&.message_id,
           message_id: message.message_id,
+          video_references: video_references(photo_message, file_id, forum_chat: forum_chat),
           forum_thread_id: thread_id, forum_chat: forum_chat,
           private_chat: message.chat&.type == 'private', progress: progress
         )
@@ -266,6 +267,25 @@ module Commands
       scope = scope.where(message_thread_id: thread_id) if forum_chat
       file_id = scope.pick(:attachment_photo_file_id)
       [reply, file_id] if file_id && file_id == reply.document.file_id
+    end
+
+    def video_references(photo_message, photo_id, forum_chat:)
+      refs = {}
+      if photo_id && (!photo_message.chat || photo_message.chat.id == chat_id)
+        refs[photo_message.message_id] = { image_file_id: photo_id }
+      end
+      [message, message.reply_to_message].compact.each do |source|
+        next if source.chat && source.chat.id != chat_id
+        next if forum_chat && source.message_thread_id != message.message_thread_id
+
+        video = Message.video_attachment(source)
+        next unless video&.file_id
+
+        refs[source.message_id] ||= {}
+        refs[source.message_id][:video_file_id] = video.file_id
+        refs[source.message_id][:video_file_size] = video.file_size if video.respond_to?(:file_size)
+      end
+      refs
     end
 
     def private_no_prefix?

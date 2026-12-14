@@ -43,6 +43,8 @@ TEST_FILES := \
 	test/image_gen_adapter_test.rb \
 	test/image_gen_poll_error_test.rb \
 	test/image_gen_catalog_test.rb \
+	test/video_gen_handler_test.rb \
+	test/generate_video_tool_test.rb \
 	test/generate_image_tool_test.rb \
 	test/hindsight_skills_test.rb \
 	test/knowledge_base_test.rb \

@@ -215,7 +215,7 @@ module ImageGen
     def multi_image_default_key
       d = default_key
       return d if multi_image?(d)
-      keys.find { |k| multi_image?(k) } || d
+      keys.find { |key| available_without_request?(key) && multi_image?(key) } || d
     end
 
     # Maximum sources the actual backend accepts, within the shared limit.
@@ -225,7 +225,10 @@ module ImageGen
     end
 
     def capable_model_for(count, excluded: [])
-      ([default_key] + keys).uniq.find { |key| !excluded.include?(key) && edit_supported?(key) && image_capacity(key) >= count && ImageGen::ADAPTERS.key?(provider_for(key)) }
+      ([default_key] + keys).uniq.find do |key|
+        available_without_request?(key) && !excluded.include?(key) && edit_supported?(key) &&
+          image_capacity(key) >= count && ImageGen::ADAPTERS.key?(provider_for(key))
+      end
     end
 
     # Model names can be selections or exclusions. Match complete names and
@@ -234,12 +237,15 @@ module ImageGen
     def model_mentions(text)
       normalized = text.to_s.downcase.gsub(/нано[\s-]*банан(?:а|у|ы|ой|е)?/i, 'nano banana').gsub(/[-_]+/, ' ').gsub(/\s+/, ' ')
       aliases = keys.flat_map do |key|
-        name = key.downcase.tr('-_', ' ').gsub(/\s+/, ' ')
-        [[name, key, name.length]]
+        [key, *all[key]['aliases']].map do |label|
+          name = label.downcase.tr('-_', ' ').gsub(/\s+/, ' ')
+          [name, key, name.length]
+        end
       end
-      aliases += keys.filter_map do |key|
+      family_keys = keys.reject { |key| all[key]['opt_in'] }
+      aliases += family_keys.filter_map do |key|
         family = key.downcase.split('-').first
-        next if family.length < 3 || keys.count { |k| k.downcase.split('-').first == family } != 1
+        next if family.length < 3 || family_keys.count { |k| k.downcase.split('-').first == family } != 1
         [family, key, family.length]
       end
       sunburst = keys.find { |key| key.include?('sunburst') }
@@ -296,7 +302,12 @@ module ImageGen
     end
 
     def allowed_key(suggested, excluded = [])
-      ([suggested, default_key] + keys).compact.uniq.find { |key| entry(key) && !excluded.include?(key) }
+      ([suggested, default_key] + keys).compact.uniq.find { |key| available_without_request?(key) && !excluded.include?(key) }
+    end
+
+    def available_without_request?(key)
+      model = entry(key)
+      model && (key == default_key || !model['opt_in'])
     end
 
     # --- tool-schema derivation (called from ToolRegistry.definitions_for) ---

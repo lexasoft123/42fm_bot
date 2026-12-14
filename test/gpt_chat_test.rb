@@ -70,6 +70,27 @@ class GptChatMatchTest < BotTest
 
   def gpt(ctx) = Commands::GptChat.new(ctx)
 
+  def test_video_reference_context_uses_only_the_current_chat_and_topic
+    ctx = ctx_for('бот сделай ролик')
+    message = ctx.message
+    message.chat.id = ctx.chat_id
+    message.message_thread_id = 70
+    reply = msg(nil, type: 'supergroup')
+    reply.chat.id = ctx.chat_id
+    reply.message_id = 81
+    reply.message_thread_id = 70
+    reply.video = OpenStruct.new(file_id: 'clip-81', file_size: 600)
+    message.reply_to_message = reply
+
+    refs = -> { gpt(ctx).send(:video_references, nil, nil, forum_chat: true) }
+    assert_equal({ 81 => { video_file_id: 'clip-81', video_file_size: 600 } }, refs.call)
+    reply.message_thread_id = 71
+    assert_empty refs.call
+    reply.message_thread_id = 70
+    reply.chat.id = -100124
+    assert_empty refs.call
+  end
+
   # --- match? ---
 
   def test_private_bare_text_matches

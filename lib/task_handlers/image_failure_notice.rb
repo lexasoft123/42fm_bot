@@ -40,6 +40,7 @@ module ImageFailureNotice
   }.freeze
 
   REASON_NEXT_STEPS = {
+    'moderation' => 'Проверьте описание и исходные изображения.',
     'model_source_conflict' => 'Выберите модель для нескольких изображений или оставьте один исходник.',
     'edit_sources_unavailable' => 'Пришлите изображение ещё раз или ответьте на сообщение с исходником.',
     'drawing_context_unavailable' => 'Напишите, что именно нужно нарисовать, в самом запросе.',

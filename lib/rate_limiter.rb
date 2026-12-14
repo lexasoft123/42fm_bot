@@ -4,10 +4,12 @@ module RateLimiter
   # or separate_vocals.
   TASK_TYPES = {
     'image' => %w[image_generate],
+    'video' => %w[video_generate],
     'suno'  => %w[suno_generate suno_add_vocals suno_cover_audio suno_cover_art suno_separate_vocals]
   }.freeze
 
   RATE_LIMIT_REPLIES = {
+    'video' => ['Следующее видео можно запустить через %{mins} мин.'],
     'image' => [
       "Не части, %{mins} мин жди ещё.",
       "Харэ спамить, следующая картинка через %{mins} мин.",

@@ -426,14 +426,21 @@ class MessageResponder
     audio_src = message.audio || message.voice ||
                 (message.document if message.document&.mime_type&.start_with?('audio/'))
     photo_file_id = photo_attachment_file_id
+    video_src = Message.video_attachment(message)
     body ||= TelegramVisualAttachment.history_label(message)
     # Persist media-only messages too (no caption) so `Commands::GptChat`
     # can walk back through recent rows to find an earlier audio upload, and
     # the agent's `view_image` tool can fetch an earlier photo. Body for a
     # media-only row uses a stable marker so the agent's chat context shows
     # "[аудио]" / "[фото]" rather than empty.
-    return unless body || audio_src || photo_file_id
-    body ||= audio_src ? '[аудио]' : '[фото]'
+    return unless body || audio_src || photo_file_id || video_src
+    body ||= if audio_src
+      '[аудио]'
+    elsif video_src
+      '[видео]'
+    else
+      '[фото]'
+    end
 
     begin
       if message.edit_date && update_edited_message(body)
@@ -453,7 +460,9 @@ class MessageResponder
         attachment_title:     attachment_title_from(audio_src),
         attachment_performer: (audio_src.respond_to?(:performer) ? audio_src.performer : nil),
         attachment_duration:  (audio_src.respond_to?(:duration)  ? audio_src.duration  : nil),
-        attachment_photo_file_id: photo_file_id
+        attachment_photo_file_id: photo_file_id,
+        attachment_video_file_id: video_src&.file_id,
+        attachment_video_file_size: (video_src.file_size if video_src.respond_to?(:file_size))
       )
     rescue ActiveRecord::StatementInvalid => e
       raise unless db_locked?(e)

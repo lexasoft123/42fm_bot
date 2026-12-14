@@ -371,6 +371,9 @@ flux:
   api_url: 'https://api.bfl.ai'
   model: 'flux-2-pro'
 
+video_gen:
+  enabled: false  # Seedance 2.5 Flash uses image_gen.providers.atlas credentials when enabled.
+
 # Image generation provider registry. The handler picks the active adapter from
 # `provider` and snapshots the chosen name into background_tasks.params at
 # submit time (so a config flip mid-flight doesn't reroute polling). Switching
@@ -406,7 +409,8 @@ image_gen:
   # providers.<provider> above. `t2i`/`edit` are provider-specific model ids
   # threaded into adapter.submit(model:); `edit: false` means editing is unsupported.
   # Explicit unsupported choices fail; autonomous choices may switch. `desc` guides the
-  # agent's choice. `multi_image: true` → the model can EDIT/COMBINE several
+  # agent's choice. `opt_in: true` requires a named model request or an operator-set default.
+  # `aliases` lists alternate names that count as explicit requests. `multi_image: true` → the model can EDIT/COMBINE several
   # input images at once (for example nano-banana or Qwen 3); omitted ⇒ single input image only
   # (Wan/Flux accept one). The worker deduplicates bytes before applying limits:
   # Qwen accepts 3, the shared limit is 6, and at most 24 candidates are resolved.
@@ -444,6 +448,22 @@ image_gen:
       edit: 'openai/gpt-image-2.5-sunburst/edit'
       multi_image: true
       desc: 'OpenAI GPT Image 2.5 Sunburst (Atlas). Выбирай для точного редактирования, сохранения деталей и сложных инструкций. Умеет объединять несколько исходных картинок; обычно дороже Qwen.'
+    gpt-image-2.6-sunburst:
+      provider: atlas
+      t2i:  'openai/gpt-image-2.6-sunburst/text-to-image'
+      edit: 'openai/gpt-image-2.6-sunburst/edit'
+      multi_image: true
+      opt_in: true
+      aliases: ['GPT Image 2.6', 'Sunburst 2.6']
+      desc: 'OpenAI GPT Image 2.6 Sunburst (Atlas). Используй по явному запросу на версию 2.6. Подходит для сложных макетов и редактирования нескольких исходных картинок.'
+    minimax-h3-image:
+      provider: atlas
+      t2i:  'minimax/h3-image/text-to-image'
+      edit: 'minimax/h3-image/edit'
+      multi_image: true
+      opt_in: true
+      aliases: ['MiniMax H3', 'H3 Image']
+      desc: 'MiniMax H3 Image (Atlas). Используй по явному запросу. Более недорогая модель для генерации и редактирования по нескольким исходным картинкам.'
     nano-banana-pro:
       provider: closerouter
       t2i:  'google/nano-banana-pro'

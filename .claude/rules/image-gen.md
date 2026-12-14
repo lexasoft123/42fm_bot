@@ -12,6 +12,8 @@ For a context-dependent drawing, the agent can supply a visual brief that identi
 
 # Image generation gotchas
 
+- Atlas terminal content blocks with the explicit Green net or platform security policy rejection text supply the moderation reason. Safety-service outages keep their availability classification. The notice tells the user to review the inputs.
+
 Trap knowledge for the image-gen adapter layer (FLUX / Atlas Cloud / CloseRouter Nano Banana Pro). Reference: `docs/architecture.md` § Image generation.
 
 | Task | File |
