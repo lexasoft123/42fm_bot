@@ -816,6 +816,19 @@ class GptMasterBodyBuildingTest < BotTest
       'DeepSeek thinking shape is bare {type: enabled}, no Anthropic-style budget_tokens'
   end
 
+  def test_no_tool_turn_omits_empty_array_on_the_wire
+    captured = nil
+    post = lambda do |_url, opts|
+      captured = JSON.parse(opts[:body])
+      FakeResponse.new(200, 'choices' => [{ 'message' => { 'content' => 'ok' }, 'finish_reason' => 'stop' }])
+    end
+    HTTPartyStub.with_post(post) do
+      client = GptMaster.new([{ role: 'user', content: 'hi' }], setting: 'openai', system_prompt: 'Be brief.')
+      assert_equal 'ok', client.call_raw(tools: []).dig('choices', 0, 'message', 'content')
+    end
+    refute captured.key?('tools')
+  end
+
   def test_extraction_can_disable_extended_thinking_per_request
     messages = [{ role: 'user', content: 'extract' }]
     extract = GptMaster.new(messages, setting: 'deepseek_thinking', extended_thinking: false)

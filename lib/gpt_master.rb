@@ -72,7 +72,7 @@ class GptMaster
 
   def call_raw(tools: [], progress: nil, &answer_preview)
     body = build_body
-    body[:tools] = attach_tool_cache_control(tools)
+    body[:tools] = attach_tool_cache_control(tools) unless tools.empty?
     if progress
       body[:stream] = true
       body[:stream_options] = { include_usage: true } unless anthropic?
