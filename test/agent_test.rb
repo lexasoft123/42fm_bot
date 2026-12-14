@@ -4493,6 +4493,16 @@ class RunnerTest < BotTest
     end
   end
 
+  def test_memory_reply_cannot_link_a_recalled_name_to_an_unrelated_speaker
+    Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
+    Agent::ToolRegistry.register(name: 'knowledge_search', description: 'facts', effect: :external_read,
+      handler: ->(*) { 'Вела Лада.' })
+    context = [{ who: { uid: 42, username: 'mirafm' } }].to_json
+    FakeGptMaster.enqueue(anthropic_tool_call('knowledge_search', { 'query' => 'эфир' }),
+                          anthropic_text('[Лада](tg://user?id=42) и [@mirafm](tg://user?id=42)'))
+    assert_equal 'Лада и [@mirafm](tg://user?id=42)', build_runner(text: 'Кто у нас вёл эфир?', user: @user, context: context).run
+  end
+
   def test_identity_links_are_restricted_to_current_context
     context = [{ who: { uid: 42 } }].to_json
     FakeGptMaster.enqueue(anthropic_text('[Друг](tg://user?id=42) [Кто](tg://user?id=999) [Ноль](tg://user?id=0)'))

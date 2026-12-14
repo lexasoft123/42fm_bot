@@ -1,3 +1,4 @@
+require 'ostruct'
 require_relative 'test_helper'
 require_relative '../lib/chat_context'
 require_relative '../lib/embedding_service'
@@ -12,6 +13,32 @@ class HindsightSkillsTest < BotTest
     super
     Settings.define_singleton_method(:knowledge) { {} } unless Settings.respond_to?(:knowledge)
     Settings.define_singleton_method(:_settings) { self } unless Settings.respond_to?(:_settings)
+  end
+
+  def test_native_ranking_keeps_semantic_prior_and_rewards_distinct_words_and_exact_handles
+    rows = ['mirafm2 первый эфир', 'Ведущая @mirafm первый эфир на Маяке', 'Новости', 'mirafm2 отвечает'].each_with_index.map do |body, i|
+      OpenStruct.new(id: i, topic: 'Радио', content: body)
+    end
+    assert_equal rows, HindsightFactRanker.rank('программа дня', rows)
+    assert_equal rows[1], HindsightFactRanker.rank('@mirafm первый эфир на Маяке', rows).first
+    assert_equal rows[0], HindsightFactRanker.rank('@mirafm2', rows).first
+    bare = OpenStruct.new(topic: 'Coffee', content: 'Кофе')
+    handle = OpenStruct.new(topic: 'Радио', content: '@coffee ведёт эфир')
+    assert_equal handle, HindsightFactRanker.rank('@coffee', [bare, handle]).first
+    assert_empty HindsightFactRanker.rank('эфир', [])
+  end
+
+  def test_answer_overlap_excludes_the_question_and_does_not_claim_paraphrases
+    rows = [OpenStruct.new(id: 1, content: 'Первый эфир Лады начался после заката'),
+            OpenStruct.new(id: 2, content: 'Первый эфир Лады был в субботу')]
+    rows.each { |r| r.topic = 'Лада' }
+    clipped = HindsightFactRanker.visible(rows, 20)
+    assert_equal [1], clipped.keys
+    assert_empty HindsightFactRanker.overlap('Он начался после заката.', '', clipped)
+    rows = HindsightFactRanker.visible(rows, 2000)
+    assert_equal [1], HindsightFactRanker.overlap('Он начался после заката.', 'Первый эфир Лады', rows)
+    assert_empty HindsightFactRanker.overlap('Первый эфир Лады', 'Первый эфир Лады', rows)
+    assert_empty HindsightFactRanker.overlap('Вечером.', '', rows)
   end
 
   def test_native_facts_feed_context_and_search_without_embedding_and_preserve_rank

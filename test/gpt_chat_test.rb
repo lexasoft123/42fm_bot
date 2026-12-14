@@ -526,6 +526,38 @@ class GptChatExecuteTest < BotTest
     refute source.key?('quote')
   end
 
+  def test_native_followup_recovers_implicit_subject_through_text_replies_only_in_this_topic
+    chat = -100123
+    Message.create!(chat_id: chat, message_id: 65, message_thread_id: 1, body: 'Соседняя тема')
+    Message.create!(chat_id: chat, message_id: 66, message_thread_id: 2, reply_to_message_id: 65, body: 'Лада вела эфир на Маяке')
+    Message.create!(chat_id: chat, message_id: 67, message_thread_id: 2, reply_to_message_id: 66, body: 'Это был её дебют?')
+    Message.create!(chat_id: chat, message_id: 68, message_thread_id: 2, reply_to_message_id: 67, body: 'Да')
+    Message.create!(chat_id: -200, message_id: 66, message_thread_id: 2, body: 'Другой чат')
+    c = command('бот А когда это было?', type: 'supergroup')
+    m = c.send(:message)
+    m.chat.is_forum = true
+    m.message_thread_id = 2
+    m.reply_to_message = OpenStruct.new(message_id: 68, message_thread_id: 2, text: 'Да', from: OpenStruct.new(id: 50))
+    HindsightMemory.stub(:fact_search?, true) { c.execute }
+    rows = JSON.parse(Agent::Runner.last_kwargs[:context])
+    assert_equal [66, 67, 68], rows.map { |r| r['id'] }
+    assert_equal 'Лада вела эфир на Маяке', rows.first['msg']
+    assert_equal 67, rows.last['reply_to']
+  end
+
+  def test_native_chain_keeps_the_subject_before_the_nearest_linked_photo
+    Message.create!(chat_id: -100123, role: 'user', message_id: 70, body: 'Лада, эфир на Маяке')
+    Message.create!(chat_id: -100123, role: 'user', message_id: 71, reply_to_message_id: 70, attachment_photo_file_id: 'photo')
+    Message.create!(chat_id: -100123, role: 'bot', message_id: 72, reply_to_message_id: 71, body: 'Студия')
+    c = command('бот А когда это было?', type: 'supergroup')
+    bot_id = Settings.telegram['token'].split(':').first.to_i
+    c.send(:message).reply_to_message = OpenStruct.new(message_id: 72, from: OpenStruct.new(id: bot_id), text: 'Студия')
+    HindsightMemory.stub(:fact_search?, true) { c.execute }
+    rows = JSON.parse(Agent::Runner.last_kwargs[:context])
+    assert_equal [70, 71, 72], rows.map { |r| r['id'] }
+    assert_equal 71, rows.last['linked_photo_id']
+  end
+
   def test_text_followup_preserves_original_photo_without_preloading_pixels
     chat_id = -100123
     Message.create!(chat_id: chat_id, role: 'user', message_id: 71, attachment_photo_file_id: 'photo')

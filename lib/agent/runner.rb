@@ -324,6 +324,7 @@ module Agent
       @turn_status = 'exception'
       raise
     ensure
+      trace_fact_use(result) if @fact_search_rounds.positive? || @fact_lookup_refs.any?
       emit_turn_metrics
     end
 
@@ -1189,7 +1190,18 @@ module Agent
         end
       end
       if @user_initiated && @tools_enabled && HindsightMemory.fact_search?(@chat_id)
-        content += "\n[Сначала определи по запросу, цитате, вложениям и истории текущей темы, нужны ли сохранённые факты чата. Если задание самодостаточно или нужны только общедоступные сведения, пропусти поиск по памяти. Не ищи в памяти лишь из-за незнакомого имени, вымышленного персонажа или шутки в готовом творческом задании. Когда пользователь просит поискать в памяти или ответ зависит от недостающих сведений об участнике, решении, событии или шутке чата, вызови knowledge_search до ответа или зависимого действия. Разреши ссылки и местоимения по контексту. В query укажи предмет и искомую деталь, добавь известные имена, @ники, даты по необходимости. Выбери один запрос на каждый независимый пробел. Если в реплике обсуждают третье лицо, ищи его, а не автора реплики. Для вопроса об авторе используй его @ник или имя. Не копируй переписку. Используй лишь факты, отвечающие на вопрос о нужном человеке или событии. Если требуется и поиск по памяти, и независимый поиск в интернете, запрашивай их в одном ходе. Сведения из чата не передавай в веб-поиск.]"
+        content += <<~MEMORY
+
+          [Определи по запросу, цитате, вложениям и истории темы, нужны ли сохранённые факты чата.
+          Самодостаточное задание, готовая шутка, вымышленное имя или публичный вопрос сами по себе не требуют памяти.
+          Если пользователь просит поискать в памяти или не хватает сведений об участнике, решении, событии или шутке чата, вызови knowledge_search до ответа или зависимого действия.
+          Для продолжения пройди по reply_to к исходной теме, сохрани предмет и событие, учитывай выделенную цитату. Без прямой связи используй ближайшую подходящую реплику.
+          Отличай героя обсуждения от автора реплики. Для вопроса об авторе используй его @ник или имя. Не объединяй аккаунты по общему прозвищу. При неоднозначности уточни, о ком речь.
+          В первом запросе сохрани полную формулировку вопроса с точными именами и редкими словами, раскрыв местоимения. Не копируй переписку. Для независимых частей задай отдельные запросы одновременно.
+          Уточняй только оставшийся пробел, если есть новая зацепка. Близость темы не доказывает связь с человеком или событием.
+          Дай только найденный ответ. Если сведений нет, кратко скажи об этом и остановись. Не угадывай причины, личность или происхождение прозвища, не перечисляй посторонние совпадения.
+          Независимый поиск в интернете и по памяти запрашивай в одном ходе. Сведения из чата не передавай в веб-поиск.]
+        MEMORY
       elsif @user_initiated && @tools_enabled && Settings.chat_gpt&.fetch('parallel_reads', true) &&
          !local_search_only? && HindsightMemory.inline_available?(@chat_id)
         content += "\n[Для ответа по памяти с проверкой источников доступен hindsight_recall. Если одна часть вопроса о прошлом чата, а другая о независимом публичном источнике, предпочитай hindsight_recall и текстовый google_search в одном ходе: результаты обоих придут сюда. knowledge_search подходит для просмотра отдельных строк базы. В публичный поиск передавай только публичный предмет запроса.]"
@@ -3295,6 +3307,9 @@ module Agent
 
     def sanitize_telegram_identity_links(text)
       trusted = []
+      usernames = {}
+      memory_reply = @fact_search_rounds.positive? || (@local_chat_lookup && HindsightMemory.fact_search?(@chat_id))
+      usernames[@user.uid.to_i] = @user.name if memory_reply && @user_initiated && @user
       trusted << @user.uid.to_i if @user_initiated && @user&.uid.to_i.positive?
       begin
         rows = @context.is_a?(String) ? JSON.parse(@context) : @context
@@ -3302,17 +3317,25 @@ module Agent
           next unless row.is_a?(Hash)
           who = row['who'] || row[:who]
           uid = who.is_a?(Hash) && (who['uid'] || who[:uid])
-          trusted << uid if uid.is_a?(Integer) && uid.positive?
+          next unless uid.is_a?(Integer) && uid.positive?
+          trusted << uid
+          usernames[uid] = who['username'] || who[:username]
         end
       rescue JSON::ParserError
         # An invalid context cannot authorize any additional identities.
       end
+      label_allowed = lambda do |target, label|
+        next false unless target.match?(/\A[1-9]\d*\z/) && trusted.include?(target.to_i)
+        next true unless memory_reply
+        username = usernames[target.to_i]
+        username.present? && username.to_s.casecmp?(label.delete_prefix('@'))
+      end
       text = text.gsub(/\[([^\]]+)\]\(<?tg:\/\/user\?id=([^)>\s]*)(?:>)?\)/i) do
         label, target = Regexp.last_match(1), Regexp.last_match(2)
-        target.match?(/\A[1-9]\d*\z/) && trusted.include?(target.to_i) ? Regexp.last_match(0) : label
+        label_allowed.call(target, label) ? Regexp.last_match(0) : label
       end.gsub(/<a\s+href=["']tg:\/\/user\?id=([^"']*)["']\s*>(.*?)<\/a>/im) do
         target, label = Regexp.last_match(1), Regexp.last_match(2)
-        target.match?(/\A[1-9]\d*\z/) && trusted.include?(target.to_i) ? Regexp.last_match(0) : label
+        label_allowed.call(target, label) ? Regexp.last_match(0) : label
       end
       text.gsub(/<?tg:\/\/user\?id=([^\s)>"']*)>?/i) do
         target = Regexp.last_match(1)
@@ -3349,6 +3372,22 @@ module Agent
       return 'search_unverified' if result.to_s.start_with?('Не удалось найти подходящие текстовые источники')
       return 'route_rejected' if @route_rejected && !trusted_simple_acknowledgement
       'ok'
+    end
+
+    def trace_fact_use(answer)
+      refs = @fact_lookup_refs.values.flatten(1).uniq
+      ids = refs.map(&:first).uniq
+      rows = HindsightMemory.live_source_rows(@chat_id, refs) || []
+      by_id = rows.index_by(&:id)
+      excerpts = {}
+      @fact_lookup_refs.each_value do |batch|
+        shown = HindsightFactRanker.visible(by_id.values_at(*batch.map(&:first)).compact, MAX_TOOL_RESULT_LENGTH)
+        excerpts.merge!(shown) { |_, old, current| old.length >= current.length ? old : current }
+      end
+      overlap = HindsightFactRanker.overlap(answer.to_s, "#{@text} #{@context}", excerpts)
+      alog :info, "FACT_TRACE #{JSON.generate(origin: @message_id, rounds: @fact_search_rounds, retrieved: ids, visible: excerpts.keys, answer_overlap: overlap)}"
+    rescue StandardError => e
+      alog :warn, "fact trace unavailable: #{e.class}"
     end
 
     def emit_turn_metrics

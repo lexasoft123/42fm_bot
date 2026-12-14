@@ -1,3 +1,4 @@
+require_relative 'hindsight_fact_ranker'
 require 'socket'
 require 'digest'
 require 'securerandom'
@@ -45,9 +46,9 @@ module HindsightMemory
     facts = refs == [] ? [] : live_source_rows(chat_id, refs)
     raise IOError unless facts
 
-    matches = facts.drop(offset).first(top_k)
+    matches = HindsightFactRanker.rank(request[:question], facts).drop(offset).first(top_k)
     elapsed = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
-    LOGGER.info "[chat=#{chat_id}] hindsight_facts: matches=#{matches.size} total_ms=#{elapsed}" if defined?(LOGGER)
+    LOGGER.info "[chat=#{chat_id}] hindsight_facts: matches=#{matches.size} total_ms=#{elapsed} ids=#{matches.map(&:id).join(',')}" if defined?(LOGGER)
     matches
   rescue SystemCallError, IOError, Timeout::Error, JSON::ParserError
     LOGGER.warn "[chat=#{chat_id}] hindsight_facts: unavailable" if defined?(LOGGER)

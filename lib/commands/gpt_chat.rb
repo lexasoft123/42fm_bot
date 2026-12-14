@@ -93,7 +93,10 @@ module Commands
       audio = attached_audio
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
       history = context_with_live_reply(get_chat_context, reply_source)
-      history = context_with_linked_photo(history, reply_source, thread_id, forum_chat: forum_chat) unless photo_message || visual_message
+      if HindsightMemory.fact_search?(chat_id) || !(photo_message || visual_message)
+        history = context_with_reply_chain(history, reply_source, thread_id, forum_chat: forum_chat,
+                                           link_photo: !(photo_message || visual_message))
+      end
       local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
       if local_lookup&.clarify
         return CommandResult.text('Раздели запрос на то, что искать в истории и фактах чата, и отдельный запрос для интернета.',
@@ -198,32 +201,41 @@ module Commands
     # Telegram's embedded reply may omit its own parent. Reconstruct the
     # actual chain from persisted links so a correction can still refer to
     # the original image, even after several text-only replies.
-    def context_with_linked_photo(context, reply_source, thread_id, forum_chat:)
-      return context unless reply_source&.fetch('role') == 'bot'
+    def context_with_reply_chain(context, reply_source, thread_id, forum_chat:, link_photo:)
+      return context unless reply_source
+      native = HindsightMemory.fact_search?(chat_id)
+      bot_reply = reply_source['role'] == 'bot'
+      return context unless native || bot_reply
 
       rows = JSON.parse(context)
       scope = Message.where(chat_id: chat_id)
       scope = scope.where(message_thread_id: thread_id) if forum_chat
       scope = scope.left_outer_joins(:user).select(ChatContext::SELECT_COLS)
+      indexed = rows.index_by { |row| row['id'] }
       id = reply_source.fetch('id')
-      ancestors = []
-      6.times do
-        record = scope.find_by(message_id: id)
-        break unless record
-        if id != reply_source.fetch('id')
-          ancestors << ChatContext.serialize_msg(record)
-          if record.attachment_photo_file_id.present?
-            reply = rows.find { |row| row.is_a?(Hash) && row['id'] == reply_source.fetch('id') }
-            reply['linked_photo_id'] = id
-            missing = ancestors.reject { |ancestor| rows.any? { |row| row.is_a?(Hash) && row['id'] == ancestor[:id] } }
-            return JSON.generate(missing.reverse + rows)
-          end
-        end
-        parent = record.reply_to_message_id
+      reply = indexed.fetch(id)
+      parent = reply['reply_to'] || scope.find_by(message_id: id)&.reply_to_message_id
+      reply['reply_to'] ||= parent if native && parent
+      missing = []
+      5.times do
         break unless parent.is_a?(Integer) && parent.positive? && parent < id
         id = parent
+        ancestor = indexed[id]
+        unless ancestor
+          record = scope.find_by(message_id: id)
+          break unless record
+          ancestor = ChatContext.serialize_msg(record).stringify_keys
+          missing << ancestor
+        end
+        if link_photo && bot_reply && ancestor['photo']
+          reply['linked_photo_id'] ||= id
+          break unless native
+        end
+        parent = ancestor['reply_to']
       end
-      context
+      return context unless native || reply['linked_photo_id']
+
+      JSON.generate(missing.reverse + rows)
     end
 
     def knowledge_query(text, reply_source)
