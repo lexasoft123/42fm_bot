@@ -15,6 +15,7 @@ Agent::ToolRegistry.register(
     'instrumental'  => { type: 'boolean', description: 'true если нужен инструментальный кавер в НОВОМ стиле (без вокала), e.g. "сделай инструментальную джаз-версию", или исходный трек инструментальный и пользователь не просит добавить вокал. По умолчанию false (с вокалом). При instrumental=true `lyrics`/`topic` игнорируются. Если нужен минус/караоке САМОЙ записи (оригинальная музыка без голоса) — это не сюда, а separate_vocals.' },
     'with_cover_art' => { type: 'boolean', separate_consent: true, description: 'true если пользователь хочет ещё и обложку. См. compose_song.' },
     'model'         => SUNO_MODEL_PARAM,
+    'max_mode' => SUNO_MAX_MODE_PARAM,
     'retry_of_task_id' => { type: 'integer', optional: true, description: 'Только для ПОВТОРА неудавшегося кавера: номер task из служебного события cover_failed ("task #N"). Берёт исходник и параметры той задачи (пустые аргументы заполнятся из неё), так что повтор работает и без прикреплённого файла.' },
   },
   handler: ->(args, ctx) {
@@ -37,7 +38,8 @@ Agent::ToolRegistry.register(
     end
     rp = retry_src ? retry_src.params_hash : {}
     arg = ->(key) { v = args[key].to_s; v.strip.empty? ? rp[key].to_s : v }
-    model, model_error = SunoToolModel.resolve(args['model'], inherited: rp['model'])
+    max_mode = args['max_mode'] == true
+    model, model_error = SunoToolModel.resolve(args['model'], inherited: rp['model'], max_mode: max_mode)
     next model_error if model_error
 
     upload_url = args['upload_url'].to_s.strip
@@ -69,7 +71,7 @@ Agent::ToolRegistry.register(
       mins = RateLimiter.minutes_until_free(ctx[:chat_id], 'suno', role: role)
       next Agent::ToolResult.deferred(
         user_text:    RateLimiter.reply(ctx[:chat_id], 'suno', role: role),
-        intent:       "сделать кавер через #{mins} мин: #{(args['title'] || 'трек').to_s.slice(0, 80)}#{retry_src ? " (cover_audio с retry_of_task_id=#{retry_src.id})" : ''}#{SunoToolModel.intent_suffix(model)}",
+        intent:       "сделать кавер через #{mins} мин: #{(args['title'] || 'трек').to_s.slice(0, 80)}#{retry_src ? " (cover_audio с retry_of_task_id=#{retry_src.id})" : ''}#{SunoToolModel.intent_suffix(model, max_mode: max_mode)}",
         retry_in_min: mins
       )
     end
@@ -120,6 +122,7 @@ Agent::ToolRegistry.register(
         instrumental:     args['instrumental'] == true || rp['instrumental'] == true,
         with_cover_art:   args['with_cover_art'] == true,
         model:            model, # validated; a retry keeps the failed task's model unless overridden
+        max_mode:         max_mode,
         retry_of_task_id: retry_src&.id,
         forum_thread_id:  ctx[:forum_thread_id] || rp['forum_thread_id'],
         user_uid:         ctx[:user]&.uid,

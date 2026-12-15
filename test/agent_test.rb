@@ -5941,7 +5941,31 @@ class RunnerTest < BotTest
     assert_equal 12, tctx[:forum_thread_id]
   end
 
-  # An attachment supplies metadata for the model and a file ID for tools.
+  def test_suno_max_mode_requires_independent_authorization
+    require_relative '../lib/rate_limiter'
+    stub_settings!(auth: { 'rate_limits' => {} }, suno: { 'model' => 'V6_1_WILD', 'models' => %w[V6_1_WILD V6_1] })
+    load File.expand_path('../lib/agent/tools/suno.rb', __dir__)
+    cases = [
+      ['Спой про маяк на 6.1 в хорошем качестве', [], false],
+      ['Спой про маяк на 6.1 без Max Mode', ['max_mode'], false],
+      ['Спой про маяк на 6.1 в Max Mode', [], true],
+      ['Спой про маяк на 6.1 в режиме Макс', [], true]
+    ]
+    cases.each_with_index do |(text, omitted, requested), index|
+      FakeGptMaster.tool_decision = lambda do |proposal|
+        assert_equal ['max_mode'], proposal['optional_flags']
+        { allow: true, source: nil, omit_flags: omitted }
+      end
+      args = { 'title' => 'Маяк', 'theme' => 'маяк', 'model' => 'v6_1', 'max_mode' => true }
+      FakeGptMaster.enqueue(anthropic_tool_call('compose_song', args), anthropic_text('В очереди.'))
+      build_runner(text: text, user: @user, chat_id: 100 + index, message_id: 501).run
+      tasks = BackgroundTask.where(task_type: 'suno_generate')
+      assert_equal index + 1, tasks.count
+      assert_equal 'V6_1', tasks.last.params_hash['model']
+      assert_equal requested, tasks.last.params_hash.fetch('max_mode', false)
+    end
+  end
+
   def test_one_song_with_an_explanation_has_a_stable_job_key_on_retry
     require_relative '../lib/suno_client'
     require_relative '../lib/rate_limiter'

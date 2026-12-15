@@ -66,7 +66,8 @@ class SunoTaskHandler
         style:         styles.compact.join(', ').slice(0, MAX_STYLE_LENGTH),
         negative_tags: p['negative_tags'].to_s,
         vocal_gender:  p['vocal_gender'],
-        model:         p['model']
+        model:         p['model'],
+        max_mode:      p['max_mode'] == true
       )
     rescue => e
       return bail_or_retry(task, api, p, 'submit_failures', MAX_SUBMIT_FAILURES, "submit add_vocals: #{e.message}", raise_on_retry: e)
@@ -124,7 +125,8 @@ class SunoTaskHandler
         negative_tags: p['negative_tags'].to_s,
         vocal_gender:  p['vocal_gender'],
         instrumental:  p['instrumental'] == true,
-        model:         p['model']
+        model:         p['model'],
+        max_mode:      p['max_mode'] == true
       )
     rescue => e
       return bail_or_retry(task, api, p, 'submit_failures', MAX_SUBMIT_FAILURES, "submit cover_audio: #{e.message}", raise_on_retry: e)
@@ -243,10 +245,11 @@ class SunoTaskHandler
   def song_submission(params)
     { title: params['title'], lyrics: params['lyrics'], tags: params['tags'],
       negative_tags: params['negative_tags'].to_s, instrumental: params['instrumental'] == true,
-      model: params['submit_model'] }
+      model: params['submit_model'], max_mode: params['max_mode'] == true }
   end
 
   def known_song_submit_failure?(error)
+    return true if error.is_a?(SunoClient::UnsupportedMaxMode)
     return true if TaskDeliveryErrors.pre_send_connection_error?(error)
 
     code = error.message[/\ASuno \/api\/v1\/generate failed: (?:code=)?(4\d{2})(?=\s|\z)/, 1].to_i
@@ -322,7 +325,7 @@ class SunoTaskHandler
     # SunoClient#submit_error): retrying can't help, and re-raising would let
     # TaskRunner fail the task with a raw "Ошибка: …" and no agent_event.
     # Fail here with the (URL-redacted) detail instead.
-    if TaskRunner.permanent_error?(raise_on_retry)
+    if raise_on_retry.is_a?(SunoClient::UnsupportedMaxMode) || TaskRunner.permanent_error?(raise_on_retry)
       LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: #{counter} permanent rejection, not retrying: #{safe_reason}"
       mark_failed_and_notify(task, api, counter.sub(/_failures\z/, '_rejected'), error_detail: safe_reason)
       return :failed

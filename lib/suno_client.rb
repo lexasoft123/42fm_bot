@@ -101,7 +101,9 @@ class SunoClient
 
   # Used only when settings carry no `suno.model`. The old 'V4' fallback had
   # tighter limits (lyrics 3000 / style 200 / title 80) than our prompts assume.
-  DEFAULT_MODEL = 'V6_WILD'
+  DEFAULT_MODEL = 'V6_1_WILD'
+  class UnsupportedMaxMode < ArgumentError; end
+  MAX_MODE_MODELS = %w[V6 V6_MINI V6_WILD V6_1 V6_1_WILD].freeze
 
   def initialize
     @base_url = Settings.suno['api_url']
@@ -158,12 +160,23 @@ class SunoClient
     @model
   end
 
+  def generation_options(model, max_mode)
+    options = { model: resolve_model(model) }
+    return options unless max_mode == true
+
+    unless MAX_MODE_MODELS.include?(options[:model])
+      raise UnsupportedMaxMode, "Max Mode is unavailable for #{options[:model]}"
+    end
+    options.merge(maxMode: true)
+  end
+  private :generation_options
+
   # Submit song generation request. Returns task_id string.
   # `negative_tags` is omitted from the POST body when empty (as in
   # cover_audio; add_vocals is the exception — the field is required there).
-  def submit(title:, lyrics:, tags:, negative_tags: '', instrumental: false, model: nil)
+  def submit(title:, lyrics:, tags:, negative_tags: '', instrumental: false, model: nil, max_mode: false)
     body = { customMode: true, style: tags, title: title,
-             model: resolve_model(model), instrumental: instrumental,
+             **generation_options(model, max_mode), instrumental: instrumental,
              callBackUrl: 'https://example.com/noop' }
     body[:prompt] = lyrics unless instrumental
     body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
@@ -179,12 +192,13 @@ class SunoClient
   # the input, no opt-out), so we omit them deliberately. Unlike the other
   # submits, `negativeTags` needs a nonempty value. Suno rejects a blank
   # value without a task ID, so use a vocal-appropriate default.
-  def add_vocals(upload_url:, title:, style:, lyrics: nil, prompt: nil, negative_tags: '', vocal_gender: nil, model: nil)
+  def add_vocals(upload_url:, title:, style:, lyrics: nil, prompt: nil, negative_tags: '', vocal_gender: nil,
+                 model: nil, max_mode: false)
     exclusions = negative_tags.to_s.strip
     exclusions = 'instrumental only' if exclusions.empty?
     body = { uploadUrl: upload_url, title: title, style: style,
              negativeTags: exclusions,
-             model: resolve_model(model), callBackUrl: 'https://example.com/noop' }
+             **generation_options(model, max_mode), callBackUrl: 'https://example.com/noop' }
     body[:lyrics] = lyrics unless lyrics.to_s.empty?
     body[:prompt] = prompt if body[:lyrics].nil? && !prompt.to_s.empty?
     body[:vocalGender]  = vocal_gender  if vocal_gender
@@ -203,10 +217,10 @@ class SunoClient
   # `instrumental: true` skips vocals entirely; `prompt` then describes mood/
   # instrumentation only (no vocals to sing).
   def cover_audio(upload_url:, style:, title:, prompt:, custom_mode:,
-                  negative_tags: '', vocal_gender: nil, instrumental: false, model: nil)
+                  negative_tags: '', vocal_gender: nil, instrumental: false, model: nil, max_mode: false)
     body = { uploadUrl: upload_url, customMode: custom_mode, instrumental: instrumental,
              style: style, title: title, prompt: prompt,
-             model: resolve_model(model), callBackUrl: 'https://example.com/noop' }
+             **generation_options(model, max_mode), callBackUrl: 'https://example.com/noop' }
     body[:lyrics] = prompt if custom_mode && !instrumental && !prompt.to_s.empty?
     body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
     body[:vocalGender]  = vocal_gender  if vocal_gender && !instrumental
@@ -525,7 +539,7 @@ class SunoClient
   def post_for_task_id(path, **body)
     t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     resp = HTTParty.post("#{@base_url}#{path}", body: body.to_json, headers: headers, timeout: 30)
-    LOGGER.debug "#{self.class.name}#post #{path} took=#{((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round}ms code=#{resp.code}#{body[:model] ? " model=#{body[:model]}" : ''}"
+    LOGGER.debug "#{self.class.name}#post #{path} took=#{((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round}ms code=#{resp.code}#{body[:model] ? " model=#{body[:model]} max_mode=#{body[:maxMode] == true}" : ''}"
     raise submit_error(path, resp.code, resp.body) unless resp.code == 200
 
     parsed = resp.parsed_response

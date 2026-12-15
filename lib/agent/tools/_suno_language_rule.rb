@@ -35,7 +35,12 @@ SUNO_NEGATIVE_TAGS_DESC = 'Опционально: чего НЕ хотим в �
 SUNO_MODEL_PARAM = {
   type: 'string', optional: true,
   enum_source: -> { (SunoClient.allowed_models rescue nil) },
-  description: 'Модель Suno. НЕ указывай, если пользователь не просил конкретную — по умолчанию V6_WILD (новая v6 в экспериментальном, самом креативном режиме). V6 — стандартная v6, предсказуемее ("обычная v6", "без экспериментов"). V5_5 — старая версия, только по явной просьбе ("на 5.5", "пятой версией", "как раньше звучало").',
+  description: 'Модель Suno. Без явной просьбы оставь пустой. По умолчанию V6_1_WILD (6.1 Wild, больше различий между мелодиями). Для обычной 6.1 выбери V6_1. Прежние версии по запросу: 6 Wild — V6_WILD, обычная 6 — V6, 5.5 — V5_5.',
+}.freeze
+
+SUNO_MAX_MODE_PARAM = {
+  type: 'boolean', optional: true, separate_consent: true,
+  description: 'Только по явной просьбе включить Max Mode. Стабильнее вокал и стиль, цена вдвое выше. По умолчанию выключен. Для V5_5 недоступен.',
 }.freeze
 
 # Validates a tool call's `model` in the listen loop, before any task exists:
@@ -49,7 +54,17 @@ SUNO_MODEL_PARAM = {
 module SunoToolModel
   module_function
 
-  def resolve(requested, inherited: nil)
+  def resolve(requested, inherited: nil, max_mode: false)
+    model, error = resolve_model(requested, inherited)
+    return [model, error] if error || !max_mode
+
+    effective = model || Settings.suno['model'] || SunoClient::DEFAULT_MODEL
+    return [effective, nil] if SunoClient::MAX_MODE_MODELS.include?(effective)
+
+    [nil, "Max Mode недоступен на #{effective}. Уточни у пользователя, сменить модель или отключить Max Mode."]
+  end
+
+  def resolve_model(requested, inherited)
     req = requested.to_s.strip
     if req.empty?
       return [nil, nil] if inherited.to_s.strip.empty?
@@ -64,7 +79,9 @@ module SunoToolModel
 
   # Suffix for a rate-limited deferred intent so the later (cron) call keeps
   # the model the user asked for.
-  def intent_suffix(model)
-    model ? " (model=#{model})" : ''
+  def intent_suffix(model, max_mode: false)
+    return '' unless model
+
+    max_mode ? " (model=#{model}, max_mode=true)" : " (model=#{model})"
   end
 end

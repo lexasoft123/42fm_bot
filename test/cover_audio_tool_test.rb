@@ -9,7 +9,7 @@ unless Settings.respond_to?(:auth)
 end
 unless Settings.respond_to?(:suno)
   Settings.singleton_class.send(:define_method, :suno) {
-    { 'api_url' => 'https://api.sunoapi.org', 'api_key' => 'k', 'model' => 'V6_WILD', 'models' => %w[V6_WILD V6 V5_5] }
+    { 'api_url' => 'https://api.sunoapi.org', 'api_key' => 'k', 'model' => 'V6_1_WILD', 'models' => %w[V6_1_WILD V6_1 V6_WILD V6 V5_5] }
   }
 end
 unless Settings.respond_to?(:replies)
@@ -369,6 +369,29 @@ class CoverAudioToolTest < BotTest
                                 { chat_id: CHAT, user: @user })
     assert_match(/"V4" нет/, result)
     assert_equal 0, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_cover_audio').count
+  end
+
+  def test_max_mode_is_a_separate_choice_for_each_upload
+    %w[cover_audio add_vocals].each do |name|
+      tool = Agent::ToolRegistry.find(name)
+      assert tool.parameters['max_mode'][:separate_consent]
+      args = { 'upload_url' => 'https://example.com/a.mp3', 'model' => 'v6_1', 'max_mode' => true }
+      result = tool.handler.call(args, { chat_id: CHAT, user: @user })
+      task = BackgroundTask.find(result.task_id)
+      assert_equal ['V6_1', true], task.params_hash.values_at('model', 'max_mode')
+      task.update!(status: 'failed')
+      retry_result = tool.handler.call({ 'retry_of_task_id' => task.id }, { chat_id: CHAT, user: @user })
+      assert_equal ['V6_1', false], BackgroundTask.find(retry_result.task_id).params_hash.values_at('model', 'max_mode')
+    end
+  end
+
+  def test_max_mode_checks_inherited_model_before_deferral
+    src = make_failed_cover
+    with_rate_limited_suno do
+      assert_match(/Max Mode.*V5_5/, call_retry({ 'retry_of_task_id' => src.id, 'max_mode' => true }))
+      result = call_tool({ 'model' => 'V6_1', 'max_mode' => true })
+      assert_includes result.deferred_intent, 'model=V6_1, max_mode=true'
+    end
   end
 
   def test_retry_explicit_model_overrides_the_failed_tasks_model

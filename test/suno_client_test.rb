@@ -662,7 +662,7 @@ class SunoClientTest < Minitest::Test
     body = { 'data' => { 'status' => 'SUCCESS', 'response' => { 'sunoData' => [] } } }
     assert_equal :retry, with_stubbed_get(body: body) { SunoClient.new.poll_once('any-id') }
   end
-  # --- Model selection (V6_WILD default, per-request V6 / V5_5) ---
+  # --- Model selection and Max Mode ---
 
   def with_suno_settings(hash)
     Settings.singleton_class.send(:alias_method, :__suno_models_test, :suno)
@@ -676,19 +676,46 @@ class SunoClientTest < Minitest::Test
   V6_SETTINGS = { 'api_url' => 'https://api.sunoapi.org', 'api_key' => 'k',
                   'model' => 'V6_WILD', 'models' => %w[V6_WILD V6 V5_5] }.freeze
 
-  def test_committed_settings_default_to_v6_wild_and_keep_v5_5
+  def test_committed_settings_default_to_v6_1_wild_and_keep_older_models
     suno = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__))['suno']
-    assert_equal 'V6_WILD', suno['model']
+    assert_equal 'V6_1_WILD', suno['model']
+    assert_includes suno['models'], 'V6_1_WILD'
+    assert_includes suno['models'], 'V6_1'
+    assert_includes suno['models'], 'V6_WILD'
     assert_includes suno['models'], 'V6'
     assert_includes suno['models'], 'V5_5', 'V5_5 stays selectable'
   end
 
-  def test_missing_model_setting_falls_back_to_v6_wild_not_v4
+  def test_missing_model_setting_falls_back_to_v6_1_wild
     captured = []
     with_suno_settings('api_url' => 'https://api.sunoapi.org', 'api_key' => 'k') do
       with_stubbed_post(captured: captured) { SunoClient.new.submit(title: 't', lyrics: 'l', tags: 'rock') }
     end
-    assert_equal 'V6_WILD', captured.last[:body]['model']
+    assert_equal 'V6_1_WILD', captured.last[:body]['model']
+  end
+
+  def test_max_mode_is_opt_in_for_all_three_generation_endpoints
+    captured = []
+    config = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__))['suno']
+    with_suno_settings(config) do
+      with_stubbed_post(captured: captured) do
+        client = SunoClient.new
+        client.submit(title: 't', lyrics: 'l', tags: 'rock', max_mode: true)
+        client.cover_audio(upload_url: 'https://x/a.mp3', title: 't', style: 's', prompt: 'p',
+                           custom_mode: false, model: 'v6_1', max_mode: true)
+        client.add_vocals(upload_url: 'https://x/a.mp3', title: 't', style: 's', lyrics: 'l',
+                          model: 'V6_WILD', max_mode: true)
+        client.submit(title: 't', lyrics: 'l', tags: 'rock', max_mode: 'true')
+        assert_raises(SunoClient::UnsupportedMaxMode) do
+          client.submit(title: 't', lyrics: 'l', tags: 'rock', model: 'V5_5', max_mode: true)
+        end
+      end
+    end
+    bodies = captured.map { |r| r[:body] }
+    assert_equal %w[V6_1_WILD V6_1 V6_WILD V6_1_WILD], bodies.map { |body| body['model'] }
+    assert_equal [true, false, nil], bodies.first(3).map { |body| body['customMode'] }
+    assert bodies.first(3).all? { |body| body['maxMode'] == true }
+    refute bodies.last.key?('maxMode')
   end
 
   def test_allowed_models_are_settings_list_plus_default
@@ -707,6 +734,7 @@ class SunoClientTest < Minitest::Test
         c.cover_audio(upload_url: 'https://x/a.mp3', style: 's', title: 't', prompt: 'p', custom_mode: false, model: nil)
       end
     end
+    assert captured.none? { |r| r[:body].key?('maxMode') }
     assert_equal %w[V5_5 V6 V6_WILD], captured.map { |r| r[:body]['model'] },
                  'explicit model (case-insensitive) is used; nil means the default'
   end

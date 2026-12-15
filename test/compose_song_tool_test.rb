@@ -9,7 +9,7 @@ unless Settings.respond_to?(:auth)
 end
 unless Settings.respond_to?(:suno)
   Settings.singleton_class.send(:define_method, :suno) {
-    { 'api_url' => 'https://api.sunoapi.org', 'api_key' => 'k', 'model' => 'V6_WILD', 'models' => %w[V6_WILD V6 V5_5] }
+    { 'api_url' => 'https://api.sunoapi.org', 'api_key' => 'k', 'model' => 'V6_1_WILD', 'models' => %w[V6_1_WILD V6_1 V6_WILD V6 V5_5] }
   }
 end
 unless Settings.respond_to?(:replies)
@@ -297,11 +297,13 @@ class ComposeSongToolTest < BotTest
   # settings at definition time.
   def test_model_param_is_optional_with_enum_from_settings
     Settings.singleton_class.send(:alias_method, :__suno_schema, :suno) if Settings.respond_to?(:suno)
-    Settings.singleton_class.send(:define_method, :suno) { { 'model' => 'V6_WILD', 'models' => %w[V6_WILD V6 V5_5] } }
+    Settings.singleton_class.send(:define_method, :suno) { { 'model' => 'V6_1_WILD', 'models' => %w[V6_1_WILD V6_1 V6_WILD V6 V5_5] } }
     defn = Agent::ToolRegistry.definitions_for(user_role: 'member', api_type: 'anthropic')
                               .find { |d| d[:name] == 'compose_song' }
     refute_includes defn[:input_schema][:required], 'model'
-    assert_equal %w[V6_WILD V6 V5_5], defn[:input_schema][:properties]['model'][:enum]
+    refute_includes defn[:input_schema][:required], 'max_mode'
+    assert_equal 'boolean', defn[:input_schema][:properties]['max_mode'][:type]
+    assert_equal %w[V6_1_WILD V6_1 V6_WILD V6 V5_5], defn[:input_schema][:properties]['model'][:enum]
   ensure
     if Settings.singleton_class.method_defined?(:__suno_schema)
       Settings.singleton_class.send(:alias_method, :suno, :__suno_schema)
@@ -336,6 +338,12 @@ class ComposeSongToolTest < BotTest
     assert_match(/"V5" нет/, result)
     assert_match(/V6_WILD, V6, V5_5/, result)
     assert_equal 0, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
+  end
+
+  def test_max_mode_rejects_legacy_model_before_queueing
+    error = call_tool('model' => 'V5_5', 'max_mode' => true)
+    assert_match(/Max Mode.*V5_5/, error)
+    assert_empty BackgroundTask.where(chat_id: CHAT)
   end
 
   def test_model_is_stored_as_the_exact_enum_value

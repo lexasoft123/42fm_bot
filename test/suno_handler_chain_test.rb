@@ -63,7 +63,7 @@ class SunoHandlerChainTest < BotTest
     original_request = 'Sing about our host using the station bio and facts from the chat'
     task.update!(params: task.params_hash.merge('verified_sources' => refs, 'request' => 'Sing about our host',
       'verified_kind' => 'mixed', 'verified_request' => original_request, 'prompt_context' => '', 'genre' => 'rock',
-      'model' => 'V5', 'negative_tags' => 'spoken word').to_json)
+      'model' => 'V6_1', 'max_mode' => true, 'negative_tags' => 'spoken word').to_json)
     task = BackgroundTask.find(task.id)
     approved_lyrics = 'hosts the station midnight show and restores tape decks'
     songs = ['is an astronaut', approved_lyrics]
@@ -110,8 +110,8 @@ class SunoHandlerChainTest < BotTest
       end
     end
     assert_equal ['is an astronaut', approved_lyrics], verified.map { |payload| payload[:lyrics] }
-    assert_equal ['Тестовая', approved_lyrics, 'rock', 'spoken word', false, 'V5'],
-                 submissions.first.values_at(:title, :lyrics, :tags, :negative_tags, :instrumental, :model)
+    assert_equal ['Тестовая', approved_lyrics, 'rock', 'spoken word', false, 'V6_1', true],
+                 submissions.first.values_at(:title, :lyrics, :tags, :negative_tags, :instrumental, :model, :max_mode)
     assert_equal verified.last, submissions.first
     assert_equal submissions.first, submissions.last
   end
@@ -591,7 +591,7 @@ class SunoHandlerChainTest < BotTest
       params: { upload_url: 'https://example.com/in.mp3',
                 style: 'jazz', title: 'Minus Track',
                 lyrics: "[Verse 1]\nshould not be sung",
-                topic: '', instrumental: true, model: 'V6',
+                topic: '', instrumental: true, model: 'V6', max_mode: true,
                 user_uid: 1 }.to_json
     )
     api = OpenStruct.new
@@ -602,6 +602,7 @@ class SunoHandlerChainTest < BotTest
     assert_equal 'Minus Track', kw[:prompt],     'instrumental must replace lyrics with title'
     assert_equal true,          kw[:instrumental]
     assert_equal 'jazz',        kw[:style]
+    assert_equal true,          kw[:max_mode]
     assert_equal 'V6',          kw[:model], 'the task\'s model reaches SunoClient'
   ensure
     SunoClient.singleton_class.send(:alias_method, :new, :__new) rescue nil
@@ -1050,7 +1051,7 @@ class SunoHandlerChainTest < BotTest
   def test_vocal_brief_composes_german_lyrics_and_reuses_them_on_submit_retry
     task = BackgroundTask.create!(task_type: 'suno_add_vocals', chat_id: CHAT, max_attempts: 60,
       params: { upload_url: 'https://example.com/in.mp3', theme: 'The sea at night', lyrics: nil,
-                language: 'German', request: 'Подпой на немецком', title: 'Meer', style: 'soul' }.to_json)
+                language: 'German', request: 'Подпой на немецком', max_mode: true, title: 'Meer', style: 'soul' }.to_json)
     lyrics = "[Verse]\nDas Meer ist weit.\n[Chorus]\nWir fahren heim."
     prompts = []
     result = Object.new
@@ -1078,9 +1079,30 @@ class SunoHandlerChainTest < BotTest
     assert_includes prompts.first, 'German'
     assert_equal 2, submissions.size
     assert_equal submissions.first, submissions.last
+    assert_equal true, submissions.last[:max_mode]
     assert_equal lyrics, submissions.last[:lyrics]
     refute submissions.last.key?(:prompt)
     assert_equal lyrics, @handler.send(:resolve_delivery_lyrics, task.reload.params_hash, [])
+  end
+
+  def test_removed_max_mode_model_fails_before_post_without_retry_or_uncertain_billing
+    Settings.singleton_class.send(:define_method, :suno) { {} } unless Settings.respond_to?(:suno)
+    params = { title: 'Sea', lyrics: 'Waves', tags: 'rock', style: 'rock', model: 'V6_1',
+               max_mode: true, upload_url: 'https://example.com/song.mp3' }
+    tasks = %w[suno_generate suno_cover_audio suno_add_vocals].map do |type|
+      BackgroundTask.create!(task_type: type, chat_id: CHAT, max_attempts: 60, params: params.to_json)
+    end
+    Settings.stub(:suno, { 'model' => 'V5_5' }) do
+      HTTParty.stub(:post, ->(*) { flunk 'Unsupported Max Mode must never reach Suno' }) do
+        tasks.each do |task|
+          assert_equal :failed, @handler.call(task, silent_api)
+          persisted = BackgroundTask.find(task.id)
+          assert_equal 'submit_rejected', persisted.result_hash['error']
+          refute persisted.params_hash['submit_in_flight']
+          assert_equal 0, persisted.retry_count
+        end
+      end
+    end
   end
 
   def test_permanent_submit_rejection_fails_now_with_agent_event

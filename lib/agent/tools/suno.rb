@@ -101,10 +101,12 @@ Agent::ToolRegistry.register(
     'artist' => { type: 'string', description: 'Исполнитель/группа, если песня в их стиле (e.g. "Rammstein", "Цой"). Пустая строка если не указан.' },
     'genre'  => { type: 'string', description: 'Жанр на русском (e.g. "рок", "метал", "рэп")' },
     'model'  => SUNO_MODEL_PARAM,
+    'max_mode' => SUNO_MAX_MODE_PARAM,
     'with_cover_art' => { type: 'boolean', separate_consent: true, description: 'true если пользователь хочет ещё и обложку. После доставки песни автоматически создастся задача на cover_art (отдельный rate-limit не тратится сверх «suno», но если бакет уже исчерпан в момент чейна — обложка тихо пропустится).' },
   },
   handler: ->(args, ctx) {
-    model, model_error = SunoToolModel.resolve(args['model'])
+    max_mode = args['max_mode'] == true
+    model, model_error = SunoToolModel.resolve(args['model'], max_mode: max_mode)
     next model_error if model_error
 
     revision = ctx[:song_revision]
@@ -150,6 +152,7 @@ Agent::ToolRegistry.register(
       # resubmits use the same model.
       model: model,
     }
+    brief[:max_mode] = true if max_mode
     if ctx[:verified_sources]
       brief[:verified_sources] = ctx[:verified_sources]
       brief[:verified_fact_refs] = ctx[:verified_fact_refs] if ctx[:verified_fact_refs]
