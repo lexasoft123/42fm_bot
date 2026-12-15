@@ -487,6 +487,9 @@ class ComposeSongToolTest < BotTest
       forum_thread_id: 42)
     assert_equal 'failed', result.action_status
     assert_equal 2, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
+    call_tool({ 'revision_feedback' => 'Сократи и переведи', 'short_form' => true, 'revision_language_change' => true },
+      forum_thread_id: 41, context: { reply_to_message_id: 11 })
+    assert_equal [true, true], last_song_params.values_at('short_form', 'revision_language_change')
   end
   def test_general_topic_can_only_reuse_lyrics_and_context_from_general
     ctx = { chat_id: CHAT, forum_chat: true, forum_thread_id: nil }

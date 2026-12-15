@@ -100,9 +100,10 @@ Agent::ToolRegistry.register(
     'midi_bpm' => { type: 'number', optional: true, minimum: 20, maximum: 400, description: 'Для midi_bars обязательно. Четвертей в минуту. 72 пунктирных четверти = 108 четвертей.' },
     'midi_bars' => { type: 'array', items: { type: 'string' }, optional: true, maxItems: 64,
       description: 'Передай midi_bpm вместе с midi_bars при запросе MIDI или точной инструментальной партитуры с заданными нотами/аккордами и размером. Когда заданы лишь аккорды, не сочиняй мелодию. Для песни с вокалом только по просьбе о MIDI. Без Max Mode, дословного текста, фиксированного припева, vocal_gender, style_weight, weirdness_constraint и variety. Каждый такт: размер, группировка, аккорд через запятую, необязательная мелодия через | по одной ноте на единицу знаменателя. Пример ["5/4 3+2 D3,F3,A3,C4 | D4 E4 F4 A4 C5","7/8 2+2+3 G2,B2,D3"]. Пауза или отсутствие аккорда: -. Сохрани music_requirements.' },
-    'short_form' => { type: 'boolean', optional: true, description: 'Только если запрошен короткий текст, джингл, фрагмент, одна частушка или редкие вокальные фразы. По умолчанию полная песня, в том числе для быстрого панка.' },
+    'short_form' => { type: 'boolean', optional: true, description: 'Только если запрошен короткий текст, джингл, фрагмент, одна частушка или редкие вокальные фразы. При правке только по просьбе сократить текст или убрать строки или секции. По умолчанию полная песня, в том числе для быстрого панка.' },
     'instrumental' => { type: 'boolean', optional: true, description: 'true только для нового трека без вокала, не указывай lyrics или chorus.' },
     'revision_feedback' => { type: 'string', optional: true, description: 'Что пользователь хочет поправить в прежнем тексте и какие строки или секции сохранить дословно.' },
+    'revision_language_change' => { type: 'boolean', optional: true, description: 'Только при явной просьбе перевести прежний текст, сменить язык или добавить иноязычные слова. Не для ударений или ремарок.' },
     'revision_source_message_id' => { type: 'integer', optional: true, description: 'ID сообщения с песней или текстом бота, если пользователь просит переработать эту песню. Для прямого ответа используется reply автоматически.' },
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
     'title'  => { type: 'string', optional: true, description: 'Только название, явно заданное пользователем. Передай его дословно. Если название не задано или просят придумать его, пропусти title. Композитор сам назовёт трек. Тема, слова припева и описание стиля сами по себе не задают название.' },
@@ -194,7 +195,8 @@ Agent::ToolRegistry.register(
       next error.message
     end
     brief[:explicit_style] = true if literal
-    brief[:short_form] = true if args['short_form'] == true && !instrumental && !brief[:lyrics] && !prior_lyrics
+    brief[:short_form] = true if args['short_form'] == true && !instrumental && !brief[:lyrics]
+    brief[:revision_language_change] = true if prior_lyrics && args['revision_language_change'] == true
     brief[:max_mode] = true if max_mode
     if ctx[:verified_sources]
       brief[:verified_sources] = ctx[:verified_sources]

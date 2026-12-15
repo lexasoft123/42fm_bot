@@ -790,7 +790,7 @@ class SunoHandlerChainTest < BotTest
       words = mode == :verbatim ? "[Verse]\nЯ рядом" : nil
       task.update!(params: task.params_hash.merge(
         'music_requirements' => style, 'explicit_style' => true, 'instrumental' => mode == :instrumental,
-        'lyrics' => words, 'prompt_context' => '[]', 'genre' => 'рок').to_json)
+        'lyrics' => words, 'prompt_context' => '[]', 'genre' => 'рок', 'model' => 'V6_1').to_json)
       calls = []
       composer = lambda do |prompt, purpose:, **|
         calls << purpose
@@ -937,6 +937,61 @@ class SunoHandlerChainTest < BotTest
     assert_empty drafts
     assert_equal 1, submissions.size
     assert_equal [FULL_SONG, 'V6_1', true], submissions.first.values_at(:lyrics, :model, :max_mode)
+  end
+
+  def test_incomplete_revision_retries_from_original_before_suno
+    task = make_song_task(with_cover_art: false, external_id: nil, title: nil, forum_thread_id: 7)
+    original = ("[Verse]\n" + "Половинка с точкой\n" * 8 + "[Chorus]\n" + "Считаем доли\n" * 4) * 3
+    task.update!(params: task.params_hash.merge(
+      'prior_lyrics' => original, 'revision_feedback' => 'Расставь ударения', 'prompt_context' => '[]', 'model' => 'V6_1'
+    ).to_json)
+    corrected = original.strip.gsub('Половинка', 'Полови́нка').gsub('[Verse]', '[Verse: legato]')
+    empty_chorus = corrected.sub("[Chorus]\n", '').sub('[Verse: legato]', "[Chorus]\n(softly)\n[Verse: legato]")
+    drafts = [original.lines.first(8).join + 'Пол exercise', empty_chorus, corrected]
+    compose = ->(prompt, **) {
+      assert_includes prompt, '36 вокальных строк'
+      { lyrics: drafts.shift, tags: 'acoustic pop', title: 'С листа' }.to_json
+    }
+    submissions = []
+    client = Object.new
+    client.define_singleton_method(:submit) { |**payload| submissions << payload; 'accepted' }
+    @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+      @handler.stub(:song_composer_response, compose) do
+        SunoClient.stub(:new, client) do
+          ['only 8 vocal lines', 'chorus'].each_with_index do |message, i|
+            error = assert_raises(RuntimeError) { @handler.call(BackgroundTask.find(task.id), silent_api) }
+            assert_includes error.message, message
+            params = BackgroundTask.find(task.id).params_hash
+            assert_equal i + 1, params['prompt_failures']
+            assert_equal original, params['prior_lyrics']
+            refute params['song_prepared']
+            refute params['lyrics']
+            assert_empty submissions
+          end
+          assert_equal :pending, @handler.call(BackgroundTask.find(task.id), silent_api)
+        end
+      end
+    end
+    assert_equal [corrected], submissions.map { |payload| payload[:lyrics] }
+  end
+
+  def test_revision_language_guard_checks_sung_words_only
+    task = BackgroundTask.new(chat_id: CHAT)
+    brief = { 'prompt_context' => '[]', 'forum_thread_id' => 7, 'prior_lyrics' => "[Verse]\nНаше радио!" }
+    compose = ->(lyrics, **options) {
+      @handler.stub(:song_composer_response, "<lyrics>#{lyrics}</lyrics><tags>pop</tags>") do
+        @handler.send(:compose_lyrics_and_tags, brief.merge(options), task, genre: 'поп', artist: '', title: 'Эфир').first
+      end
+    }
+    @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+      assert_raises(RuntimeError) { compose.call("[Verse]\nПол exercise") }
+      assert_raises(RuntimeError) { compose.call("[Verse]\n(softly)", 'short_form' => true) }
+      assert_raises(RuntimeError) { compose.call("[Verse]\nРаз\nДва\n[Chorus]", 'prior_lyrics' => "[Verse]\nРаз два\n[Chorus]\nЭфир") }
+      words = "[Verse: legato]\n(softly) На́ше ра́дио!"
+      assert_equal words, compose.call(words)
+      assert_equal 'Our radio!', compose.call('Our radio!', 'revision_language_change' => true)
+      assert_equal 'Эфир', compose.call('Эфир', 'short_form' => true, 'prior_lyrics' => "Наше\nрадио")
+    end
   end
 
   def test_short_requests_and_targeted_revisions_can_keep_a_few_lines

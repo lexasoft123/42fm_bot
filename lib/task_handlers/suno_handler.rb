@@ -677,16 +677,32 @@ class SunoTaskHandler
     end
   end
 
-  # Check only fresh vocal compositions. A revision can intentionally keep a
-  # short original, and verbatim lyrics never pass through the composer.
-  def full_song?(brief)
-    brief['short_form'] != true && brief['prior_lyrics'].blank?
+  def vocal_lines(lyrics)
+    lyrics.each_line.filter_map do |line|
+      words = line.gsub(/\[[^\]]*\]|\([^)]*\)/, '')
+      words if words.match?(/[[:alnum:]]/)
+    end
   end
 
-  def vocal_lines(lyrics)
-    lyrics.each_line.count do |line|
-      line.gsub(/\[[^\]]*\]|\([^)]*\)/, '').match?(/[[:alnum:]]/)
+  def chorus_count(lyrics)
+    lyrics.split(/^(?=[ \t]*\[)/).count do |section|
+      section.match?(/\A[ \t]*\[[ \t]*(?:final[ \t]+)?(?:chorus|hook|припев)\b/i) && vocal_lines(section).any?
     end
+  end
+
+  def validate_revision!(brief, original, lyrics, words)
+    if brief['short_form'] != true && chorus_count(lyrics) < chorus_count(brief['prior_lyrics'])
+      raise 'Song revision dropped a chorus'
+    end
+    return if brief['revision_language_change'] == true
+
+    # shortcut: detect Cyrillic/Latin switches until other script pairs need support.
+    cyrillic = original.match?(/\p{Cyrillic}/)
+    latin = original.match?(/\p{Latin}/)
+    return if cyrillic == latin
+
+    unexpected = cyrillic ? /\p{Latin}{2,}/ : /\p{Cyrillic}{2,}/
+    raise 'Song revision introduced an unexpected script' if words.match?(unexpected)
   end
 
   # Compose lyrics and arrangement together so the tags reflect the actual song.
@@ -706,10 +722,18 @@ class SunoTaskHandler
       .gsub('{CONTEXT}', context)
       .gsub('{KNOWLEDGE}', knowledge)
 
-    length_instruction = if full_song?(p)
-      "Напиши полную песню. Минимум #{MIN_SONG_LINES} вокальных строк без заголовков и ремарок. Выпиши все повторы."
-    elsif p['short_form'] == true
+    original = vocal_lines(p['prior_lyrics']) if p['prior_lyrics'].present?
+    minimum = original ? [original.size, 1].max : MIN_SONG_LINES
+    minimum = 1 if p['short_form'] == true
+    length_instruction = if p['short_form'] == true
       'Соблюдай заданную краткую форму или редкий вокал. Обычная длина песни здесь не требуется.'
+    elsif original
+      "Верни песню целиком. Сохрани все секции и повторы припева. Минимум #{minimum} вокальных строк без ремарок."
+    else
+      "Напиши полную песню. Минимум #{minimum} вокальных строк без заголовков и ремарок. Выпиши все повторы."
+    end
+    if original && p['revision_language_change'] != true
+      length_instruction += ' Сохрани язык исходных слов независимо от жанра. Не добавляй иноязычных слов.'
     end
 
     tags_part = TAGS_PROMPT % {
@@ -754,9 +778,11 @@ class SunoTaskHandler
     raise 'Song composer nested a title in lyrics' if lyrics.match?(%r{</?title\b}i)
     raise "GPT compose produced empty lyrics" if lyrics.empty?
     raise "GPT compose produced empty tags"   if tags.empty?
-    if full_song?(p) && (lines = vocal_lines(lyrics)) < MIN_SONG_LINES
-      raise "Song composer returned only #{lines} vocal lines (minimum #{MIN_SONG_LINES})"
+    lines = vocal_lines(lyrics)
+    if lines.size < minimum
+      raise "Song composer returned only #{lines.size} vocal lines (minimum #{minimum})"
     end
+    validate_revision!(p, original.join, lyrics, lines.join) if original
 
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: composed lyrics #{lyrics.length} chars, tags='#{tags}'"
     [lyrics, tags, title]
