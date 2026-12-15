@@ -68,6 +68,48 @@ class ComposeSongToolTest < BotTest
     assert_nil last_song_params['model']
   end
 
+  def test_key_omitted_from_tool_arguments_controls_the_entire_instrumental_brief
+    request = 'Сочини весёлый инструментальный прогрессив-сёрф-рок в си миноре'
+    args = { 'genre' => 'прогрессив-сёрф-рок', 'instrumental' => true, 'theme' => 'Сёрф-рок в си миноре' }
+    call_tool(args, context: { request_text: request })
+    job = last_song_params
+    assert_equal 'B minor', job['music_requirements']
+    assert_equal 'V6_1', job['model']
+    assert_equal({ 'style_weight' => 0.85, 'weirdness_constraint' => 0.25, 'variety' => 0 }, job['controls'])
+    refute job.key?('midi')
+    style = SunoArrangement.style('surf rock, D major, B minor, tremolo', job['music_requirements'],
+                                  instrumental: true, limit: 1000)
+    assert_equal 'instrumental, B minor, surf rock, tremolo', style
+  end
+
+  def test_key_recovery_preserves_explicit_choices_and_other_constraints
+    call_tool({ 'model' => 'V6_1_WILD', 'style_weight' => 0, 'music_requirements' => '150 BPM' },
+              context: { request_text: 'Спой в фа-диез миноре, 150 BPM на Wild' })
+    assert_equal 'F# minor, 150 BPM', last_song_params['music_requirements']
+    assert_equal 'V6_1_WILD', last_song_params['model']
+    assert_equal 0, last_song_params.dig('controls', 'style_weight')
+    call_tool({ 'music_requirements' => 'Eb major, 6/8' }, context: { request_text: 'В ми-бемоль мажоре' })
+    assert_equal 'Eb major, 6/8', last_song_params['music_requirements']
+    call_tool({ 'instrumental' => true }, context: { request_text: 'Сделай сёрф-рок без вокала в си миноре' })
+    assert_equal 'B minor', last_song_params['music_requirements']
+    call_tool({ 'instrumental' => true }, context: { request_text: 'Play a waltz in E♭ major' })
+    assert_equal 'Eb major', last_song_params['music_requirements']
+    call_tool({ 'instrumental' => true }, context: { request_text: 'Создай в ре миноре', original_request_text: 'Запусти в ля мажоре' })
+    assert_equal 'A major', last_song_params['music_requirements']
+  end
+
+  def test_key_recovery_skips_ambiguous_mentions_and_generated_metadata
+    ['Сыграй сёрф-рок', 'Только не в си миноре', 'Песня «В си миноре»',
+     'Write a song about living in a major city', 'Play in C major then in D minor', 'Спой про минорное настроение'].each do |request|
+      call_tool({ 'theme' => 'В си миноре', 'title' => 'B minor' }, context: { request_text: request })
+      assert_nil last_song_params['music_requirements'], request
+      assert_nil last_song_params['model'], request
+      refute last_song_params.key?('controls'), request
+    end
+    call_tool({ 'lyrics' => 'В си миноре я пою' }, context: { request_text: "Спой дословно:\nВ си миноре я пою" })
+    assert_nil last_song_params['music_requirements']
+  end
+
   def test_bad_controls_and_incompatible_midi_never_enqueue
     score = { 'midi_bpm' => 96, 'midi_bars' => ['5/4 3+2 D3,F3,A3,C4', '7/8 2+2+3 G2,B2,D3'] }
     invalid = [{ 'style_weight' => 1.01 }, { 'weirdness_constraint' => 0.015 }, { 'variety' => 1.5 },

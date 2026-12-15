@@ -16,6 +16,39 @@ module SunoArrangement
   CONTROLS = (WEIGHTS + %w[variety vocal_gender]).freeze
   PRESET = { 'style_weight' => 0.85, 'weirdness_constraint' => 0.25, 'variety' => 0 }.freeze
 
+  SOLFEGE = %w[до ре ми фа соль ля си].zip(%w[C D E F G A B]).to_h.freeze
+  ACCIDENTALS = { 'диез' => '#', 'sharp' => '#', '♯' => '#', '#' => '#',
+                  'бемоль' => 'b', 'flat' => 'b', '♭' => 'b', 'b' => 'b' }.freeze
+  KEY_NAME = /\b(до|ре|ми|фа|соль|ля|си|[a-g])(?:[ -]?(диез|бемоль|sharp|flat|[#♯♭b]))?[ -]+(минор[ае]?|мажор[ае]?|minor|major)\b/i
+  KEY_CUE = /(?:\b(?:в|in|in the key of)\s+|\b(?:тональность|тональности|key)\s*[:=]?\s*)\z/i
+
+  # Recover an omitted explicit key from the user's words, never the generated
+  # title or theme. A follow-up changing the key takes precedence over its source.
+  def requirements(args, request, followup)
+    supplied = restore_cadence(request, args['music_requirements'].to_s)
+    return supplied if supplied.match?(/\b(?:major|minor|dorian|phrygian|mixolydian|lydian|ionian|aeolian|locrian|[a-g][#♯b♭]?m)\b|мажор|минор/i)
+
+    [followup, request].compact.uniq.each do |text|
+      %w[lyrics chorus].each do |field|
+        text = text.gsub(args[field], '') if args[field].is_a?(String) && !args[field].empty?
+      end
+      text = text.gsub(/«[^»]*»|"[^"]*"|“[^”]*”/, '')
+      key = KEY_NAME.match(text)
+      next unless key
+      cue = KEY_CUE.match(key.pre_match)
+      return supplied unless cue && !key.post_match.match?(KEY_NAME)
+      return supplied if cue.pre_match.match?(/\b(?:не|без|not|avoid|never|instead of|don't)\s*\z/i)
+      # "In a major city" describes a topic. Uppercase A is unambiguous.
+      return supplied if key[1] == 'a' && !key[2] && key.post_match.match?(/\A\s+[[:alpha:]]/)
+
+      note, accidental, mode = key.captures.map { |value| value.to_s.downcase }
+      root = SOLFEGE.fetch(note, note.upcase) + ACCIDENTALS.fetch(accidental, '')
+      quality = mode.start_with?('минор', 'minor') ? 'minor' : 'major'
+      return ["#{root} #{quality}", supplied.presence].compact.join(', ')
+    end
+    supplied
+  end
+
   # A router may describe a five-chord cadence as a four-bar loop and
   # omit the return to tonic. Repair only unambiguous truncated prefixes.
   CHORD = %r{(?<![[:alnum:]])[A-G][#♯b♭]?(?:maj|min|dim|aug|sus|m)?\d*(?:/[A-G][#♯b♭]?)?(?![[:alnum:]])}
