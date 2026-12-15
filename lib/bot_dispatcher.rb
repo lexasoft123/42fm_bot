@@ -2,6 +2,7 @@ require_relative 'agent/error_reporter'
 require_relative 'telegram_reply_controls'
 require_relative 'telegram_quiet_hours'
 require_relative 'telegram_turn_commands'
+require_relative 'telegram_rich_input'
 
 module BotDispatcher
   module_function
@@ -82,9 +83,10 @@ module BotDispatcher
   def handle_message(bot, message, radio: nil)
     return unless message.from
     chat_id = message.chat.id
+    message = TelegramRichInput.normalize(message)
     msg_text = message.text || message.caption
     LOGGER.debug "[chat=#{chat_id}] @#{message.from.username}: #{msg_text}"
-    LOGGER.debug "[chat=#{chat_id}] chat_seen: title=#{message.chat.title.inspect} type=#{message.chat.type}"
+    LOGGER.debug "[chat=#{chat_id}] chat_seen: mid=#{message.message_id} rich=#{!!(message.respond_to?(:rich_message) && message.rich_message)} title=#{message.chat.title.inspect} type=#{message.chat.type}"
 
     unless authorized?(message)
       # Not a blanket silent drop anymore: a /start in an unauthorized

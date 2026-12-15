@@ -81,6 +81,63 @@ class BotDispatcherReplyControlsTest < BotTest
     }.compact)
   end
 
+  def test_rich_list_reaches_chat_once_with_all_items_in_order
+    items = (1..18).map { |i| { label: '•', blocks: [{ type: 'paragraph', text: "Topic #{i}" }] } }
+    intro = { type: 'paragraph', text: [{ type: 'bold', text: 'Бот' }, ' ответь кратко на каждую тему'] }
+    msg = telegram_message(id: 99).new(rich_message: { blocks: [intro, { type: 'list', items: items }] })
+    jobs = []
+    executor = Object.new
+    executor.define_singleton_method(:post) { |&job| jobs << job; true }
+    BotDispatcher.stub(:authorized?, true) do
+      Settings.stub(:telegram, Settings.telegram.merge('reply_streaming' => true)) do
+        TelegramReplyControls.stub(:scheduler, TelegramReplyControls::Scheduler.new(executor)) do
+          BotDispatcher.dispatch(OpenStruct.new(api: Object.new), msg)
+        end
+      end
+    end
+    assert_equal 1, jobs.size
+    expected = ['Бот ответь кратко на каждую тему'] + (1..18).map { |i| "• Topic #{i}" }
+    assert_equal expected, Message.find_by!(chat_id: -1001, message_id: 99).body.lines(chomp: true)
+  end
+
+  def test_rich_reply_target_preserves_visible_text_and_leaves_plain_request_alone
+    parent = telegram_message(id: 3).new(rich_message: { blocks: [
+      { type: 'paragraph', text: { type: 'url', text: 'Example', url: 'https://example.org' } },
+      { type: 'thinking', text: 'private' }
+    ] })
+    request = telegram_message(id: 4, text: 'Что?', reply_to: parent)
+    normalized = TelegramRichInput.normalize(request)
+    assert_equal 'Что?', normalized.text
+    assert_equal 'Example', normalized.reply_to_message.text
+    assert_nil parent.text
+  end
+
+  def test_rich_quotes_and_code_do_not_summon_bot
+    paragraph = { type: 'paragraph', text: 'Бот привет' }
+    [{ type: 'blockquote', blocks: [paragraph] }, { type: 'pre', text: 'Бот привет' },
+     { type: 'paragraph', text: { type: 'code', text: 'Бот привет' } }].each do |block|
+      message = telegram_message(id: 4).new(rich_message: { blocks: [block] })
+      normalized = TelegramRichInput.normalize(message)
+      assert_includes normalized.text, 'Бот привет'
+      refute Commands::GptChat.addressed?(normalized)
+    end
+  end
+
+  def test_rich_mentions_follow_utf16_offsets_and_ignore_examples
+    bot = { type: 'mention', username: 'testbot', text: '@testbot' }
+    other = { type: 'mention', username: 'other', text: '@other' }
+    paragraph = { type: 'paragraph', text: ['🎵 ', other, ' ', bot, ' ответь'] }
+    blocks = [{ type: 'blockquote', blocks: [paragraph] },
+              { type: 'list', items: [{ label: '•', blocks: [paragraph] }] },
+              { type: 'pre', text: bot }]
+    message = TelegramRichInput.normalize(telegram_message(id: 5).new(rich_message: { blocks: blocks }))
+    assert_equal 2, message.entities.size
+    TelegramGroupMentions.stub(:bot_username, 'testbot') do
+      assert_equal "> 🎵 @other @testbot ответь\n• 🎵 @other  ответь\n```\n@testbot\n```",
+                   TelegramGroupMentions.prompt(message, nil)
+    end
+  end
+
   def test_old_answer_buttons_are_acknowledged_and_never_dispatch_an_action
     acknowledgements = []
     api = Object.new
