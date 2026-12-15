@@ -783,6 +783,43 @@ class SunoHandlerChainTest < BotTest
     SunoClient.singleton_class.send(:remove_method, :__new)      rescue nil
   end
 
+  def test_explicit_style_survives_title_and_lyric_composition_and_submit_retry
+    style = 'defiant and confrontational tone with hidden affection, 130 bpm'
+    [:verbatim, :instrumental, :write].each do |mode|
+      task = make_song_task(with_cover_art: false, external_id: nil, title: nil, forum_thread_id: 7)
+      words = mode == :verbatim ? "[Verse]\nЯ рядом" : nil
+      task.update!(params: task.params_hash.merge(
+        'music_requirements' => style, 'explicit_style' => true, 'instrumental' => mode == :instrumental,
+        'lyrics' => words, 'prompt_context' => '[]', 'genre' => 'рок').to_json)
+      calls = []
+      composer = lambda do |prompt, purpose:, **|
+        calls << purpose
+        assert_includes prompt, style
+        { title: 'На связи', tags: 'buried tenderness, techno, 90 BPM',
+          lyrics: mode == :write ? FULL_SONG : nil }.compact.to_json
+      end
+      payloads = []
+      client = Object.new
+      client.define_singleton_method(:submit) do |**payload|
+        payloads << payload
+        raise 'Suno /api/v1/generate failed: code=430 call frequency too high' if payloads.one?
+        'accepted'
+      end
+      @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+        @handler.stub(:song_composer_response, composer) do
+          SunoClient.stub(:new, client) do
+            assert_raises(RuntimeError) { @handler.call(BackgroundTask.find(task.id), silent_api) }
+            assert_equal :pending, @handler.call(BackgroundTask.find(task.id), silent_api)
+          end
+        end
+      end
+      assert_equal [mode == :write ? 'suno_compose' : 'suno_tags'], calls
+      assert_equal [style, style], payloads.map { |body| body[:tags] }
+      assert_equal [mode == :write ? FULL_SONG : words], payloads.map { |body| body[:lyrics] }.uniq
+      assert_equal ['На связи'], payloads.map { |body| body[:title] }.uniq
+    end
+  end
+
   def test_untitled_tracks_are_named_in_the_existing_composer_call_and_reuse_the_name
     [[:instrumental, 'Соль в кармане'], [:vocal, 'Turn Up the Sound'], [:verbatim, 'Свет в окне']].each do |mode, name|
       task = make_song_task(with_cover_art: false, external_id: nil, title: nil, forum_thread_id: 7)

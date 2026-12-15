@@ -82,6 +82,67 @@ class ComposeSongToolTest < BotTest
     assert_nil last_song_params['model']
   end
 
+  def test_labeled_style_comes_from_user_before_model_and_voice_selection
+    style = 'Dramatic dark synth-rock, upbeat electro-pop, fierce and passionate female vocals, ' \
+            'defiant and confrontational tone with hidden affection, emotional intensity, driving bassline, theatrical, catchy, 130 bpm'
+    lyrics = "[Verse]\nМой город спит\n[Outro]\nЯ рядом."
+    request = "сделай трек:\n\nStyle: #{style}\n\nLyrics:\n\n#{lyrics}"
+    args = { 'lyrics' => lyrics, 'music_requirements' => 'dark synth-rock, female vocals, defiant tone, 130 bpm' }
+    call_tool(args, context: { request_text: request, original_request_text: "бот #{request}" })
+    job = last_song_params
+    assert_equal true, job['explicit_style']
+    assert_equal style, job['music_requirements']
+    assert_equal lyrics, job['lyrics']
+    assert_equal 'V6_1', job['model']
+    assert_equal 'f', job.dig('controls', 'vocal_gender')
+    assert_equal 0, job.dig('controls', 'variety')
+  end
+
+  def test_style_boundaries_followups_and_exclusions
+    style = "бит,  C#m | A | E | C#m\r\nмягкий звук"
+    call_tool({}, context: { request_text: "Спой\r\nСтиль музыки:\r\n#{style}\r\nТекст песни:\r\nСлова" })
+    assert_equal style, last_song_params['music_requirements']
+    call_tool({}, context: { request_text: "Style: old sound", original_request_text: "Замени\nSTYLE: new sound\nTitle: Song" })
+    assert_equal 'new sound', last_song_params['music_requirements']
+    call_tool({ 'artist' => 'M83', 'negative_tags' => 'choir' },
+      context: { request_text: "Style: M83-inspired shimmer, styleWeight=0.9, synths\nNegative tags: choir" })
+    assert_equal 'shimmer, synths', last_song_params['music_requirements']
+    assert_equal 'choir', last_song_params['negative_tags']
+    call_tool({}, context: { request_text: "Style: warm folk\n[Verse]\nMy words" })
+    assert_equal 'warm folk', last_song_params['music_requirements']
+  end
+
+  def test_no_section_text_or_negative_tags_in_positive_style
+    ['Куплет 1:', 'Verse 2:', 'Припев:', 'Pre-Chorus:'].each do |section|
+      call_tool({ 'lyrics' => "[Verse]\nSong words" },
+        context: { request_text: "Стиль: блюз\n#{section}\nSong words" })
+      assert_equal 'блюз', last_song_params['music_requirements'], section
+    end
+    ['negativeTags', 'negative_tags', 'Negative Tags', 'Negative tags', 'Исключения'].each do |field|
+      call_tool({ 'negative_tags' => 'rap, metal' },
+        context: { request_text: "Style: jazz\n#{field}: rap, metal\nLyrics: One" })
+      assert_equal 'jazz', last_song_params['music_requirements'], field
+      assert_equal 'rap, metal', last_song_params['negative_tags']
+    end
+  end
+
+  def test_ordinary_briefs_and_style_mentions_in_lyrics_do_not_lock_style
+    lyrics = "Сияет небо\nStyle: dance"
+    ["Lyrics:\n#{lyrics}", "Спой дословно:\n#{lyrics}", "Стиль:\n\nТекст: снег",
+     'Напиши песню про стиль: танцы', "Style: jazz\nStyle: rock"].each do |text|
+      call_tool({ 'lyrics' => lyrics, 'music_requirements' => '6/8' }, context: { request_text: text })
+      refute last_song_params.key?('explicit_style'), text
+      assert_equal '6/8', last_song_params['music_requirements']
+    end
+  end
+
+  def test_explicit_style_is_never_silently_truncated
+    assert_match(/1000/, call_tool({}, context: { request_text: "Style: #{'x' * 1001}" }))
+    assert_equal 0, BackgroundTask.count
+    call_tool({ 'instrumental' => true }, context: { request_text: "Style: #{'x' * 1000}" })
+    assert_equal 'x' * 1000, last_song_params['music_requirements']
+  end
+
   def test_explicit_voice_survives_missing_or_wrong_tool_field
     # The router put the voice in the style alone for the reported blues request.
     args = { 'music_requirements' => 'E7, deep raspy male vocals', 'negative_tags' => 'female vocals' }

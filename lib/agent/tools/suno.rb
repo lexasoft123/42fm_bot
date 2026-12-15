@@ -92,7 +92,7 @@ Agent::ToolRegistry.register(
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Отдельный припев передавай через chorus.' },
     'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
-    'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Только фактические требования пользователя, кратко на английском. Даже одну тональность вынеси из темы в music_requirements («в си миноре» → «B minor»). Пропусти при запросе только жанра. Не придумывай голос, темп, жанр или структуру. Перепиши все аккорды дословно, включая последний повтор тоники, в исходном регистре и с точными длительностями. Без расчётов и объяснений. Такты через |. Имена исполнителей укажи только в artist, здесь опиши звук и технику исполнения. Исключения только в negative_tags.' },
+    'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Только фактические требования пользователя, кратко на английском. Явный блок Style: или Стиль: бот берёт из запроса дословно. Не пересказывай его. Даже одну тональность вынеси из темы в music_requirements («в си миноре» → «B minor»). Пропусти при запросе только жанра. Не придумывай голос, темп, жанр или структуру. Перепиши все аккорды дословно, включая последний повтор тоники, в исходном регистре и с точными длительностями. Без расчётов и объяснений. Такты через |. Имена исполнителей укажи только в artist, здесь опиши звук и технику исполнения. Исключения только в negative_tags.' },
     'vocal_gender' => SUNO_VOCAL_GENDER_PARAM,
     'style_weight' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Вес стиля, до 2 знаков. Только по прямому указанию.' },
     'weirdness_constraint' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Экспериментальность, до 2 знаков. Только по прямому указанию.' },
@@ -122,7 +122,10 @@ Agent::ToolRegistry.register(
     unless instrumental || midi_requested
       args = args.except('midi_bars', 'midi_bpm')
     end
-    requirements = SunoArrangement.requirements(args, request, ctx[:original_request_text])
+    unless ctx[:user_initiated] == false
+      literal = SunoArrangement.explicit_style(args, request, ctx[:original_request_text])
+    end
+    requirements = literal || SunoArrangement.requirements(args, request, ctx[:original_request_text])
     gender = SunoVoice.resolve(args, ctx, request: request, instrumental: instrumental)
     args = args.merge('music_requirements' => requirements, 'vocal_gender' => gender)
     max_mode = args['max_mode'] == true
@@ -147,7 +150,7 @@ Agent::ToolRegistry.register(
       end
       negative_tags = (tags + [unwanted_genre]).uniq.join(', ')
     end
-    required = SunoArrangement.required_style(requirements, instrumental: instrumental)
+    required = literal || SunoArrangement.required_style(requirements, instrumental: instrumental)
     if required.length > SunoArrangement::MAX_STYLE_LENGTH || negative_tags.length > 1000
       next 'Сократи требования вместе с пометкой instrumental и исключения до 1000 символов каждое. Сохрани точные значения.'
     end
@@ -190,6 +193,7 @@ Agent::ToolRegistry.register(
     rescue ArgumentError => error
       next error.message
     end
+    brief[:explicit_style] = true if literal
     brief[:short_form] = true if args['short_form'] == true && !instrumental && !brief[:lyrics] && !prior_lyrics
     brief[:max_mode] = true if max_mode
     if ctx[:verified_sources]

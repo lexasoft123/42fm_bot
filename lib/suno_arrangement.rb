@@ -22,6 +22,39 @@ module SunoArrangement
   KEY_NAME = /\b(до|ре|ми|фа|соль|ля|си|[a-g])(?:[ -]?(диез|бемоль|sharp|flat|[#♯♭b]))?[ -]+(минор[ае]?|мажор[ае]?|minor|major)\b/i
   KEY_CUE = /(?:\b(?:в|in|in the key of)\s+|\b(?:тональность|тональности|key)\s*[:=]?\s*)\z/i
 
+  STYLE_HEADER = /\A[ \t]*(?:style(?: of music)?|стиль(?: музыки)?)[ \t]*[:：][ \t]*/i
+  LYRICS_HEADER = /\A[ \t]*(?:\[|(?:
+    lyrics|текст(?:\s+песни)?|слова(?:\s+песни)?|
+    intro|outro|verse|(?:pre[- ]?|post[- ]?)?chorus|bridge|hook|куплет|припев|бридж|интро|аутро
+  )\s*(?:\d+\s*)?[:：])/ix
+  FIELD_HEADER = /\A[ \t]*(?:
+    title|название|theme|тема|genre|жанр|artist|исполнитель|model|модель|prompt|промпт|
+    negative[ _-]?tags|exclude[ _-]?styles?|исключения|негативные\s+теги|
+    style_?weight|weirdness_?constraint|variety|vocal_?gender|max_?mode
+  )\s*[:：]/ix
+
+  # Read the original field, never an agent's abridged copy. A second style
+  # header may describe a different track, so leave ambiguous briefs to routing.
+  def explicit_style(args, request, followup)
+    [followup, request].compact.uniq.each do |text|
+      %w[lyrics chorus].each do |field|
+        value = args[field]
+        text = text.sub(/^[ \t]*#{Regexp.escape(value)}[ \t]*\r?$/, "\n") if value.is_a?(String) && value.present?
+      end
+      lines = text.lines.take_while { |line| !line.match?(LYRICS_HEADER) }
+      headers = lines.each_index.select { |i| lines[i].match?(STYLE_HEADER) }
+      next if headers.empty?
+      return unless headers.one?
+
+      block = lines.drop(headers.first)
+      block[0] = block[0].sub(STYLE_HEADER, '')
+      block.shift if block.first.strip.empty?
+      literal = block.take_while { |line| line.present? && !line.match?(FIELD_HEADER) }.join.strip
+      return style_text(literal, args['artist']).strip.presence
+    end
+    nil
+  end
+
   # Recover an omitted explicit key from the user's words, never the generated
   # title or theme. A follow-up changing the key takes precedence over its source.
   def requirements(args, request, followup)

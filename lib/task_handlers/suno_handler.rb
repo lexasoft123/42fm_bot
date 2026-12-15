@@ -281,13 +281,16 @@ class SunoTaskHandler
     return if p['song_prepared'] == true
 
     lyrics = p['lyrics'].presence unless instrumental
+    # A labeled style is complete. A composer call may still be needed for
+    # lyrics or a creative title, but its suggested tags must not rewrite it.
+    literal = p['music_requirements'].presence if p['explicit_style']
     tags = p['tags'].presence if usable_style?(p['tags'])
     if !instrumental && !lyrics
       lyrics, tags, title = compose_lyrics_and_tags(p, task, genre: genre, artist: artist, title: title)
-    elsif !tags || title.blank?
+    elsif title.blank? || (!literal && !tags)
       tags, title = resolve_tags(genre, artist, title, brief: p, chat_id: task.chat_id, user_uid: p['user_uid'])
     end
-    tags = constrain_style(tags, p, instrumental: instrumental)
+    tags = literal || constrain_style(tags, p, instrumental: instrumental)
     raise 'Song lyrics exceed Suno length limit' if lyrics.to_s.length > MAX_LYRICS_LENGTH
     if !instrumental && p['chorus'].present? && !includes_chorus?(lyrics, p['chorus'])
       raise 'Song lyrics omitted requested chorus'
