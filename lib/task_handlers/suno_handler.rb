@@ -17,6 +17,7 @@ class SunoTaskHandler
   MAX_SUBMIT_FAILURES = 3
   MAX_STYLE_LENGTH = 1_000
   MAX_LYRICS_LENGTH = 5_000
+  MIN_SONG_LINES = 12
   class ComposerRefused < StandardError; end
 
   # Tasks whose source is a user-supplied upload (not composed from scratch).
@@ -620,6 +621,18 @@ class SunoTaskHandler
     end
   end
 
+  # Check only fresh vocal compositions. A revision can intentionally keep a
+  # short original, and verbatim lyrics never pass through the composer.
+  def full_song?(brief)
+    brief['short_form'] != true && brief['prior_lyrics'].blank?
+  end
+
+  def vocal_lines(lyrics)
+    lyrics.each_line.count do |line|
+      line.gsub(/\[[^\]]*\]|\([^)]*\)/, '').match?(/[[:alnum:]]/)
+    end
+  end
+
   # Compose lyrics and arrangement together so the tags reflect the actual song.
   # A malformed response spends the bounded prompt retry budget.
   def compose_lyrics_and_tags(p, task, genre:, artist:, title:)
@@ -637,6 +650,12 @@ class SunoTaskHandler
       .gsub('{CONTEXT}', context)
       .gsub('{KNOWLEDGE}', knowledge)
 
+    length_instruction = if full_song?(p)
+      "Напиши полную песню. Минимум #{MIN_SONG_LINES} вокальных строк без заголовков и ремарок. Выпиши все повторы."
+    elsif p['short_form'] == true
+      'Соблюдай заданную краткую форму или редкий вокал. Обычная длина песни здесь не требуется.'
+    end
+
     tags_part = TAGS_PROMPT % {
       genre:  genre.empty? ? 'рок' : genre,
       artist: artist.empty? ? 'не указан' : artist,
@@ -650,6 +669,7 @@ class SunoTaskHandler
 
       ## Часть 1 — Сочинение текста
       #{lyrics_part}
+      #{length_instruction}
 
       ## Часть 2 — Стиль (теги для Suno)
       #{tags_part}
@@ -685,6 +705,9 @@ class SunoTaskHandler
     tags   = tags_blocks.last.first.strip.gsub(/^["']|["']$/, '')
     raise "GPT compose produced empty lyrics" if lyrics.empty?
     raise "GPT compose produced empty tags"   if tags.empty?
+    if full_song?(p) && (lines = vocal_lines(lyrics)) < MIN_SONG_LINES
+      raise "Song composer returned only #{lines} vocal lines (minimum #{MIN_SONG_LINES})"
+    end
 
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: composed lyrics #{lyrics.length} chars, tags='#{tags}'"
     [lyrics, tags]

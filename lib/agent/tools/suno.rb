@@ -93,6 +93,7 @@ Agent::ToolRegistry.register(
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Отдельный припев передавай через chorus.' },
     'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
     'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Передай конкретные значения пользователя без округления и домыслов.' },
+    'short_form' => { type: 'boolean', optional: true, description: 'Только если запрошен короткий текст, джингл, фрагмент, одна частушка или редкие вокальные фразы. По умолчанию полная песня, в том числе для быстрого панка.' },
     'instrumental' => { type: 'boolean', optional: true, description: 'true только для нового трека без вокала, не указывай lyrics или chorus.' },
     'revision_feedback' => { type: 'string', optional: true, description: 'Что пользователь хочет поправить в прежнем тексте и какие строки или секции сохранить дословно.' },
     'revision_source_message_id' => { type: 'integer', optional: true, description: 'ID сообщения с песней или текстом бота, если пользователь просит переработать эту песню. Для прямого ответа используется reply автоматически.' },
@@ -152,6 +153,7 @@ Agent::ToolRegistry.register(
       # resubmits use the same model.
       model: model,
     }
+    brief[:short_form] = true if args['short_form'] == true && !instrumental && !brief[:lyrics] && !prior_lyrics
     brief[:max_mode] = true if max_mode
     if ctx[:verified_sources]
       brief[:verified_sources] = ctx[:verified_sources]

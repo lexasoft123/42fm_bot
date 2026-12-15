@@ -21,6 +21,23 @@ require_relative '../lib/task_handlers/suno_cover_art_handler'
 # since it carries the dedup, rate-limit, and chain-on-success rules.
 class SunoHandlerChainTest < BotTest
   CHAT = -1234567890
+  FULL_SONG = <<~LYRICS.strip.freeze
+    [Verse 1]
+    We left the town at dawn
+    A stranger at the wheel
+    The radio was on
+    The air was cold as steel
+    [Chorus]
+    Turn up the sound
+    Turn up the light
+    Shake the ground
+    All through the night
+    [Verse 2]
+    A mile before the coast
+    We heard a signal fade
+    Someone raised a toast
+    To every song we played
+  LYRICS
 
   def setup
     super
@@ -65,8 +82,9 @@ class SunoHandlerChainTest < BotTest
       'verified_kind' => 'mixed', 'verified_request' => original_request, 'prompt_context' => '', 'genre' => 'rock',
       'model' => 'V6_1', 'max_mode' => true, 'negative_tags' => 'spoken word').to_json)
     task = BackgroundTask.find(task.id)
-    approved_lyrics = 'hosts the station midnight show and restores tape decks'
-    songs = ['is an astronaut', approved_lyrics]
+    approved_lyrics = FULL_SONG.sub('A stranger at the wheel', 'hosts the station midnight show and restores tape decks')
+    unsupported_lyrics = FULL_SONG.sub('A stranger at the wheel', 'is an astronaut')
+    songs = [unsupported_lyrics, approved_lyrics]
     submissions = []
     client = Object.new
     client.define_singleton_method(:submit) do |**payload|
@@ -109,7 +127,7 @@ class SunoHandlerChainTest < BotTest
         end
       end
     end
-    assert_equal ['is an astronaut', approved_lyrics], verified.map { |payload| payload[:lyrics] }
+    assert_equal [unsupported_lyrics, approved_lyrics], verified.map { |payload| payload[:lyrics] }
     assert_equal ['Тестовая', approved_lyrics, 'rock', 'spoken word', false, 'V6_1', true],
                  submissions.first.values_at(:title, :lyrics, :tags, :negative_tags, :instrumental, :model, :max_mode)
     assert_equal verified.last, submissions.first
@@ -695,6 +713,58 @@ class SunoHandlerChainTest < BotTest
     SunoClient.singleton_class.send(:remove_method, :__new)      rescue nil
   end
 
+  def test_one_verse_punk_draft_retries_before_any_suno_request
+    task = make_song_task(with_cover_art: false, external_id: nil, forum_thread_id: 7)
+    task.update!(params: task.params_hash.merge(
+      'request' => 'Спой песню колхозный панк на 6.1 в Max Mode', 'genre' => 'панк',
+      'topic' => 'Уборка урожая', 'model' => 'V6_1', 'max_mode' => true, 'prompt_context' => '[]'
+    ).to_json)
+    task = BackgroundTask.find(task.id)
+    fragment = "[Intro]\n(accordion pickup)\nПоехали!\n[Verse]\nРаз\nДва\nТри\nЧетыре\n" +
+               ("[Solo]\n(guitar)\n...\n" * 4)
+    drafts = [fragment, FULL_SONG]
+    compose = ->(prompt, **) {
+      assert_includes prompt, 'Минимум 12 вокальных строк'
+      "<lyrics>#{drafts.shift}</lyrics><tags>punk, accordion</tags>"
+    }
+    submissions = []
+    client = Object.new
+    client.define_singleton_method(:submit) { |**payload| submissions << payload; 'accepted' }
+    @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+      @handler.stub(:song_composer_response, compose) do
+        SunoClient.stub(:new, client) do
+          error = assert_raises(RuntimeError) { @handler.call(task, silent_api) }
+          assert_includes error.message, 'only 5 vocal lines'
+          assert_empty submissions
+          task = BackgroundTask.find(task.id)
+          params = task.params_hash
+          assert_equal 1, params['prompt_failures']
+          refute params['song_prepared']
+          refute params['lyrics']
+          assert_nil task.external_id
+          assert_equal :pending, @handler.call(task, silent_api)
+        end
+      end
+    end
+    assert_empty drafts
+    assert_equal 1, submissions.size
+    assert_equal [FULL_SONG, 'V6_1', true], submissions.first.values_at(:lyrics, :model, :max_mode)
+  end
+
+  def test_short_requests_and_targeted_revisions_can_keep_a_few_lines
+    task = BackgroundTask.new(chat_id: CHAT)
+    brief = { 'prompt_context' => '[]', 'forum_thread_id' => 7 }
+    lyrics = "[Hook]\nНаше радио!"
+    @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+      @handler.stub(:song_composer_response, "<lyrics>#{lyrics}</lyrics><tags>punk</tags>") do
+        [{ 'short_form' => true }, { 'prior_lyrics' => 'Радио!', 'revision_feedback' => 'Add one word' }].each do |fields|
+          result = @handler.send(:compose_lyrics_and_tags, brief.merge(fields), task, genre: 'панк', artist: '', title: 'Эфир')
+          assert_equal [lyrics, 'punk'], result
+        end
+      end
+    end
+  end
+
   # Combined-call refactor: when params['lyrics'] is empty, the handler now
   # makes ONE Sonnet call (purpose: 'suno_compose') that returns both lyrics
   # and tags in <lyrics>...</lyrics><tags>...</tags> XML blocks. Setting is
@@ -707,7 +777,7 @@ class SunoHandlerChainTest < BotTest
     captured_settings = []
     fake_gpt = Object.new
     fake_gpt.define_singleton_method(:call_with_outcome) {
-      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n[Verse]\nfake composed lyrics\n[Chorus]\nfor test\n</lyrics>\n\n<tags>\njazz, smooth, mellow, late night, lo-fi, brushed drums, upright bass, soft piano\n</tags>")
+      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n#{FULL_SONG}\n</lyrics>\n\n<tags>\njazz, smooth, mellow, late night, lo-fi, brushed drums, upright bass, soft piano\n</tags>")
     }
     GptMaster.singleton_class.send(:alias_method, :__new, :new)
     GptMaster.singleton_class.send(:define_method, :new) do |_msgs, **opts|
@@ -753,7 +823,7 @@ class SunoHandlerChainTest < BotTest
 
     fake_gpt = Object.new
     fake_gpt.define_singleton_method(:call_with_outcome) {
-      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n[Verse]\ntest\n</lyrics>\n<tags>\nindustrial metal, theatrical, mid-tempo stomp, heavy riffs, German vocals, dark, powerful, glossy production\n</tags>")
+      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n#{FULL_SONG}\n</lyrics>\n<tags>\nindustrial metal, theatrical, mid-tempo stomp, heavy riffs, German vocals, dark, powerful, glossy production\n</tags>")
     }
     captured_purposes = []
     GptMaster.singleton_class.send(:alias_method, :__new, :new)
@@ -880,7 +950,7 @@ class SunoHandlerChainTest < BotTest
 
     fake_gpt = Object.new
     fake_gpt.define_singleton_method(:call_with_outcome) {
-      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n[Verse]\nfake\n[Chorus]\nfake\n</lyrics>\n<tags>\nrock, anthemic, mid-tempo, distorted guitars, male vocals, dark, powerful, glossy\n</tags>")
+      GptMaster::CallOutcome.new(status: :ok, text: "<lyrics>\n#{FULL_SONG}\n</lyrics>\n<tags>\nrock, anthemic, mid-tempo, distorted guitars, male vocals, dark, powerful, glossy\n</tags>")
     }
     GptMaster.singleton_class.send(:alias_method, :__new, :new)
     GptMaster.singleton_class.send(:define_method, :new) { |_msgs, **_opts| fake_gpt }
@@ -920,7 +990,7 @@ class SunoHandlerChainTest < BotTest
       params: { title: 'Dorian', genre: 'metal', topic: 'A celebration',
                 chorus: chorus, music_requirements: requirement, request: 'Write in D Dorian',
                 prompt_context: '[{"msg":"Same topic"}]' }.to_json)
-    lyrics = "[Verse]\nFirst line\n[Chorus]\n#{chorus}\n[Outro]\nLast line"
+    lyrics = FULL_SONG.sub('Turn up the sound', chorus)
     prompts = []
     composer = ->(messages, **opts) do
       prompts << [messages.first[:content], opts[:purpose]]

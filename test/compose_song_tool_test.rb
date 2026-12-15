@@ -201,11 +201,21 @@ class ComposeSongToolTest < BotTest
       else
         definitions.find { |item| item.dig(:function, :name) == 'compose_song' }.dig(:function, :parameters)
       end
-      %w[lyrics chorus instrumental music_requirements].each do |key|
+      %w[lyrics chorus instrumental music_requirements short_form].each do |key|
         assert schema[:properties].key?(key)
         refute_includes schema[:required], key
       end
     end
+  end
+
+  def test_only_explicit_short_form_changes_the_fresh_vocal_brief
+    [{}, { 'short_form' => 'true' }, { 'short_form' => true, 'instrumental' => true },
+     { 'short_form' => true, 'lyrics' => 'One line' }].each do |args|
+      receipt = call_tool(args.merge('theme' => 'Harvest', 'genre' => 'панк'))
+      refute BackgroundTask.find(receipt.task_id).params_hash.key?('short_form')
+    end
+    receipt = call_tool('theme' => 'Station jingle', 'short_form' => true)
+    assert_equal true, BackgroundTask.find(receipt.task_id).params_hash.fetch('short_form')
   end
 
   def test_preserves_exact_chorus_original_brief_and_same_topic_context
