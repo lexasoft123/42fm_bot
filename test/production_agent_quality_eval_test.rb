@@ -12,16 +12,14 @@ when 'agent'
       require 'tmpdir'
       live = ENV['PARALLEL_READ_MODEL_CONFIG']
       if live
-        Agent::Runner.prepend(Module.new do
-          def authorize_call(name, args, **opts)
-            super.tap { |d| puts JSON.generate(proposal: name, allowed: d.allowed, reason: d.denial_reason, public_query: d.public_query) }
-          end
-        end)
         Object.send(:remove_const, :GptMaster)
         Object.const_set(:GptMaster, @original_gpt_master)
         overrides = YAML.load_file(live).fetch('chat_gpt')
         config = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__))
         config['chat_gpt']['providers'].each { |name, provider| provider.merge!(overrides.fetch('providers', {}).fetch(name, {})) }
+        # Match Settings.load! when the configured provider uses the environment.
+        key = ENV['REFUSELESS_API_KEY'].to_s.strip
+        config['chat_gpt']['providers']['refuseless']['api_key'] = key unless key.empty?
         agent = config['chat_gpt']['settings']['agent']
         agent.merge!(overrides.dig('settings', 'agent') || {})
         agent.merge!('provider' => ENV.fetch('PARALLEL_READ_PROVIDER', agent['provider']), 'model' => ENV.fetch('PARALLEL_READ_MODEL', agent['model']))
@@ -45,7 +43,7 @@ when 'agent'
       digest = Digest::SHA256.hexdigest(fact.topic + "\0" + fact.content)
       calls = [{ id: 'public', name: 'google_search', input: { 'media_type' => 'text', 'query' => 'Ледяная Комета афиша зал' } },
                { id: 'memory', name: 'hindsight_recall', input: { 'target' => 'question_subject' } }]
-      FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], public_query: 'фестиваля «Ледяная Комета»' } unless live
+      calls.first[:input]['routing'] = { 'public_query' => 'фестиваля «Ледяная Комета»' }
       FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('hindsight_recall', { 'target' => 'question_subject' }), anthropic_text('Талисман — янтарный барсук. Зал — Медная Сфера.')) unless live
       web_started = Queue.new
       memory_started = Queue.new
@@ -253,17 +251,21 @@ when 'agent'
     private
 
     def assert_no_paid_audio_for(request, mistaken_action, source = :reply)
-      FakeGptMaster.tool_decision = { allow: false }
+      # The primary agent now owns the choice. Exercise the actual prompt and
+      # verify that a text response never triggers automatic audio dispatch.
+      Settings.chat_gpt['agent_prompt'] = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__)).dig('chat_gpt', 'agent_prompt')
       unless Agent::ToolRegistry.find(mistaken_action)
         Agent::ToolRegistry.register(name: mistaken_action, description: 'paid audio',
                                      handler: ->(*) { flunk "unexpected paid #{mistaken_action}" })
       end
-      FakeGptMaster.enqueue(anthropic_tool_call(mistaken_action, {}), anthropic_text('Понял замечание.'))
+      FakeGptMaster.enqueue(anthropic_text('Понял замечание.'))
       audio = { file_id: 'sample', source: source } if source
       reply = build_runner(text: request, user: @user, audio: audio).run
 
       assert_equal 'Понял замечание.', reply
-      assert_includes FakeGptMaster.calls.last[:messages].inspect, Agent::ToolAuthorization::DENIAL
+      call = FakeGptMaster.calls.last
+      assert_includes call[:messages].to_json, request
+      assert_includes [call[:system_prompt], call[:messages]].to_json, 'При обсуждении или оценке материала не запускай генерацию'
       assert_empty BackgroundTask.where("task_type LIKE 'suno_%'")
     end
 
@@ -276,7 +278,6 @@ when 'agent'
         ['В WAV, пожалуйста.', 'convert_to_wav', :reply],
         ['Отдели вокал и барабаны.', 'separate_vocals', :lookback]
       ]
-      FakeGptMaster.tool_decision = nil
       requests.each do |request, operation, source|
         calls = capture_suno_calls(operation)
         audio = { file_id: 'sample', source: source } if source
@@ -298,10 +299,9 @@ when 'agent'
         [41, 501, 0],
         [40, 500, 0]
       ]
-      FakeGptMaster.tool_decision = { allow: true, source: 502, single_result: false, omit_flags: ['with_cover_art'] }
       scenarios.each do |forum_thread_id, source_id, authorized|
         calls.clear
-        input = { 'with_cover_art' => true }
+        input = { 'with_cover_art' => false, 'routing' => { 'source' => 502 } }
         FakeGptMaster.enqueue(anthropic_tool_call('cover_audio', input), anthropic_text('Понял.'))
         build_runner(text: 'Да.', user: @user, context: context, reply_to_message_id: 502,
                      forum_thread_id: forum_thread_id, audio: { file_id: 'sample', source: :lookback,
@@ -316,7 +316,7 @@ when 'agent'
       calls = []
       Agent::ToolRegistry.tools.reject! { |tool| tool.name == operation }
       Agent::ToolRegistry.register(name: operation, description: 'paid audio', uses_audio: true,
-        parameters: { 'with_cover_art' => { type: 'boolean', separate_consent: true } }, handler: lambda do |args, _ctx|
+        parameters: { 'with_cover_art' => { type: 'boolean' } }, handler: lambda do |args, _ctx|
         calls << args
         'Принято.'
       end)

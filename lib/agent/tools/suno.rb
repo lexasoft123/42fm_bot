@@ -102,7 +102,7 @@ Agent::ToolRegistry.register(
     'genre'  => { type: 'string', description: 'Жанр на русском (e.g. "рок", "метал", "рэп")' },
     'model'  => SUNO_MODEL_PARAM,
     'max_mode' => SUNO_MAX_MODE_PARAM,
-    'with_cover_art' => { type: 'boolean', separate_consent: true, description: 'true если пользователь хочет ещё и обложку. После доставки песни автоматически создастся задача на cover_art (отдельный rate-limit не тратится сверх «suno», но если бакет уже исчерпан в момент чейна — обложка тихо пропустится).' },
+    'with_cover_art' => { type: 'boolean', description: 'true если пользователь хочет ещё и обложку. После доставки песни автоматически создастся задача на cover_art (отдельный rate-limit не тратится сверх «suno», но если бакет уже исчерпан в момент чейна — обложка тихо пропустится).' },
   },
   handler: ->(args, ctx) {
     max_mode = args['max_mode'] == true

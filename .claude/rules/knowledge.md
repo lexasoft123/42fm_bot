@@ -16,7 +16,7 @@ paths:
 
 Reference: `docs/architecture.md` § KnowledgeBase / § EmbeddingCache / § EmbeddingService.
 
-- In Hindsight fact search mode, live SQLite rows are loaded by ranked Hindsight IDs. Keep this read independent of the DeepSeek billing marker. A successful empty result is a search result. Let the agent choose contextual knowledge_search calls instead of preloading facts. On transport or response failure, authorize external embedding separately for serial tool reads. Parallel reads must stay local. Rank only validated candidates before slicing pages. Keep FACT_TRACE limited to IDs, counts and observable reuse of visible text.
+- In Hindsight fact search mode, live SQLite rows are loaded by ranked Hindsight IDs. Keep this read independent of the DeepSeek billing marker. A successful empty result is a search result. Let the agent choose contextual knowledge_search calls instead of preloading facts. On transport or response failure, keep serial and parallel native agent reads local and report unavailable. Rank only validated candidates before slicing pages. Keep FACT_TRACE limited to IDs, counts and observable reuse of visible text.
 
 ## Storage
 

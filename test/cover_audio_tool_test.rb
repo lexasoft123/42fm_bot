@@ -374,7 +374,7 @@ class CoverAudioToolTest < BotTest
   def test_max_mode_is_a_separate_choice_for_each_upload
     %w[cover_audio add_vocals].each do |name|
       tool = Agent::ToolRegistry.find(name)
-      assert tool.parameters['max_mode'][:separate_consent]
+      assert tool.parameters['max_mode'][:optional]
       args = { 'upload_url' => 'https://example.com/a.mp3', 'model' => 'v6_1', 'max_mode' => true }
       result = tool.handler.call(args, { chat_id: CHAT, user: @user })
       task = BackgroundTask.find(result.task_id)

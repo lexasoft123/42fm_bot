@@ -33,10 +33,6 @@ class FakeGptMaster
   @@responses = []
   @@calls     = []
 
-  class << self
-    attr_accessor :tool_decision
-  end
-
   def self.enqueue(*responses)
     @@responses = responses.dup
   end
@@ -46,7 +42,6 @@ class FakeGptMaster
   end
 
   def self.reset!
-    self.tool_decision = nil
     @@responses = []
     @@calls     = []
   end
@@ -86,14 +81,6 @@ class FakeGptMaster
   end
 
   def call
-    if @system_prompt == Agent::ToolAuthorization::PROMPT
-      proposed = JSON.parse(@messages.first[:content]).fetch('proposed_call')
-      decision = self.class.tool_decision || { allow: true, source: nil, single_result: false, omit_flags: [] }
-      decision = decision.call(proposed) if decision.respond_to?(:call)
-      return decision if decision.is_a?(String)
-
-      return { prerequisite: 'none' }.merge(decision).to_json
-    end
     @@calls << { messages: @messages.dup, setting: @setting,
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
                  system_prompt: @system_prompt, method: :call }
@@ -514,7 +501,7 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Кто предложил песню в чате?', user: @user)
     HindsightMemory.stub(:enabled?, true) { assert_equal receipt, runner.run }
     assert_equal receipt, runner.deferred_recall_receipt
-    assert_equal 2, runner.last_turn_metrics[:llm_calls]
+    assert_equal 1, runner.last_turn_metrics[:llm_calls]
   end
 
   def test_paired_dossier_starts_one_lookup_when_recall_accepts
@@ -573,7 +560,7 @@ class RunnerTest < BotTest
     FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', {}), anthropic_text('Песня по-английски — song.'))
     runner = build_runner(text: 'Кто предложил песню в чате? Переведи слово «песня».', user: @user)
     HindsightMemory.stub(:enabled?, true) { assert_includes runner.run, 'song' }
-    assert_equal 3, runner.last_turn_metrics[:llm_calls]
+    assert_equal 2, runner.last_turn_metrics[:llm_calls]
   end
 
   def test_confirmed_past_chat_event_does_not_require_public_medical_evidence
@@ -938,22 +925,16 @@ class RunnerTest < BotTest
     links.each { |link| assert_includes result.lines.map(&:strip), link }
   end
 
-  def test_authorization_is_bound_to_tool_arguments_and_declared_optional_effects
-    proposals = []
+  def test_write_runs_with_the_arguments_from_the_original_call
     executed = []
     Agent::ToolRegistry.register(name: 'publish_note', effect: :write, description: 'publish a note',
-      parameters: { 'notify' => { type: 'boolean', separate_consent: true } },
-      handler: ->(args, _) { executed << args; 'ok' })
-    FakeGptMaster.tool_decision = lambda do |proposal|
-      proposals << proposal
-      { allow: proposal.dig('arguments', 'target') == 'club', source: nil, omit_flags: ['notify'] }
-    end
-    runner = build_runner(text: 'Опубликуй в клубе без оповещения.', user: @user)
-    %w[club public].each do |target|
-      runner.send(:execute_tool, 'publish_note', { 'target' => target, 'notify' => true })
-    end
-    assert_equal [%w[notify], %w[notify]], proposals.map { |proposal| proposal['optional_flags'] }
-    assert_equal [{ 'target' => 'club', 'notify' => false }], executed
+      parameters: { 'notify' => { type: 'boolean' } },
+      handler: ->(args, _) { executed << [args, FakeGptMaster.calls.size]; 'ok' })
+    args = { 'target' => 'club', 'notify' => true }
+    FakeGptMaster.enqueue(anthropic_tool_call('publish_note', args), anthropic_text('Готово.'))
+    build_runner(text: 'Опубликуй в клубе с оповещением.', user: @user).run
+    assert_equal [[args, 1]], executed
+    assert_equal [:call_raw], FakeGptMaster.calls.map { |c| c[:method] }.uniq
   end
 
   def test_inline_search_checks_tool_availability_and_role_at_execution
@@ -965,39 +946,20 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 
-  def test_direct_page_timeout_can_recover_in_watchdog
+  def test_direct_page_opens_once_without_a_second_model_check
     url = 'https://example.org/program'
     question = "Прочитай #{url} и скажи, во сколько эфир."
-    attempts = 0
     opens = []
-    FakeGptMaster.tool_decision = lambda do |_|
-      attempts += 1
-      raise Timeout::Error if attempts == 1
-      { allow: true, source: nil, omit_flags: [] }
-    end
     Agent::ToolRegistry.register(name: 'fetch_page', description: 'open page', effect: :external_read, handler: ->(args, ctx) {
       opens << args['url']
       ctx[:record_page].call(args['url'], 'Эфир в 17 часов.')
       'Эфир в 17 часов.'
     })
-    FakeGptMaster.enqueue(anthropic_tool_call('fetch_page', { 'url' => url }), anthropic_text('Сейчас открою.'), anthropic_text('Эфир в 17 часов.'))
+    FakeGptMaster.enqueue(anthropic_tool_call('fetch_page', { 'url' => url }), anthropic_text('Эфир в 17 часов.'))
     reply = build_runner(text: question, user: @user).run
     assert_includes reply, '17'
     assert_equal [url], opens
-    assert_equal 2, attempts
-  end
-
-  def test_denied_or_timed_out_search_returns_a_chat_reply
-    stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
-    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk })
-    [[{ allow: false }, 'Что именно нужно найти?'],
-     [->(_) { raise Timeout::Error }, Agent::ToolAuthorization::TIMEOUT_REPLY]].each do |decision, expected|
-      FakeGptMaster.tool_decision = decision
-      FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Пушкин', 'media_type' => 'photo' }))
-      reply = build_runner(text: 'Найди фото Пушкина', user: @user, message_id: 71).run
-      assert_equal expected, reply
-      assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
-    end
+    assert_equal 2, FakeGptMaster.calls.size
   end
 
   def test_brave_runs_photo_and_fact_lookups_for_the_original_topic
@@ -1065,18 +1027,11 @@ class RunnerTest < BotTest
     Agent::ToolRegistry.register(name: 'radio_request', description: 'queue a radio track',
                                  handler: ->(args, _) { tracks << args['query']; 'Добавлено' })
     question = 'Погугли новый сингл и поставь его на радио'
-    FakeGptMaster.tool_decision = ->(call) {
-      if call['name'] == 'radio_request'
-        { allow: true, source: nil, omit_flags: [], prerequisite: 'web', lookup_condition: question }
-      else
-        { allow: true, source: nil, omit_flags: [] }
-      end
-    }
     url = 'https://label.example/release'
     runner = build_runner(text: question, user: @user)
     runner.send(:record_page, url, 'Новый сингл — выбранная запись.')
     FakeGptMaster.enqueue(anthropic_multi_tool([
-      { id: 'radio', name: 'radio_request', input: { 'query' => 'непроверенная запись' } },
+      { id: 'radio', name: 'radio_request', input: { 'routing' => { 'prerequisite' => 'web', 'lookup_condition' => question }, 'query' => 'непроверенная запись' } },
       { id: 'search', name: 'google_search', input: { 'query' => 'новый сингл', 'media_type' => 'text' } }
     ]), anthropic_tool_call('radio_request', { 'query' => 'выбранная запись' }),
       JSON.generate(ready: true, citations: [{ source: url, quote: 'Новый сингл — выбранная запись.' }]),
@@ -1175,13 +1130,17 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
   end
 
-  def test_url_as_text_keeps_local_answer_when_fetch_is_unauthorized
+  def test_url_as_text_keeps_local_answer_without_opening_the_link
     Agent::ToolRegistry.register(name: 'fetch_page', effect: :external_read, description: 'read a page',
                                  handler: ->(*) { flunk 'URL text must stay local' })
-    FakeGptMaster.tool_decision = { allow: false, denial_scope: 'tool' }
-    FakeGptMaster.enqueue(anthropic_text('19 символов.'))
-    runner = build_runner(text: 'Посчитай символы в https://example.org, ссылку не открывай.', user: @user)
-    assert_equal '19 символов.', runner.run
+    FakeGptMaster.enqueue(anthropic_text('Open https://example.org'))
+    request = 'Переведи на английский: открой https://example.org'
+    assert_equal 'Open https://example.org', build_runner(text: request, user: @user).run
+    ['', ', ссылку не открывай'].each do |suffix|
+      FakeGptMaster.enqueue(anthropic_text('19 символов.'))
+      runner = build_runner(text: "Посчитай символы в https://example.org#{suffix}", user: @user)
+      assert_equal '19 символов.', runner.run
+    end
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 
@@ -1210,7 +1169,6 @@ class RunnerTest < BotTest
                                    handler: ->(*) { flunk 'queued a separate Recall reply' })
       Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
                                    parallel_key: ->(args) { args['query'] }, handler: ->(*) { flunk 'sent private query' })
-      FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], public_query: 'private archived name' }
       calls = [{ id: 'm', name: 'hindsight_recall', input: { 'target' => 'question_subject' } },
                { id: 'w', name: 'google_search', input: { 'query' => 'private archived name festival', 'media_type' => 'text' } }]
       FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('hindsight_recall', { 'target' => 'question_subject' }),
@@ -1223,11 +1181,10 @@ class RunnerTest < BotTest
     FileUtils.remove_entry(directory)
   end
 
-  def test_agent_chooses_contextual_native_query_without_an_external_authorization
+  def test_agent_chooses_contextual_native_query
     require_relative '../lib/knowledge_base'
     load File.expand_path('../lib/agent/tools/knowledge.rb', __dir__)
     Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
-    FakeGptMaster.tool_decision = ->(*) { flunk 'local socket should not require authorization' }
     history = [{ 'id' => 42, 'role' => 'user', 'who' => { 'username' => 'mirafm' }, 'msg' => 'Первый эфир на Маяке' }]
     runner = build_runner(text: 'А кто его вёл?', context: history.to_json, reply_to_message_id: 42, user: @user)
     FakeGptMaster.enqueue(anthropic_tool_call('knowledge_search', { 'query' => 'ведущий первого эфира на Маяке' }),
@@ -1244,13 +1201,11 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(chat_id: 100)
   end
 
-  def test_native_outage_requires_authorization_before_external_fallback
+  def test_native_outage_keeps_private_queries_local
     require_relative '../lib/knowledge_base'
     require_relative '../lib/embedding_service'
     load File.expand_path('../lib/agent/tools/knowledge.rb', __dir__)
     Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
-    decisions = []
-    FakeGptMaster.tool_decision = ->(p) { decisions << p['name']; { allow: false, denial_scope: 'proposal' } }
     args = { 'query' => 'личная история' }
     HindsightMemory.stub(:search_facts, nil) do
       EmbeddingService.stub(:embed, ->(*) { flunk 'private query must stay local' }) do
@@ -1261,7 +1216,7 @@ class RunnerTest < BotTest
         assert Agent::ParallelReads.failed?('knowledge_search', HindsightMemory::OFFLINE)
       end
     end
-    assert_equal ['knowledge_search'], decisions
+    assert_empty FakeGptMaster.calls
   end
 
   def test_offline_parallel_fact_lookup_keeps_synthesis_of_successful_sibling
@@ -1299,12 +1254,8 @@ class RunnerTest < BotTest
       queries << args['query']
       'Веб-поиск сейчас недоступен.'
     })
-    FakeGptMaster.tool_decision = ->(proposal) {
-      assert_equal true, proposal['public_query_required']
-      { allow: true, source: nil, omit_flags: [], public_query: 'public festival' }
-    }
     calls = [{ id: 'm', name: 'knowledge_search', input: { 'query' => 'private mascot' } },
-             { id: 'w', name: 'google_search', input: { 'query' => 'private mascot public festival', 'media_type' => 'text' } }]
+             { id: 'w', name: 'google_search', input: { 'routing' => { 'public_query' => 'public festival' }, 'query' => 'private mascot public festival', 'media_type' => 'text' } }]
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text('Nothing found.'))
     runner = build_runner(text: 'Which mascot did we choose, and where is the public festival?', user: @user)
     assert_includes runner.run, 'Ничего не найдено'
@@ -1327,9 +1278,8 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Find our mascot and publish its name', user: @user)
     query = { 'query' => 'mascot' }
     assert_equal fact.content, runner.send(:execute_tool, 'knowledge_search', query)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
     citation = JSON.generate(ready: true, citations: [{ source: "knowledge_search #{query.to_json}", quote: fact.content }])
-    args = { 'text' => fact.content }
+    args = { 'routing' => { 'prerequisite' => 'read' }, 'text' => fact.content }
     fact.update!(deleted_at: Time.now)
     FakeGptMaster.enqueue(citation)
     assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
@@ -1357,8 +1307,7 @@ class RunnerTest < BotTest
     HindsightMemory.stub(:inline_request, request) do
       HindsightMemory.stub(:inline_read, raw) { runner.send(:append_parallel_reads, [], calls) }
     end
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], public_query: fact.content }
-    assert_equal Agent::ToolAuthorization::DENIAL, runner.send(:execute_tool, 'google_search', { 'query' => fact.content, 'media_type' => 'text' })
+    assert_equal Agent::ToolRouting::INVALID, runner.send(:execute_tool, 'google_search', { 'routing' => { 'public_query' => fact.content }, 'query' => fact.content, 'media_type' => 'text' })
   end
 
   def test_dependent_write_waits_for_matching_tool_evidence
@@ -1366,13 +1315,11 @@ class RunnerTest < BotTest
     Agent::ToolRegistry.register(name: 'publish_brief', effect: :write, description: 'publish', evidence_arguments: %w[text],
                                  parameters: { 'text' => { type: 'string' } },
                                  handler: ->(args, ctx) { calls << [args, ctx[:verified_sources]]; 'published' })
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'web' }
     runner = build_runner(text: 'Read the release announcement and publish its launch date', user: @user)
     url = 'https://example.org/release'
     args = { 'text' => 'The launch was on Friday.' }
     runner.send(:record_search_discovery, 'release', [{ link: url, title: 'Release', snippet: 'The launch was on Friday.' }])
-    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'none' }
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args.merge('routing' => { 'prerequisite' => 'web' }))
     assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => 'Launch: Friday.' })
     runner.send(:record_page, url, 'Release notes: The launch was on Friday.')
     FakeGptMaster.enqueue(JSON.generate(ready: false, missing: 'Verify the launch date.'))
@@ -1397,11 +1344,6 @@ class RunnerTest < BotTest
     tool = @saved_tools.find { |entry| entry.name == 'repeal_rule' }
     Agent::ToolRegistry.register(name: tool.name, effect: tool.effect, description: tool.description,
                                  parameters: tool.parameters, resolve_target: tool.resolve_target, handler: tool.handler)
-    FakeGptMaster.tool_decision = ->(call) {
-      assert_equal rule.fetch('id'), call.dig('arguments', 'id')
-      refute call['check_dependency']
-      { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
-    }
     FakeGptMaster.enqueue(anthropic_tool_call('repeal_rule', { 'id' => other.fetch('id') }),
                           anthropic_text('Правило отменено.'))
 
@@ -1417,18 +1359,18 @@ class RunnerTest < BotTest
     researched = 'Publish the verified exhibition date'
     independent = 'publish a fictional cat story'
     runner = build_runner(text: "#{researched} and #{independent}.", user: @user)
-    FakeGptMaster.tool_decision = ->(call) {
-      text = call.dig('arguments', 'text')
+    args_for = ->(text) {
       deliverable = { 'cat' => independent, 'new slot' => 'exhibition date' }.fetch(text, researched)
-      { allow: true, source: nil, omit_flags: [], multiple_instances: true,
-        deliverables: [text == 'new slot' ? deliverable : researched, independent],
-        deliverable: deliverable, prerequisite: text == 'Friday?' ? 'web' : 'none' }
+      { 'text' => text, 'routing' => {
+        'deliverables' => [text == 'new slot' ? deliverable : researched, independent],
+        'deliverable' => deliverable, 'prerequisite' => text == 'Friday?' ? 'web' : 'none'
+      } }
     }
 
-    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => 'Friday?' })
-    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', { 'text' => 'cat' })
-    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => 'Definitely Friday' })
-    assert_includes runner.send(:execute_tool, 'publish_brief', { 'text' => 'new slot' }), 'Укажи'
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args_for.call('Friday?'))
+    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', args_for.call('cat'))
+    assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', args_for.call('Definitely Friday'))
+    assert_includes runner.send(:execute_tool, 'publish_brief', args_for.call('new slot')), 'Укажи'
     assert_equal ['cat'], calls
   end
 
@@ -1438,12 +1380,11 @@ class RunnerTest < BotTest
                                  evidence_arguments: %w[text], handler: ->(*) { calls << :publish; 'published' })
     Agent::ToolRegistry.register(name: 'knowledge_search', effect: :read, description: 'read',
                                  handler: ->(*) { 'The chat has a mascot.' })
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'web' }
     runner = build_runner(text: 'Use the press release to publish the date and tell me our mascot.', user: @user)
     runner.send(:record_page, 'https://museum.example/report', 'The exhibition opened Friday.')
     runner.send(:execute_tool, 'knowledge_search', { 'query' => 'mascot' })
     FakeGptMaster.enqueue(JSON.generate(ready: true, citation_ids: [1]))
-    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', { 'text' => 'Friday' }, same_batch: true)
+    assert_equal 'published', runner.send(:execute_tool, 'publish_brief', { 'routing' => { 'prerequisite' => 'web' }, 'text' => 'Friday' }, same_batch: true)
     assert_equal [:publish], calls
   end
 
@@ -1458,9 +1399,8 @@ class RunnerTest < BotTest
     fact = Knowledge.create!(chat_id: 100, topic: 'name', content: 'Amber Badger', source: 'manual')
     request = HindsightMemory::InlineRequest.new(100, { 'mode' => 'recall', 'question' => question })
     raw = JSON.generate(chat_id: 100, status: 'ok', sources: [[fact.id, Digest::SHA256.hexdigest("name\0Amber Badger")]], answer: fact.content)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
     refs = [{ 'source' => "hindsight_recall #{args.to_json}", 'quote' => fact.content }]
-    FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', args), anthropic_tool_call('publish_brief', { 'text' => fact.content }),
+    FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', args), anthropic_tool_call('publish_brief', { 'routing' => { 'prerequisite' => 'read' }, 'text' => fact.content }),
                           JSON.generate(ready: true, citations: refs), anthropic_text('Published.'))
     HindsightMemory.stub(:available_for_lookup?, true) do
       HindsightMemory.stub(:inline_available?, true) do
@@ -1494,9 +1434,8 @@ class RunnerTest < BotTest
     assert_includes original, fact.content
     runner.instance_variable_get(:@inline_recall_results) << [request, raw, original, 'memory']
     ledger = runner.instance_variable_get(:@read_dependencies)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'read' }
     ledger.stub(:verify, ->(*) { fact.soft_delete!('admin'); [{ 'source' => 'memory', 'quote' => fact.content }] }) do
-      assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'text' => fact.content })
+      assert_equal Agent::ReadDependencies::RETRY, runner.send(:execute_tool, 'publish_brief', { 'routing' => { 'prerequisite' => 'read' }, 'text' => fact.content })
     end
   end
 
@@ -1598,12 +1537,7 @@ class RunnerTest < BotTest
   def test_single_public_statistic_defers_a_duplicate_search_and_formats_the_answer
     url = 'https://stats.example.org/annual'
     queries = []
-    authorized = []
     opened = []
-    FakeGptMaster.tool_decision = ->(proposal) {
-      authorized << proposal['name']
-      { allow: true, source: nil, omit_flags: [], single_public_statistic: proposal['name'] == 'google_search' }
-    }
     Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
       parallel_key: ->(args) { args.fetch('query') }, handler: ->(args, ctx) {
         queries << args.fetch('query')
@@ -1617,14 +1551,13 @@ class RunnerTest < BotTest
       page
     })
     calls = %w[annual-share alternate-search].map do |query|
-      { id: query, name: 'google_search', input: { 'query' => query, 'media_type' => 'text' } }
+      { id: query, name: 'google_search', input: { 'routing' => { 'single_public_statistic' => true }, 'query' => query, 'media_type' => 'text' } }
     end
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('fetch_page', { 'url' => url }),
                           anthropic_text(JSON.generate(value: '7.4%', source: url)))
     runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
     assert_equal "7.4% — [источник](#{url})", runner.run
     assert_equal ['annual-share'], queries
-    assert_equal ['google_search'], authorized
     assert_equal [url], opened
     assert_includes FakeGptMaster.calls.last[:messages].inspect, 'In 2025 the annual share was 7.4%'
     assert_equal "74 км/ч — [источник](#{url})",
@@ -1639,10 +1572,6 @@ class RunnerTest < BotTest
   def test_ordinary_search_in_same_batch_does_not_inherit_automatic_page_reads
     general = 'https://example.org/general'
     statistic = 'https://stats.example.org/census'
-    FakeGptMaster.tool_decision = ->(proposal) {
-      { allow: true, source: nil, omit_flags: [],
-        single_public_statistic: proposal.dig('arguments', 'query') == 'census population' }
-    }
     Agent::ToolRegistry.register(name: 'google_search', effect: :external_read, description: 'search',
       parallel_key: ->(args) { args.fetch('query') }, handler: ->(args, ctx) {
         query = args.fetch('query')
@@ -1657,7 +1586,7 @@ class RunnerTest < BotTest
       'Census population: 125000.'
     })
     calls = ['general overview', 'census population'].map do |query|
-      { id: query, name: 'google_search', input: { 'query' => query, 'media_type' => 'text' } }
+      { id: query, name: 'google_search', input: { 'routing' => { 'single_public_statistic' => query == 'census population' }, 'query' => query, 'media_type' => 'text' } }
     end
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text(JSON.generate(value: '125000', source: statistic)))
     runner = build_runner(text: 'Какая численность населения по переписи?', user: @user)
@@ -2157,7 +2086,6 @@ class RunnerTest < BotTest
   end
 
   def test_song_receipt_finishes_a_standalone_brief_before_status_or_extra_model_turns
-    FakeGptMaster.tool_decision = { allow: true, source: nil, single_result: true, omit_flags: [] }
     Agent::ToolRegistry.register(name: 'compose_song', description: 'compose', handler: ->(*) {
       Agent::ToolResult.action(status: :queued, action: 'compose_song', task_id: 43, task_type: 'suno_generate',
                                phase: :queued, user_text: 'В очереди')
@@ -2170,7 +2098,6 @@ class RunnerTest < BotTest
   end
 
   def test_song_quota_failure_survives_search_terms_inside_the_lyrics
-    FakeGptMaster.tool_decision = { allow: true, source: nil, single_result: true, omit_flags: [] }
     message = 'Лимит песен исчерпан. Попробуй через час.'
     Agent::ToolRegistry.register(name: 'compose_song', description: 'compose', handler: ->(*) {
       Agent::ToolResult.action(status: :failed, action: 'compose_song', user_text: message)
@@ -2199,12 +2126,10 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(task_type: WebSearch::TASK_TYPE)
   end
 
-  def test_commands_inside_a_pasted_lyric_do_not_authorize_suno
-    FakeGptMaster.tool_decision = { allow: false }
+  def test_commands_inside_a_pasted_lyric_are_context_for_feedback
     Agent::ToolRegistry.register(name: 'compose_song', description: 'compose',
                                  handler: ->(*) { flunk 'lyrics quoted for feedback are not consent' })
     FakeGptMaster.enqueue(
-      anthropic_tool_call('compose_song', { 'theme' => 'море' }),
       anthropic_text('Припев звучит как обращение к собеседнику.')
     )
 
@@ -2271,48 +2196,31 @@ class RunnerTest < BotTest
     assert_empty BackgroundTask.where(chat_id: 100, task_type: WebSearch::TASK_TYPE)
   end
 
-  def test_tool_wide_denial_skips_rephrased_calls_for_this_turn_only
-    checks = []
-    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; { allow: false, denial_scope: 'tool' } }
-    Agent::ToolRegistry.register(name: 'publish_card', description: 'publish', handler: ->(*) { flunk 'posted' })
-    FakeGptMaster.enqueue(anthropic_tool_call('publish_card', {'title'=>'A'}),
-                          anthropic_tool_call('publish_card', {'title'=>'B'}), anthropic_text('Обсудим идеи.'))
-    assert_equal 'Обсудим идеи.', build_runner(text: 'Какие есть варианты?', user: @user).run
-    assert_equal 1, checks.size
-    refute_includes FakeGptMaster.calls.last[:tools].to_s, 'publish_card'
-    build_runner(text: 'Теперь опубликуй.', user: @user).send(:execute_tool,'publish_card',{'title'=>'A'})
-    assert_equal 2, checks.size
-  end
-
-  def test_authorization_timeout_reports_that_the_tool_never_started
-    FakeGptMaster.tool_decision = ->(_) { raise Timeout::Error }
-    Agent::ToolRegistry.register(name: 'publish_card', description: 'publish', handler: ->(*) { flunk 'posted' })
-    runner = build_runner(text: 'Опубликуй карточку.', user: @user)
-    FakeGptMaster.enqueue(anthropic_tool_call('publish_card', {}), nil)
-    warnings = []
-    LOGGER.stub(:warn, ->(msg) { warnings << msg }) do
-      assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.run
+  def test_each_tool_effect_executes_directly_without_a_model_round_trip
+    runner = build_runner(text: 'Подготовь материалы.', user: @user)
+    executed = []
+    %i[read external_read action write paid].each do |effect|
+      name = "tool_#{effect}"
+      Agent::ToolRegistry.register(name: name, effect: effect, description: 'test',
+        handler: ->(input, _) { executed << [effect, input]; 'done' })
+      assert_equal 'done', runner.send(:execute_tool, name, { 'value' => effect.to_s })
     end
-    assert warnings.any? { |msg| msg.include?('Tool authorization timed out: publish_card') }
+    assert_equal %i[read external_read action write paid], executed.map(&:first)
+    assert_empty FakeGptMaster.calls
   end
 
-  def test_read_authorization_timeout_does_not_repeat_for_a_rephrased_target
-    checks = []
-    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; raise Timeout::Error }
+  def test_repeated_external_reads_reach_the_handler_without_a_model_round_trip
+    seen = []
     Agent::ToolRegistry.register(name: 'view_image', description: 'view', effect: :external_read,
-                                 handler: ->(*) { flunk 'unauthorized download' })
-    FakeGptMaster.enqueue(anthropic_tool_call('view_image', {'message_id' => 51}),
-                          anthropic_tool_call('view_image', {'message_id' => 52}))
-    runner = build_runner(text: 'Посмотри изображение.', user: @user)
-    assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.run
-    assert_equal 1, checks.size
-    assert_equal 2, runner.last_turn_metrics[:iterations]
-    assert_equal 'authorization_timeout', runner.last_turn_metrics[:status]
+                                 handler: ->(args, _) { seen << args['message_id']; 'read' })
+    runner = build_runner(text: 'Посмотри изображения.', user: @user)
+    [51, 52].each { |id| runner.send(:execute_tool, 'view_image', { 'message_id' => id }) }
+    assert_equal [51, 52], seen
+    assert_empty FakeGptMaster.calls
   end
 
   def test_photo_in_reply_chain_is_a_scoped_read
     seen = []
-    FakeGptMaster.tool_decision = ->(_) { flunk 'supplied photo needs no model authorization' }
     Agent::ToolRegistry.register(name: 'view_image', description: 'view', effect: :external_read,
                                  handler: ->(args, _) { seen << args['message_id']; 'read' })
     Message.create!(chat_id: 100, message_id: 40, message_thread_id: 7, role: 'bot',
@@ -2323,60 +2231,38 @@ class RunnerTest < BotTest
     assert_equal [40], seen
   end
 
-  def test_two_image_denials_stop_the_remaining_calls_in_the_same_batch
-    checks = []
-    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; { allow: false, denial_scope: 'proposal' } }
-    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid,
+  def test_two_image_mode_errors_stop_the_remaining_calls_in_the_same_batch
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid, evidence_arguments: %w[prompt],
                                  handler: ->(*) { flunk 'unauthorized edit' })
-    calls = (1..3).map { |id| { id: "image_#{id}", name: 'generate_image', input: { 'prompt' => "edit #{id}" } } }
+    calls = (1..3).map { |id| { id: "image_#{id}", name: 'generate_image', input: { 'edit_source' => true, 'prompt' => "edit #{id}" } } }
     FakeGptMaster.enqueue(anthropic_multi_tool(calls))
-    runner = build_runner(text: 'Исправь фото.', user: @user)
-    assert_equal Agent::Runner::IMAGE_AUTHORIZATION_DENIED, runner.run
-    assert_equal 2, checks.size
-    assert_equal 'authorization_denied', runner.last_turn_metrics[:status]
+    runner = build_runner(text: 'Нарисуй иллюстрацию.', user: @user)
+    assert_equal Agent::Runner::IMAGE_MODE_ERROR, runner.run
+    assert_equal 'image_mode_error', runner.last_turn_metrics[:status]
   end
 
-  def test_echoed_dependency_keeps_the_web_prerequisite_before_an_illustration
+  def test_declared_dependency_keeps_the_web_prerequisite_before_an_illustration
     started = []
-    FakeGptMaster.tool_decision = {
-      allow: true, source: nil, omit_flags: [], check_dependency: 'web',
-      image_mode: 'create', image_text_deliverable: true
-    }
-    # Exercise a provider response that omits the canonical output field.
-    judge = Agent::ToolAuthorization.method(:decide)
-    parse = ->(ctx, text, proposal, &_model) do
-      judge.call(ctx, text, proposal) { FakeGptMaster.tool_decision.to_json }
-    end
     Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid, evidence_arguments: %w[prompt],
                                  handler: ->(*args) { started << args; 'queued' })
     runner = build_runner(text: 'Проанализируй доклад и нарисуй иллюстрацию.', user: @user)
     url = 'https://museum-example.org/report'
     fact = 'По данным museum-example.org, выставка открылась в пятницу.'
-    Agent::ToolAuthorization.stub(:decide, parse) do
-      assert_includes runner.send(:execute_tool, 'generate_image', { 'prompt' => fact }), Agent::ReadDependencies::RETRY
-      assert_empty started
-      runner.send(:record_page, url, 'Выставка открылась в пятницу.')
-      citations = [{ 'source' => url, 'quote' => 'Выставка открылась в пятницу.' }]
-      FakeGptMaster.enqueue(JSON.generate(ready: true, citations: citations))
-      assert_equal 'queued', runner.send(:execute_tool, 'generate_image', { 'prompt' => fact })
-      assert_equal citations, started.first.last.fetch(:verified_sources)
-    end
+    assert_includes runner.send(:execute_tool, 'generate_image', { 'routing' => { 'prerequisite' => 'web', 'also_reply' => true }, 'prompt' => fact }), Agent::ReadDependencies::RETRY
+    assert_empty started
+    runner.send(:record_page, url, 'Выставка открылась в пятницу.')
+    citations = [{ 'source' => url, 'quote' => 'Выставка открылась в пятницу.' }]
+    FakeGptMaster.enqueue(JSON.generate(ready: true, citations: citations))
+    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', { 'prompt' => fact })
+    assert_equal citations, started.first.last.fetch(:verified_sources)
     assert_equal 1, started.size
   end
 
-  def test_illustration_with_echoed_dependency_queues_a_new_image_and_keeps_analysis
+  def test_illustration_with_web_dependency_queues_a_new_image_and_keeps_analysis
     stub_settings!(auth: { 'rate_limits' => {} })
     image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
     Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect, evidence_arguments: image_tool.evidence_arguments,
                                  description: image_tool.description, handler: image_tool.handler)
-    judge = Agent::ToolAuthorization.method(:decide)
-    decide = ->(ctx, text, proposal, &_model) do
-      judge.call(ctx, text, proposal) do
-        JSON.generate(allow: true, source: nil, omit_flags: [], check_dependency: 'web',
-                      image_mode: 'create', image_text_deliverable: true)
-      end
-    end
-
     url = 'https://museum-example.org/report'
     fact = 'По данным museum-example.org, выставка открылась в пятницу.'
     citations = [{ 'source' => url, 'quote' => 'Выставка открылась в пятницу.' }]
@@ -2384,11 +2270,11 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Проанализируй доклад и нарисуй иллюстрацию.', user: @user, message_id: 45)
     runner.send(:record_page, url, 'Выставка открылась в пятницу.')
     FakeGptMaster.enqueue(
-      anthropic_tool_call('generate_image', { 'prompt' => fact }),
+      anthropic_tool_call('generate_image', { 'routing' => { 'prerequisite' => 'web', 'also_reply' => true }, 'prompt' => fact }),
       JSON.generate(ready: true, citation_ids: [1]),
       anthropic_text(answer)
     )
-    reply = Agent::ToolAuthorization.stub(:decide, decide) { runner.run }
+    reply = runner.run
     task = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').sole
     assert_equal 'pending', task.status
     assert_equal false, task.params_hash['edit_intended']
@@ -2398,101 +2284,30 @@ class RunnerTest < BotTest
     refute_includes FakeGptMaster.calls.last.fetch(:tools).map { |tool| tool[:name] }, 'generate_image'
   end
 
-  def test_missing_dependency_is_repaired_once_and_keeps_real_requirements
-    proposal = { name: 'generate_image', check_dependency: true }
-    incomplete = { allow: true, source: nil, omit_flags: [] }
-    payloads = []
-    decision = Agent::ToolAuthorization.decide({}, 'Нарисуй комикс по свежим новостям.', proposal) do |payload|
-      payloads << JSON.parse(payload)
-      next incomplete.to_json if payloads.one?
-
-      incomplete.merge(prerequisite: 'web').to_json
-    end
-    assert decision.allowed
-    assert_equal 'web', decision.prerequisite
-    assert_equal payloads.first.fetch('proposed_call'), payloads.last.fetch('proposed_call')
-    assert_includes payloads.last.fetch('authorization_feedback'), 'omitted prerequisite'
+  def test_image_without_routing_metadata_runs_directly
+    started = []
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid, evidence_arguments: %w[prompt],
+                                 handler: ->(args, _) { started << args; 'queued' })
+    runner = build_runner(text: 'Нарисуй кота.', user: @user)
+    args = { 'prompt' => 'кот' }
+    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', args)
+    assert_equal [args], started
+    assert_empty FakeGptMaster.calls
   end
 
-  def test_prerequisite_repair_cannot_drop_an_explicit_lookup_condition
-    condition = 'Если эфир начался'
-    request = "#{condition}, поставь песню."
-    proposal = { name: 'radio_request', effect: :write }
-    incomplete = { allow: true, source: nil, omit_flags: [], lookup_condition: condition }
-
-    [incomplete.merge(prerequisite: 'read'), incomplete.except(:lookup_condition)].each do |retry_verdict|
-      attempts = []
-      decision = Agent::ToolAuthorization.decide({}, request, proposal) do |payload|
-        attempts << JSON.parse(payload)
-        (attempts.one? ? incomplete : retry_verdict).to_json
-      end
-      assert_equal 2, attempts.length
-      assert_equal condition, attempts.last.fetch('required_lookup_condition')
-      if retry_verdict.key?(:lookup_condition)
-        assert decision.allowed
-        assert_equal 'read', decision.prerequisite
-      else
-        refute decision.allowed
-        assert_equal :missing_prerequisite, decision.denial_reason
-      end
-    end
+  def test_variant_and_lookup_quotes_must_come_from_the_request
+    text = 'Draw a bird if it rains and draw a flower.'
+    fields = { 'prerequisite' => 'web', 'lookup_condition' => 'if it rains',
+               'deliverables' => ['Draw a bird', 'draw a flower'], 'deliverable' => 'Draw a bird' }
+    route = Agent::ToolRouting.parse({}, text, fields)
+    assert_equal 'if it rains', route.lookup_condition
+    assert_equal route.deliverables.first, route.deliverable
+    refute Agent::ToolRouting.parse({}, text, fields.merge('lookup_condition' => 'if it snows'))
+    refute Agent::ToolRouting.parse({}, text, fields.merge('deliverable' => 'Draw a tiger'))
+    refute Agent::ToolRouting.parse({}, text, fields.merge('deliverables' => ['Draw a bird', 'bird']))
   end
 
-  def test_persistently_missing_dependency_is_not_an_authorization_denial
-    Agent::ToolRegistry.register(name: 'generate_image', effect: :paid, description: 'image',
-                                 evidence_arguments: %w[prompt], handler: ->(*) { flunk 'unauthorized submission' })
-    calls = 0
-    FakeGptMaster.tool_decision = ->(*) do
-      calls += 1
-      JSON.generate(allow: true, source: nil, omit_flags: [], image_mode: 'edit')
-    end
-    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Измени цвет стены.', 'edit_source' => true }))
-    runner = build_runner(text: 'Отредактируй фото, перекрась стену.', user: @user,
-                          image: { data: 'test-photo', media_type: 'image/jpeg' })
-    assert_equal Agent::ToolAuthorization::INCOMPLETE_REPLY, runner.run
-    assert_equal 'authorization_incomplete', runner.last_turn_metrics[:status]
-    assert_equal 2, calls
-  end
-
-  def test_incomplete_variant_leaves_other_variants_eligible_and_clears_after_recovery
-    finished = []
-    Agent::ToolRegistry.register(name: 'generate_image', effect: :paid, description: 'image',
-                                 evidence_arguments: %w[prompt], handler: ->(args, _) do
-      finished << args.fetch('prompt')
-      Agent::ToolResult.action(status: 'queued', action: 'generate_image', task_id: 16 + finished.length,
-                               task_type: 'image_generate', phase: 'queued', delivery: 'pending',
-                               user_text: 'Иллюстрация в очереди.')
-    end)
-    red = 'сделай фон красным'
-    green = 'сделай фон зелёным'
-    corrected_red = "#{red}. Сохрани композицию."
-    FakeGptMaster.tool_decision = ->(call) do
-      prompt = call.dig('arguments', 'prompt')
-      decision = { allow: true, source: nil, omit_flags: [], image_mode: 'edit', multiple_instances: true,
-                   deliverables: [red, green], deliverable: prompt == green ? green : red }
-      decision[:prerequisite] = 'none' if prompt != red
-      decision.to_json
-    end
-
-    [false, true].each do |recover|
-      finished.clear
-      prompts = recover ? [red, green, corrected_red] : [red, green]
-      turns = prompts.map { |prompt| anthropic_tool_call('generate_image', { 'prompt' => prompt, 'edit_source' => true }) }
-      FakeGptMaster.enqueue(*turns, anthropic_text('Ответ по вариантам.'))
-      reply = build_runner(text: "Отредактируй фото: #{red}, #{green}.", user: @user,
-                           image: { data: 'test-photo', media_type: 'image/jpeg' }).run
-      if recover
-        assert_equal [green, corrected_red], finished
-        refute_includes reply, Agent::ToolAuthorization::INCOMPLETE_REPLY
-      else
-        assert_equal [green], finished
-        assert_includes reply, 'Задача #17 поставлена в очередь.'
-        assert_includes reply, Agent::ToolAuthorization::INCOMPLETE_REPLY
-      end
-    end
-  end
-
-  def test_fresh_wan_edit_recovers_incomplete_approval_and_never_uses_old_caption
+  def test_fresh_wan_edit_never_uses_old_caption
     require_relative '../lib/image_gen'
     require_relative '../lib/task_runner'
     require_relative '../lib/task_handlers/image_gen_handler'
@@ -2506,11 +2321,6 @@ class RunnerTest < BotTest
     model_id = 'alibaba/wan-2.7/image-edit'
     stub_settings!(auth: {}, image_gen: { 'models' => { 'wan-2.7' => { 'provider' => 'atlas', 'edit' => model_id } } })
     Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'generate_image' }.to_h)
-    verdicts = [
-      { allow: true, source: 45, omit_flags: [], image_mode: 'edit' },
-      { allow: true, source: nil, omit_flags: [], image_mode: 'edit', prerequisite: 'none' }
-    ]
-    FakeGptMaster.tool_decision = ->(*) { verdicts.shift.to_json }
     FakeGptMaster.enqueue(anthropic_tool_call('generate_image', {
       'prompt' => "#{renderer_prompt} #{old_caption}", 'edit_source' => true,
       'model' => 'wan-2.7', 'source_message_ids' => [45]
@@ -2518,7 +2328,6 @@ class RunnerTest < BotTest
     reply = build_runner(text: requested_edit, user: @user, message_id: 46, reply_to_message_id: 45,
                          photo_source_message_id: 45, image: image, context: history).run
 
-    assert_empty verdicts
     assert_match(/Задача #\d+ поставлена в очередь/, reply)
     task = BackgroundTask.where(chat_id: 100, task_type: 'image_generate').sole
     assert_includes reply, "##{task.id}"
@@ -2572,7 +2381,6 @@ class RunnerTest < BotTest
       'nano-banana-2' => { 'provider' => 'atlas', 'edit' => 'google/nano-banana-2/edit' }
     } })
     Agent::ToolRegistry.register(**@saved_tools.find { |tool| tool.name == 'generate_image' }.to_h)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], image_mode: 'edit', prerequisite: 'none' }
     FakeGptMaster.enqueue(
       anthropic_tool_call('generate_image', { 'prompt' => caption, 'model' => 'nano-banana-2', 'edit_source' => true }),
       anthropic_text('Редактирование поставлено в очередь.')
@@ -2629,59 +2437,48 @@ class RunnerTest < BotTest
     assert_nil ImageGen::EditSource.prior_request(context)
   end
 
-  def test_conflicting_or_malformed_dependency_returns_a_denial
-    proposal = { name: 'generate_image', check_dependency: true }
-    allow = { allow: true, source: nil, omit_flags: [] }
-    variants = [
-      { prerequisite: 'none', check_dependency: 'web' },
-      { check_dependency: true },
-      { check_dependency: 'skip' },
-      { prerequisite: nil, check_dependency: 'read' }
-    ]
-    variants.each do |fields|
-      decision = Agent::ToolAuthorization.decide({}, 'Нарисуй иллюстрацию.', proposal) { allow.merge(fields).to_json }
-      refute decision.allowed
+  def test_malformed_dependency_can_be_corrected_without_a_separate_model_check
+    started = []
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid, evidence_arguments: %w[prompt],
+                                 handler: ->(args, _) { started << args; 'queued' })
+    runner = build_runner(text: 'Нарисуй иллюстрацию.', user: @user)
+    args = { 'prompt' => 'illustration' }
+    [true, 'skip', nil, []].each do |value|
+      input = args.merge('routing' => { 'prerequisite' => value })
+      assert_equal Agent::ToolRouting::INVALID, runner.send(:execute_tool, 'generate_image', input)
     end
+    assert_empty started
+    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', args)
+    assert_equal [args], started
+    assert_empty FakeGptMaster.calls
   end
 
   def test_analysis_survives_two_rejected_illustration_proposals
-    scopes = []
-    FakeGptMaster.tool_decision = ->(proposal) {
-      scopes << proposal['image_operation']
-      { allow: false, denial_scope: 'proposal', image_mode: 'create', image_text_deliverable: true }
-    }
-    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid,
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid, evidence_arguments: %w[prompt],
                                  handler: ->(*) { flunk 'unauthorized edit' })
     calls = (1..2).map do |id|
-      { id: "image_#{id}", name: 'generate_image', input: { 'prompt' => 'illustration', 'edit_source' => true } }
+      { id: "image_#{id}", name: 'generate_image', input: { 'routing' => { 'also_reply' => true }, 'prompt' => 'illustration', 'edit_source' => true } }
     end
     answer = 'Из сообщения следует только, что сроки сдвинулись. Причина в нём не указана.'
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), answer)
     runner = build_runner(text: 'Проведи полную аналитику, потом нарисуй иллюстрации.', user: @user)
-    assert_equal "#{answer}\n\n#{Agent::Runner::IMAGE_AUTHORIZATION_DENIED}", runner.run
-    assert_equal ['edit'], scopes
-    assert_equal 'authorization_denied', runner.last_turn_metrics[:status]
+    assert_equal "#{answer}\n\n#{Agent::Runner::IMAGE_MODE_ERROR}", runner.run
+    assert_equal 'image_mode_error', runner.last_turn_metrics[:status]
     assert_equal :call, FakeGptMaster.calls.last[:method]
   end
 
   def test_new_illustration_receipt_preserves_independent_analysis
-    effects = []
-    FakeGptMaster.tool_decision = ->(proposal) {
-      effects << proposal['image_operation']
-      { allow: true, source: nil, omit_flags: [], image_mode: 'create', image_text_deliverable: true }
-    }
-    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid,
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid, evidence_arguments: %w[prompt],
       handler: ->(args, _) {
         refute args['edit_source']
         Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 43, task_type: 'image_generate',
                                  user_text: 'Иллюстрация поставлена в очередь.')
       })
     answer = 'Рост заказов опережает выпуск, поэтому сроки поставки увеличиваются.'
-    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Схема спроса и предложения' }),
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'routing' => { 'also_reply' => true }, 'prompt' => 'Схема спроса и предложения' }),
                           anthropic_text(answer))
     runner = build_runner(text: 'Что это означает? Нарисуй иллюстрацию.', user: @user)
     assert_equal "#{answer}\n\nЗадача #43 поставлена в очередь.", runner.run
-    assert_equal ['create'], effects
   end
 
   def test_optional_source_failure_keeps_analysis_if_no_illustration_started
@@ -2703,25 +2500,22 @@ class RunnerTest < BotTest
     Message.create!(chat_id: 100, message_id: 41, role: 'user', user_uid: @user.uid,
                     reply_to_message_id: 40, body: 'Измени цвет фона.')
     Message.create!(chat_id: 100, message_id: 42, role: 'bot', reply_to_message_id: 41, body: 'Не запущено.')
-    mode = 'create'
-    FakeGptMaster.tool_decision = ->(_) { { allow: true, source: 41, prerequisite: 'none', omit_flags: [], image_mode: mode } }
     started = []
-    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid,
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid, evidence_arguments: %w[prompt],
                                  handler: ->(args, ctx) { started << [args['source_message_ids'], ctx[:request_text]]; 'queued' })
     runner = build_runner(text: 'Попробуй ещё раз.', user: @user, reply_to_message_id: 42)
-    assert_includes runner.send(:execute_tool, 'generate_image', { 'prompt' => 'Измени цвет фона.' }), 'новую иллюстрацию'
+    assert_equal Agent::ToolRouting::INVALID, runner.send(:execute_tool, 'generate_image', { 'routing' => { 'source' => 39 } })
     assert_empty started
 
-    mode = 'edit'
     runner = build_runner(text: 'Попробуй ещё раз.', user: @user, reply_to_message_id: 42)
-    assert_includes runner.send(:execute_tool, 'generate_image', {'source_message_ids' => [39]}), '#40'
+    assert_includes runner.send(:execute_tool, 'generate_image', { 'routing' => { 'source' => 41 }, 'source_message_ids' => [39]}), '#40'
     assert_empty started
-    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', {'prompt' => 'Измени цвет фона.'})
+    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', { 'routing' => { 'source' => 41 }, 'prompt' => 'Измени цвет фона.'})
     assert_equal [[[40], "Измени цвет фона.\nПопробуй ещё раз."]], started
 
     runner = build_runner(text: 'Сделай по предыдущему описанию.', user: @user, reply_to_message_id: 42,
                           photo_source_message_id: 42, image: { data: 'test-photo', media_type: 'image/jpeg' })
-    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', { 'edit_source' => true, 'prompt' => 'Измени цвет фона.' })
+    assert_equal 'queued', runner.send(:execute_tool, 'generate_image', { 'routing' => { 'source' => 41 }, 'edit_source' => true, 'prompt' => 'Измени цвет фона.' })
     assert_equal [nil, "Измени цвет фона.\nСделай по предыдущему описанию."], started.last
   end
 
@@ -2730,7 +2524,6 @@ class RunnerTest < BotTest
     image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
     Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect,
                                  description: image_tool.description, handler: image_tool.handler)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], image_mode: 'create', multiple_instances: true }
     runner = build_runner(text: 'Нарисуй иллюстрацию к обсуждению.', user: @user, message_id: 76,
                           image: { data: 'attached', media_type: 'image/jpeg' })
 
@@ -2743,7 +2536,7 @@ class RunnerTest < BotTest
     refute task.params_hash.key?('input_images')
   end
 
-  def test_each_requested_ordinary_image_queues_once_even_if_verdict_flags_change
+  def test_each_requested_ordinary_image_queues_once_on_retry
     stub_settings!(auth: { 'rate_limits' => { 'image' => { 'max' => 3, 'window_minutes' => 20 } } })
     cat = 'нарисуй рыжего кота'
     dog = 'нарисуй белого пса'
@@ -2751,15 +2544,10 @@ class RunnerTest < BotTest
     Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect,
                                  evidence_arguments: image_tool.evidence_arguments,
                                  description: image_tool.description, handler: image_tool.handler)
-    FakeGptMaster.tool_decision = ->(call) {
-      first = call.dig('arguments', 'prompt') == 'Рыжий кот'
-      { allow: true, source: nil, omit_flags: [], image_mode: 'create', prerequisite: 'none',
-        multiple_instances: first, single_result: !first, deliverables: [cat, dog], deliverable: first ? cat : dog }
-    }
     FakeGptMaster.enqueue(anthropic_multi_tool([
-      { id: 'one', name: 'generate_image', input: { 'prompt' => 'Рыжий кот' } },
-      { id: 'two', name: 'generate_image', input: { 'prompt' => 'Белый пёс' } }
-    ]), anthropic_tool_call('generate_image', { 'prompt' => 'Белый пёс' }), anthropic_text('Обе задачи запущены.'))
+      { id: 'one', name: 'generate_image', input: { 'routing' => { 'deliverables' => [cat, dog], 'deliverable' => cat }, 'prompt' => 'Рыжий кот' } },
+      { id: 'two', name: 'generate_image', input: { 'routing' => { 'deliverables' => [cat, dog], 'deliverable' => dog }, 'prompt' => 'Белый пёс' } }
+    ]), anthropic_tool_call('generate_image', { 'routing' => { 'deliverables' => [cat, dog], 'deliverable' => dog }, 'prompt' => 'Белый пёс' }), anthropic_text('Обе задачи запущены.'))
 
     build_runner(text: "#{cat} и #{dog}.", user: @user, message_id: 79).run
     assert_equal 2, BackgroundTask.where(chat_id: 100, task_type: 'image_generate').count
@@ -2769,11 +2557,6 @@ class RunnerTest < BotTest
     stub_settings!(auth: { 'rate_limits' => { 'image' => { 'max' => 3, 'window_minutes' => 20 } } })
     first = 'нарисуй открытие выставки'
     second = 'нарисуй бесплатный вход'
-    FakeGptMaster.tool_decision = ->(call) {
-      deliverable = call.dig('arguments', 'prompt').include?('пятницу') ? first : second
-      { allow: true, source: nil, omit_flags: [], multiple_instances: true, deliverables: [first, second], deliverable: deliverable,
-        image_mode: 'create', image_text_deliverable: true, prerequisite: 'web' }
-    }
     image_tool = @saved_tools.find { |tool| tool.name == 'generate_image' }
     Agent::ToolRegistry.register(name: image_tool.name, effect: image_tool.effect, evidence_arguments: image_tool.evidence_arguments,
                                  description: image_tool.description, handler: image_tool.handler)
@@ -2786,8 +2569,8 @@ class RunnerTest < BotTest
               'По данным museum-example.org, вход на выставку бесплатный.']
     evidence = [JSON.generate(ready: true, citation_ids: [1])]
     FakeGptMaster.enqueue(anthropic_multi_tool([
-      { id: 'one', name: 'generate_image', input: { 'prompt' => briefs.first } },
-      { id: 'two', name: 'generate_image', input: { 'prompt' => briefs.last } },
+      { id: 'one', name: 'generate_image', input: { 'routing' => { 'prerequisite' => 'web', 'also_reply' => true, 'deliverables' => [first, second], 'deliverable' => first }, 'prompt' => briefs.first } },
+      { id: 'two', name: 'generate_image', input: { 'routing' => { 'prerequisite' => 'web', 'also_reply' => true, 'deliverables' => [first, second], 'deliverable' => second }, 'prompt' => briefs.last } },
       { id: 'status', name: 'task_status', input: { 'task_id' => 77 } }
     ]), *(evidence * briefs.size), anthropic_text('Открылась выставка.'))
     runner = build_runner(text: "Объясни новость, #{first}, #{second} и проверь задачу #77.", user: @user, message_id: 79)
@@ -2801,44 +2584,33 @@ class RunnerTest < BotTest
     refute_includes reply, 'Иллюстрация не запущена.'
   end
 
-  def test_compound_photo_search_reports_authorization_timeout_in_final_reply
+  def test_compound_photo_search_reports_missing_reference_in_final_reply
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'searched' })
-    FakeGptMaster.tool_decision = ->(_) { raise Timeout::Error }
     FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'белка', 'media_type' => 'photo' }),
                           anthropic_text('Уточни, какое фото искать.'))
     reply = build_runner(text: 'Найди фото белки и добавь шляпу', user: @user, message_id: 75).run
-    assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, reply
+    assert_includes reply, Agent::Runner::IMAGE_REFERENCE_MISSING
     assert_empty BackgroundTask.where(chat_id: 100)
   end
 
-  def test_proposal_denial_allows_a_corrected_target
+  def test_invalid_routing_allows_a_corrected_target
     used = []
-    FakeGptMaster.tool_decision = ->(proposal) {
-      if proposal['arguments']['title'] == 'B'
-        { allow: true, source: nil, omit_flags: [] }
-      else
-        { allow: false, denial_scope: 'proposal' }
-      end
-    }
     Agent::ToolRegistry.register(name: 'publish_card', description: 'publish', handler: ->(args, _) { used << args['title']; 'done' })
     runner = build_runner(text: 'Опубликуй B.', user: @user)
-    assert_equal Agent::ToolAuthorization::DENIAL, runner.send(:execute_tool,'publish_card',{'title'=>'A'})
+    assert_equal Agent::ToolRouting::INVALID, runner.send(:execute_tool, 'publish_card', { 'title' => 'A', 'routing' => [] })
     runner.send(:execute_tool,'publish_card',{'title'=>'B'})
     assert_equal ['B'], used
   end
 
-  def test_denied_queued_search_does_not_suppress_an_authorized_action_in_the_same_batch
+  def test_invalid_search_does_not_suppress_an_independent_action_in_the_same_batch
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     actions = []
     Agent::ToolRegistry.register(name: 'publish_card', description: 'publish', handler: ->(*) { actions << 1; 'done' })
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(*) { flunk 'synchronous search' })
-    FakeGptMaster.tool_decision = ->(p) {
-      p['name'] == 'google_search' ? {allow: false, denial_scope: 'tool'} : {allow: true, source: nil, omit_flags: []}
-    }
     FakeGptMaster.enqueue(anthropic_multi_tool([
       {id: 'p', name: 'publish_card', input: {}},
-      {id: 's', name: 'google_search', input: {'query'=>'лишний поиск','media_type'=>'text'}}
+      {id: 's', name: 'google_search', input: {'routing'=>[], 'query'=>'лишний поиск','media_type'=>'text'}}
     ]), anthropic_text('Готово.'))
     build_runner(text: 'Опубликуй карточку.', user: @user, message_id: 810).run
     assert_equal [1], actions
@@ -2852,15 +2624,8 @@ class RunnerTest < BotTest
       executed << args.fetch('query')
       'Нет результатов.'
     })
-    FakeGptMaster.tool_decision = ->(p) {
-      if p['arguments']['query'] == 'музей Прадо'
-        {allow: true, source: nil, omit_flags: []}
-      else
-        {allow: false, denial_scope: 'proposal'}
-      end
-    }
     FakeGptMaster.enqueue(*['музей Орсе','музей Прадо'].map { |q|
-      anthropic_tool_call('google_search',{'query'=>q,'media_type'=>'text'})
+      anthropic_tool_call('google_search',{'routing'=>q == 'музей Прадо' ? {} : [], 'query'=>q,'media_type'=>'text'})
     })
     build_runner(text: 'Найди музей Прадо', user: @user, message_id: 811).run
     assert_equal ['музей Прадо'], executed
@@ -2878,10 +2643,7 @@ class RunnerTest < BotTest
       ['Найди фото белки и добавь шляпу', 'reference', ['белки', 'белки фото'], 812],
       ['Когда родился Пушкин?', 'text', ['чужая дата', 'другая дата', 'Пушкин дата рождения'], 813]
     ].each do |request, type, queries, id|
-      FakeGptMaster.tool_decision = ->(p) {
-        p['arguments']['query'] == queries.last ? {allow: true, source: nil, omit_flags: []} : {allow: false, denial_scope: 'proposal'}
-      }
-      FakeGptMaster.enqueue(*queries.map { |q| anthropic_tool_call('google_search', {'query'=>q,'media_type'=>type}) })
+      FakeGptMaster.enqueue(*queries.map { |q| anthropic_tool_call('google_search', {'routing'=>q == queries.last ? {} : [], 'query'=>q,'media_type'=>type}) })
       build_runner(text: request, user: @user, message_id: id).run
       assert_equal [queries.last], executed
       executed.clear
@@ -2889,24 +2651,22 @@ class RunnerTest < BotTest
     end
   end
 
-  def test_a_music_reference_does_not_authorize_an_add_vocals_task
-    FakeGptMaster.tool_decision = { allow: false }
+  def test_a_music_reference_alone_is_discussed_without_a_job
     Agent::ToolRegistry.register(name: 'add_vocals', description: 'vocals', handler: ->(*_args) { flunk 'unsolicited task' })
-    FakeGptMaster.enqueue(anthropic_tool_call('add_vocals', {}), anthropic_text('Понял структуру канона.'))
+    FakeGptMaster.enqueue(anthropic_text('Понял структуру канона.'))
     reference = "[Theme Statement] (lead synth enters)\n[Instrumental Bridge] (the canon starts)"
 
     result = build_runner(text: reference, user: @user, audio: { file_id: 'track', source: :reply }).run
 
     assert_equal 'Понял структуру канона.', result
-    assert_includes FakeGptMaster.calls.last[:messages].inspect, Agent::ToolAuthorization::DENIAL
+    assert_equal [:call_raw], FakeGptMaster.calls.map { |c| c[:method] }
   end
 
-  def test_video_authorization_preserves_the_requested_reference_mode
+  def test_video_routing_preserves_the_requested_reference_mode
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
     })
     load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference', video_model: 'wan-3.0' }
     FakeGptMaster.enqueue(
       anthropic_tool_call('generate_video', { 'mode' => 'text', 'prompt' => 'Лиса танцует' }, id: 'without-source'),
       -> {
@@ -2928,17 +2688,17 @@ class RunnerTest < BotTest
     assert_includes reply, "##{job.id}"
   end
 
-  def test_video_uses_the_authorized_model_instead_of_the_agents_proposal
+  def test_video_uses_the_requested_or_default_model
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
     })
     load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
     cases = [
       ['Сделай видео с луной', 'seedance-2.5-flash', 'wan-3.0'],
+      ['Сделай видео с луной на Wan, не Seedance', 'wan-3.0', 'wan-3.0'],
       ['Сделай видео с луной в Seedance', 'wan-3.0', 'seedance-2.5-flash']
     ]
-    cases.each_with_index do |(request, proposed, authorized), index|
-      FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'text', video_model: authorized }
+    cases.each_with_index do |(request, proposed, expected), index|
       FakeGptMaster.enqueue(
         anthropic_tool_call('generate_video', { 'mode' => 'text', 'model' => proposed, 'prompt' => 'Moon rising' }),
         anthropic_text('Видео в очереди.')
@@ -2947,9 +2707,26 @@ class RunnerTest < BotTest
       message_id = 42 + index
       build_runner(text: request, user: @user, message_id: message_id).run
       job = BackgroundTask.where(task_type: 'video_generate', video_request_key: message_id.to_s).sole
-      assert_equal authorized, job.params_hash.fetch('model')
+      assert_equal expected, job.params_hash.fetch('model')
       job.update!(created_at: 21.minutes.ago)
     end
+  end
+
+  def test_video_batch_keeps_the_model_for_each_variant
+    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
+      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
+    })
+    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
+    Chat.create!(chat_id: 100, rate_limits: { 'video' => { 'max' => 2, 'window_minutes' => 10 } }.to_json)
+    variants = ['лес на Wan', 'море на Seedance']
+    models = %w[wan-3.0 seedance-2.5-flash]
+    runner = build_runner(text: "Сделай два видео: #{variants.join(' и ')}", user: @user, message_id: 42)
+    variants.each_with_index do |variant, i|
+      route = { 'deliverables' => variants, 'deliverable' => variant }
+      runner.send(:execute_tool, 'generate_video', { 'mode' => 'text', 'model' => models[i], 'prompt' => variant, 'routing' => route })
+    end
+    jobs = BackgroundTask.agent_media_for_message(100, 42).order(:id)
+    assert_equal models, jobs.map { |job| job.params_hash.fetch('model') }
   end
 
   def test_adopted_video_variants_queue_individually_and_report_only_new_jobs
@@ -2964,18 +2741,10 @@ class RunnerTest < BotTest
     variants = ['Лунная станция', 'Солнечный вокзал', 'Снежное депо']
     Message.create!(chat_id: 100, message_id: 40, role: 'user', user_uid: @user.uid, body: 'Предложи варианты')
     Message.create!(chat_id: 100, message_id: 41, role: 'bot', reply_to_message_id: 40, body: variants.join("\n"))
-    FakeGptMaster.tool_decision = ->(proposal) do
-      if proposal['name'] == 'generate_video'
-        title = proposal.dig('arguments', 'prompt')
-        anchor = title == 'Солнечный вокзал' ? 'вокзал' : title
-        { allow: true, source: 41, multiple_instances: true, omit_flags: [], video_mode: 'text',
-          video_model: 'wan-3.0', deliverables: variants.map { |variant| variant == title ? anchor : variant }, deliverable: anchor }
-      else
-        { allow: true, source: nil, omit_flags: [] }
-      end
-    end
     calls = variants.map.with_index do |variant, i|
-      { id: "video#{i}", name: 'generate_video', input: { 'prompt' => variant, 'mode' => 'text' } }
+      anchor = variant == 'Солнечный вокзал' ? 'вокзал' : variant
+      route = { 'source' => 41, 'deliverables' => variants.map { |v| v == variant ? anchor : v }, 'deliverable' => anchor }
+      { id: "video#{i}", name: 'generate_video', input: { 'prompt' => variant, 'mode' => 'text', 'routing' => route } }
     end
     FakeGptMaster.enqueue(
       anthropic_multi_tool(calls.first(1)),
@@ -3006,14 +2775,10 @@ class RunnerTest < BotTest
     })
     load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
     variants = ['Лунная станция', 'Солнечный вокзал']
-    FakeGptMaster.tool_decision = ->(proposal) {
-      { allow: true, source: nil, multiple_instances: true, omit_flags: [], video_mode: 'text',
-        video_model: 'wan-3.0', deliverables: variants, deliverable: proposal.dig('arguments', 'prompt') }
-    }
     FakeGptMaster.enqueue(
       anthropic_multi_tool([
-        { id: 'a', name: 'generate_video', input: { 'prompt' => variants.first, 'mode' => 'text' } },
-        { id: 'b', name: 'generate_video', input: { 'prompt' => variants.last, 'mode' => 'image' } }
+        { id: 'a', name: 'generate_video', input: { 'routing' => { 'deliverables' => variants, 'deliverable' => variants.first }, 'prompt' => variants.first, 'mode' => 'text' } },
+        { id: 'b', name: 'generate_video', input: { 'routing' => { 'deliverables' => variants, 'deliverable' => variants.last }, 'prompt' => variants.last, 'mode' => 'image' } }
       ]),
       anthropic_text('Не удалось.'), anthropic_text('Не получилось.')
     )
@@ -3024,66 +2789,26 @@ class RunnerTest < BotTest
     assert_includes reply, 'режим для оставшегося видео'
   end
 
-  def test_video_authorization_disables_thinking_and_does_not_repeat_a_timeout
+  def test_video_queues_without_a_second_model_check
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
     })
     load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
-    checks = []
-    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; raise Timeout::Error }
-    first = { 'mode' => 'image', 'source_message_ids' => [41], 'prompt' => 'Animate the photo.' }
-    FakeGptMaster.enqueue(
-      anthropic_tool_call('generate_video', first),
-      anthropic_tool_call('generate_video', first.merge('prompt' => 'Bring the still image to life.'))
-    )
-    constructor = FakeGptMaster.method(:new)
-    thinking_options = []
-    build_gpt = ->(*args, **options) {
-      thinking_options << options.fetch(:extended_thinking, true) if options[:system_prompt] == Agent::ToolAuthorization::PROMPT
-      constructor.call(*args, **options)
-    }
-    runner = build_runner(text: 'Оживи это фото', user: @user, message_id: 42, reply_to_message_id: 41,
-                          video_references: { 41 => { image_file_id: 'photo-41' } })
-
-    FakeGptMaster.stub(:new, build_gpt) do
-      assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.run
-    end
-    assert_equal 1, checks.size
-    assert_equal [false], thinking_options
-    assert_empty BackgroundTask.where(task_type: 'video_generate')
-    assert_equal 'authorization_timeout', runner.last_turn_metrics[:status]
-  end
-
-  def test_incomplete_video_model_verdict_is_repaired_before_the_job_is_queued
-    stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
-      'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
-    })
-    load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
-    checks = []
-    FakeGptMaster.tool_decision = ->(proposal) {
-      checks << proposal['name']
-      assert_empty BackgroundTask.where(task_type: 'video_generate')
-      verdict = { allow: true, source: nil, omit_flags: [], video_mode: 'text' }
-      verdict[:video_model] = 'seedance-2.5-flash' if checks.size == 2
-      verdict
-    }
     FakeGptMaster.enqueue(
       anthropic_tool_call('generate_video', { 'mode' => 'text', 'prompt' => 'Moon rising' }),
       anthropic_text('Видео в очереди.')
     )
 
     build_runner(text: 'Сделай видео с луной в Seedance', user: @user, message_id: 42).run
-    assert_equal %w[generate_video generate_video], checks
+    assert_equal [:call_raw], FakeGptMaster.calls.map { |c| c[:method] }.uniq
     assert_equal 'seedance-2.5-flash', BackgroundTask.where(task_type: 'video_generate').sole.params_hash.fetch('model')
   end
 
-  def test_video_reference_prompt_is_revised_for_the_authorized_model
+  def test_video_reference_prompt_is_revised_for_the_requested_model
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
     })
     load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference',
-                                    video_model: 'seedance-2.5-flash' }
     first = { 'mode' => 'reference', 'source_message_ids' => [41], 'prompt' => 'Copy the motion from Video 1.' }
     fixed = first.merge('model' => 'seedance-2.5-flash', 'prompt' => 'Copy the motion from @Video1.')
     FakeGptMaster.enqueue(
@@ -3104,17 +2829,11 @@ class RunnerTest < BotTest
                  params.values_at('model', 'prompt', 'video_file_ids')
   end
 
-  def test_video_recovers_correct_mode_when_original_proposal_is_denied
+  def test_video_recovers_correct_mode_when_original_mode_is_incorrect
     stub_settings!(auth: {}, video_gen: { 'enabled' => true }, image_gen: {
       'providers' => { 'atlas' => { 'api_url' => 'https://atlas.example', 'api_key' => 'fake' } }
     })
     load File.expand_path('../lib/agent/tools/video_gen.rb', __dir__)
-    checked_modes = []
-    FakeGptMaster.tool_decision = ->(proposal) {
-      checked_modes << proposal.dig('arguments', 'mode')
-      allowed = checked_modes.last == 'reference'
-      { allow: allowed, source: nil, omit_flags: [], denial_scope: 'proposal', video_mode: 'reference', video_model: 'wan-3.0' }
-    }
     FakeGptMaster.enqueue(
       anthropic_tool_call('generate_video', { 'mode' => 'image', 'prompt' => 'A group plays on stage',
                                              'source_message_ids' => [41] }, id: 'wrong-mode'),
@@ -3143,7 +2862,6 @@ class RunnerTest < BotTest
     job = BackgroundTask.where(task_type: 'video_generate').sole
     assert_equal 'reference', job.params_hash.fetch('mode')
     assert_equal ['photo-41'], job.params_hash.fetch('image_file_ids')
-    assert_equal %w[image reference], checked_modes
     refute_includes reply, 'Видео уже готово'
     assert_includes reply, "##{job.id}"
   end
@@ -3160,7 +2878,6 @@ class RunnerTest < BotTest
     Message.create!(chat_id: 100, message_id: 40, role: 'user', body: 'Другая лиса', message_thread_id: 9,
                     attachment_video_file_id: 'clip-40')
     Message.create!(chat_id: 100, message_id: 42, role: 'user', body: request)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], video_mode: 'reference', video_model: 'wan-3.0' }
     action = { 'mode' => 'reference', 'prompt' => 'A fox dances like @Video1', 'source_message_ids' => [41] }
     FakeGptMaster.enqueue(
       anthropic_multi_tool([
@@ -3182,15 +2899,14 @@ class RunnerTest < BotTest
     assert_equal ['clip-41'], BackgroundTask.where(task_type: 'video_generate').sole.params_hash.fetch('video_file_ids')
   end
 
-  def test_explicitly_declining_audio_work_blocks_other_paid_suno_tools
-    FakeGptMaster.tool_decision = { allow: false }
+  def test_explicitly_declining_audio_work_leaves_the_track_untouched
     Agent::ToolRegistry.register(name: 'separate_vocals', description: 'split', handler: ->(*_args) { flunk 'unsolicited task' })
-    FakeGptMaster.enqueue(anthropic_tool_call('separate_vocals', {}), anthropic_text('Оставляю трек как есть.'))
+    FakeGptMaster.enqueue(anthropic_text('Оставляю трек как есть.'))
 
     result = build_runner(text: 'ничего не делай', user: @user, audio: { file_id: 'track', source: :reply }).run
 
     assert_equal 'Оставляю трек как есть.', result
-    assert_includes FakeGptMaster.calls.last[:messages].inspect, Agent::ToolAuthorization::DENIAL
+    assert_equal [:call_raw], FakeGptMaster.calls.map { |c| c[:method] }
   end
 
   def test_brave_does_not_dispatch_a_quoted_photo_search_example
@@ -3225,9 +2941,6 @@ class RunnerTest < BotTest
     end
     fetcher = Minitest::Mock.new
     fetcher.expect(:image, { tmp: file, mime: 'image/png', link: image_url }) { |url, deadline:| url == image_url && deadline > WebSearch.now }
-    FakeGptMaster.tool_decision = ->(proposal) {
-      { allow: true, source: nil, omit_flags: [], image_mode: 'edit', image_reference_required: true }
-    }
     generate = { 'prompt' => 'Белка в шляпе', 'reference_ids' => ['ref-1'], 'model' => 'wan-2.7' }
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'early-edit', name: 'generate_image', input: generate },
@@ -3641,18 +3354,17 @@ class RunnerTest < BotTest
     assert_includes FakeGptMaster.calls.last.fetch(:messages).to_json, 'Опиши одним предложением'
   end
 
-  def test_force_correction_during_authorization_prevents_the_image_job_from_starting
+  def test_force_correction_during_preceding_read_prevents_the_image_job_from_starting
     require_relative '../lib/telegram_reply_progress'
     turn = TelegramReplyControls::Turn.new(nil)
     progress = TelegramReplyProgress.new(api: nil, chat_id: 100, message_id: 15, thread_id: nil, turn: turn)
     jobs = []
     Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(*) { jobs << :queued })
     Agent::ToolRegistry.register(name: 'radio_current_track', effect: :read, description: 'current track',
-                                 handler: ->(*) { 'Сейчас играет «Пятница».' })
-    FakeGptMaster.tool_decision = ->(_) do
-      assert_equal :accepted, turn.correct('Не запускай генерацию', force: true)
-      { allow: true, source: nil, omit_flags: [] }
-    end
+                                 handler: ->(*) {
+                                   assert_equal :accepted, turn.correct('Не запускай генерацию', force: true)
+                                   'Сейчас играет «Пятница».'
+                                 })
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'track', name: 'radio_current_track', input: {} },
       { id: 'image', name: 'generate_image', input: { 'prompt' => 'рыба' } }
@@ -3669,7 +3381,7 @@ class RunnerTest < BotTest
                                  .to_h { |block| block.values_at(:tool_use_id, :content) }
     assert_equal %w[track image], results.keys
     assert_equal 'Сейчас играет «Пятница».', results.fetch('track')
-    assert_includes results.fetch('image'), 'Вызов прерван'
+    assert_includes results.fetch('image'), 'автор прислал уточнение'
   end
 
   def test_correction_after_grounded_image_keeps_corrected_text_and_queue_receipt
@@ -3681,8 +3393,7 @@ class RunnerTest < BotTest
       Agent::ToolResult.action(status: 'queued', action: 'generate_image', task_id: 17,
                                task_type: 'image_generate', delivery: 'pending', user_text: 'Иллюстрация в очереди.')
     end)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], prerequisite: 'web', single_result: true }
-    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'The exhibition opened Friday.' }),
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'routing' => { 'prerequisite' => 'web' }, 'prompt' => 'The exhibition opened Friday.' }),
                           JSON.generate(ready: true, citation_ids: [1]), anthropic_text('Открылась в пятницу.'))
     runner = build_runner(text: 'Research the exhibition and draw it', user: @user, message_id: 15, progress: progress)
     runner.send(:record_page, 'https://museum.example/report', 'The exhibition opened Friday.')
@@ -4247,10 +3958,8 @@ class RunnerTest < BotTest
       assert_equal %w[ref-1 ref-2], ctx.fetch(:record_search_photo_ids).call([41, 42])
       'Фото найдено и отправлено.'
     })
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], image_mode: 'edit',
-                                    image_show_results: true }
     FakeGptMaster.enqueue(anthropic_multi_tool([
-      { id: 'a', name: 'google_search', input: { 'query' => 'котика', 'media_type' => 'photo' } },
+      { id: 'a', name: 'google_search', input: { 'routing' => { 'image_show_results' => true }, 'query' => 'котика', 'media_type' => 'photo' } },
       { id: 'b', name: 'google_search', input: { 'query' => 'обычный текст', 'media_type' => 'text' } }
     ]), anthropic_tool_call('generate_image', { 'prompt' => 'Котик в шляпе', 'reference_ids' => ['ref-2'] }))
     result = build_runner(text: 'Найди и покажи фото котика и добавь шляпу', user: @user, message_id: 80, forum_chat: true).run
@@ -4299,7 +4008,6 @@ class RunnerTest < BotTest
     lookup = { 'anchor_id' => 90, 'photos_only' => true }
     early = { 'prompt' => 'Белка в красной шляпе', 'source_message_ids' => [31] }
     selected = early.merge('source_message_ids' => [32])
-    FakeGptMaster.tool_decision = { allow: true, source: nil, omit_flags: [], image_mode: 'edit' }
     FakeGptMaster.enqueue(
       anthropic_multi_tool([
         { id: 'public', name: 'google_search', input: { 'query' => 'белка', 'media_type' => 'reference' } },
@@ -5447,6 +5155,16 @@ class RunnerTest < BotTest
     assert_equal 1, FakeGptMaster.calls.count { |call| call[:method] == :call_raw }
   end
 
+  def test_translation_of_an_edit_with_an_attached_photo_stays_text_only
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', effect: :paid,
+                                 handler: ->(*) { flunk 'translation started an edit' })
+    ['Переведи на английский: убери фон', 'Как перевести на английский: убери фон?', 'Переведи: нарисуй птицу'].each do |text|
+      FakeGptMaster.enqueue(anthropic_text('Translation.'))
+      runner = build_runner(text: text, user: @user, image: { data: 'test-photo', media_type: 'image/jpeg' })
+      assert_equal 'Translation.', runner.run
+    end
+  end
+
   def test_text_change_without_image_evidence_remains_a_text_turn
     Agent::ToolRegistry.register(
       name: 'generate_image', description: 'draw',
@@ -5941,82 +5659,70 @@ class RunnerTest < BotTest
     assert_equal 12, tctx[:forum_thread_id]
   end
 
-  def test_suno_authorization_timeout_stops_before_enqueue_and_prose_repair
-    require_relative '../lib/rate_limiter'
-    stub_settings!(auth: {}, suno: { 'model' => 'V6_1_WILD', 'models' => %w[V6_1_WILD V6_1] })
-    %w[suno cover_audio add_vocals].each { |file| load File.expand_path("../lib/agent/tools/#{file}.rb", __dir__) }
-    checks = []
-    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; raise Timeout::Error }
-    constructor = FakeGptMaster.method(:new)
-    thinking = []
-    capture = lambda do |*args, **opts|
-      thinking << opts.fetch(:extended_thinking, true) if opts[:system_prompt] == Agent::ToolAuthorization::PROMPT
-      constructor.call(*args, **opts)
+  def test_all_suno_operations_go_directly_to_the_handler
+    %w[compose_song cover_audio add_vocals cover_art convert_to_wav separate_vocals].each do |name|
+      received = []
+      Agent::ToolRegistry.register(name: name, effect: :paid, description: 'audio',
+                                   handler: ->(args, _) { received << args; 'done' })
+      input = %w[compose_song cover_audio add_vocals].include?(name) ? { 'model' => 'V6_1', 'max_mode' => true } : {}
+      runner = build_runner(text: 'Обработай трек.', user: @user)
+      assert_equal 'done', runner.send(:execute_tool, name, input)
+      assert_equal [input], received
+      assert_empty FakeGptMaster.calls
     end
-    requests = {
-      'compose_song' => 'Спой песню колхозный панк на 6.1 в Max Mode',
-      'cover_audio' => 'Сделай панк-кавер на 6.1 в Max Mode',
-      'add_vocals' => 'Добавь вокал на 6.1 в Max Mode'
-    }
-    FakeGptMaster.stub(:new, capture) do
-      requests.each do |name, text|
-        args = { 'title' => 'Панк', 'model' => 'V6_1', 'max_mode' => true }
-        FakeGptMaster.enqueue(anthropic_tool_call(name, args), anthropic_text('Песня не запустилась.'))
-        runner = build_runner(text: text, user: @user, message_id: 501)
-        assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.run
-        assert_equal 'authorization_timeout', runner.last_turn_metrics[:status]
-        assert_equal 1, runner.last_turn_metrics[:iterations]
-        assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.send(:execute_tool, name, args.merge('title' => 'Панк 2'))
-      end
-    end
-    assert_equal requests.keys, checks.map { |proposal| proposal['name'] }
-    assert_equal [false, false, false], thinking
-    assert_empty BackgroundTask.where(chat_id: 100)
   end
 
-  def test_suno_timeout_does_not_report_a_whole_batch_as_unstarted
+  def test_song_retries_cannot_turn_a_single_success_into_extra_paid_variants
+    require_relative '../lib/rate_limiter'
+    stub_settings!(auth: { 'rate_limits' => {} }, suno: { 'model' => 'V6_1_WILD' })
+    %w[suno cover_audio add_vocals].each { |file| load File.expand_path("../lib/agent/tools/#{file}.rb", __dir__) }
+    Chat.create!(chat_id: 100, rate_limits: { 'suno' => { 'max' => 10, 'window_minutes' => 20 } }.to_json)
+    %w[compose_song cover_audio add_vocals].each_with_index do |name, index|
+      runner = build_runner(text: 'Спой про лес и про море.', user: @user, message_id: 501 + index,
+                            audio: { file_id: 'sample', source: :message })
+      args = { 'title' => 'Лес', 'style' => 'rock', 'lyrics' => 'The forest and the sea' }
+      args['upload_url'] = 'https://example.org/sample.mp3' unless name == 'compose_song'
+      first = runner.send(:execute_tool, name, args)
+      assert_equal first, runner.send(:execute_tool, name, args)
+      route = { 'deliverables' => ['про лес', 'про море'], 'deliverable' => 'про лес' }
+      assert_equal first, runner.send(:execute_tool, name, args.merge('routing' => route))
+      assert_equal 1, BackgroundTask.agent_media_for_message(100, 501 + index).count, first
+    end
+  end
+
+  def test_unscoped_duplicate_song_calls_keep_the_first_receipt
     require_relative '../lib/rate_limiter'
     stub_settings!(auth: {}, suno: { 'model' => 'V6_1_WILD' })
     load File.expand_path('../lib/agent/tools/suno.rb', __dir__)
-    checks = []
-    FakeGptMaster.tool_decision = lambda do |proposal|
-      checks << proposal.dig('arguments', 'title')
-      raise Timeout::Error if checks.length == 2
-
-      { allow: true, source: nil, omit_flags: [] }
-    end
     calls = %w[Море Лес].map { |title| { name: 'compose_song', id: title, input: { 'title' => title } } }
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), nil)
     runner = build_runner(text: 'Спой две песни про море и лес.', user: @user, message_id: 501)
     reply = runner.run
-    assert_equal %w[Море Лес], checks
     task = BackgroundTask.agent_media_for_message(100, 501).sole
     assert_includes reply, "##{task.id}"
-    refute_includes reply, Agent::ToolAuthorization::TIMEOUT_REPLY
   end
 
-  def test_suno_max_mode_requires_independent_authorization
+  def test_suno_queues_the_selected_max_mode_in_one_model_call
     require_relative '../lib/rate_limiter'
     stub_settings!(auth: { 'rate_limits' => {} }, suno: { 'model' => 'V6_1_WILD', 'models' => %w[V6_1_WILD V6_1] })
     load File.expand_path('../lib/agent/tools/suno.rb', __dir__)
     cases = [
-      ['Спой про маяк на 6.1 в хорошем качестве', [], false],
-      ['Спой про маяк на 6.1 без Max Mode', ['max_mode'], false],
-      ['Спой про маяк на 6.1 в Max Mode', [], true],
-      ['Спой про маяк на 6.1 в режиме Макс', [], true]
+      ['Спой про маяк на 6.1 в хорошем качестве', nil],
+      ['Спой про маяк на 6.1 без Max Mode', false],
+      ['Спой про маяк на 6.1 в Max Mode', true],
+      ['Спой про маяк на 6.1 в режиме Макс', true]
     ]
-    cases.each_with_index do |(text, omitted, requested), index|
-      FakeGptMaster.tool_decision = lambda do |proposal|
-        assert_equal ['max_mode'], proposal['optional_flags']
-        { allow: true, source: nil, omit_flags: omitted }
-      end
-      args = { 'title' => 'Маяк', 'theme' => 'маяк', 'model' => 'v6_1', 'max_mode' => true }
-      FakeGptMaster.enqueue(anthropic_tool_call('compose_song', args), anthropic_text('В очереди.'))
-      build_runner(text: text, user: @user, chat_id: 100 + index, message_id: 501).run
+    cases.each_with_index do |(text, requested), index|
+      FakeGptMaster.reset!
+      args = { 'title' => 'Маяк', 'theme' => 'маяк', 'model' => 'v6_1', 'max_mode' => requested }.compact
+      FakeGptMaster.enqueue(anthropic_tool_call('compose_song', args))
+      reply = build_runner(text: text, user: @user, chat_id: 100 + index, message_id: 501).run
+      assert_equal [:call_raw], FakeGptMaster.calls.map { |call| call[:method] }
       tasks = BackgroundTask.where(task_type: 'suno_generate')
       assert_equal index + 1, tasks.count
       assert_equal 'V6_1', tasks.last.params_hash['model']
-      assert_equal requested, tasks.last.params_hash.fetch('max_mode', false)
+      assert_equal !!requested, tasks.last.params_hash.fetch('max_mode', false)
+      assert_includes reply, "##{tasks.last.id}"
     end
   end
 
@@ -6025,11 +5731,10 @@ class RunnerTest < BotTest
     require_relative '../lib/rate_limiter'
     stub_settings!(auth: { 'rate_limits' => {} }, suno: { 'model' => 'V6_WILD', 'models' => ['V6_WILD'] })
     load File.expand_path('../lib/agent/tools/suno.rb', __dir__)
-    FakeGptMaster.tool_decision = { allow: true, source: nil, single_result: false, multiple_instances: false, omit_flags: [] }
     question = 'Сочини одну песню и объясни выбор жанра.'
     %w[Волна Прибой].each do |title|
       runner = build_runner(text: question, user: @user, message_id: 91)
-      result = runner.send(:execute_tool, 'compose_song', { 'title' => title })
+      result = runner.send(:execute_tool, 'compose_song', { 'routing' => { 'also_reply' => true }, 'title' => title })
       assert BackgroundTask.where(task_type: 'suno_generate').exists?, result
       refute runner.instance_variable_get(:@single_song)
     end
@@ -6044,14 +5749,13 @@ class RunnerTest < BotTest
         reply_to_message_id: 80, forum_chat: true, forum_thread_id: 7)
     end
     ctx = nil
-    Agent::ToolRegistry.register(name: 'compose_song', description: 'test', handler: ->(_, c) { ctx = c; 'ok' })
-    FakeGptMaster.tool_decision = { allow: true, source: 80, single_result: true, omit_flags: [] }
+    Agent::ToolRegistry.register(name: 'compose_song', description: 'test', evidence_arguments: %w[theme], handler: ->(_, c) { ctx = c; 'ok' })
     r = run.call('Берём этот вариант, в студию!', target)
-    r.send(:execute_tool, 'compose_song', {})
+    r.send(:execute_tool, 'compose_song', { 'routing' => { 'source' => 80 } })
     assert_equal [80, brief], ctx.values_at(:song_brief_id, :request_text)
     [target.merge('thread' => 8), target.merge('fwd' => true)].each do |row|
       ctx = nil
-      assert_equal Agent::ToolAuthorization::DENIAL, run.call('Запускай', row).send(:execute_tool, 'compose_song', {})
+      assert_equal Agent::ToolRouting::INVALID, run.call('Запускай', row).send(:execute_tool, 'compose_song', { 'routing' => { 'source' => 80 } })
       assert_nil ctx
     end
   end

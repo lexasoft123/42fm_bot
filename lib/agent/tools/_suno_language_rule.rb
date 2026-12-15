@@ -39,7 +39,7 @@ SUNO_MODEL_PARAM = {
 }.freeze
 
 SUNO_MAX_MODE_PARAM = {
-  type: 'boolean', optional: true, separate_consent: true,
+  type: 'boolean', optional: true,
   description: 'Только по явной просьбе включить Max Mode. Стабильнее вокал и стиль, цена вдвое выше. По умолчанию выключен. Для V5_5 недоступен.',
 }.freeze
 

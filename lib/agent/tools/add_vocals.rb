@@ -13,7 +13,7 @@ Agent::ToolRegistry.register(
     'upload_url'    => { type: 'string', description: 'Опциональный URL аудио, если пользователь дал ссылку (а не прикрепил файл). Если оставить пустым — берётся URL прикреплённого файла.' },
     'vocal_gender'  => { type: 'string', description: 'Опционально: "m" или "f" — пол вокалиста.' },
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
-    'with_cover_art' => { type: 'boolean', separate_consent: true, description: 'true если пользователь хочет ещё и обложку. См. compose_song.' },
+    'with_cover_art' => { type: 'boolean', description: 'true если пользователь хочет ещё и обложку. См. compose_song.' },
     'model'         => SUNO_MODEL_PARAM,
     'max_mode' => SUNO_MAX_MODE_PARAM,
     'retry_of_task_id' => { type: 'integer', optional: true, description: 'Только для ПОВТОРА неудавшейся задачи: номер task из служебного события add_vocals_failed ("task #N"). Берёт исходник и параметры той задачи (пустые аргументы заполнятся из неё).' },

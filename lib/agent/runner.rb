@@ -14,25 +14,19 @@ require_relative '../web_search'
 require_relative '../web_search/public_fetch'
 require_relative '../chat_context'
 require_relative '../chat_context/local_lookup'
-require_relative 'tool_authorization'
+require_relative 'tool_routing'
 require_relative 'song_revision'
 
 module Agent
   class Runner
     OPTIONAL_REVIEW_SECONDS = 3
-    SONG_GENERATION_TOOLS = %w[compose_song cover_audio add_vocals].freeze
-    MEDIA_AUTHORIZATION_SECONDS = {
-      'generate_image' => 12, 'view_image' => 12, 'generate_video' => 20,
-      **SONG_GENERATION_TOOLS.to_h { |name| [name, 20] }
-    }.freeze
-    PUBLIC_TEXT_AUTHORIZATION_SECONDS = 12
     STATISTIC_SOURCE_SECONDS = 5
     STATISTIC_SOURCE_LIMIT = 3
     STATISTIC_REPLY = 'Дай один показатель из прочитанного источника. Если число установлено, скопируй из источника точное число с напечатанной единицей и масштабом. Верни только JSON {"value":"дословное число с единицей из страницы", "source":"точный открытый URL"}. Не добавляй сравнения или другие цифры. Если данных пока нет, уточни поиск или скажи, что ответа нет.'.freeze
     DEFERRED_STATISTIC_SEARCH = 'Сначала проверь результаты первого запроса. Используй другой поисковый запрос, только если они не отвечают на вопрос.'.freeze
     IMAGE_ANSWER_RECOVERY_SECONDS = 15
     IMAGE_REFERENCE_MISSING = 'Не удалось получить нужные референсы. Изображение не запущено.'.freeze
-    IMAGE_AUTHORIZATION_DENIED = 'Не удалось согласовать запрос на изображение. Задача не запущена.'.freeze
+    IMAGE_MODE_ERROR = 'Не удалось определить, как использовать исходное изображение. Задача не запущена.'.freeze
     MAX_ITERATIONS = 5
     MAX_FACT_SEARCH_ROUNDS = 2
     MAX_HISTORY_RESULT_LENGTH = 16_000
@@ -109,10 +103,8 @@ module Agent
       @user_initiated = user_initiated
       @requester_uid = requester_uid
       @tools_enabled = tools_enabled
-      @denied_tools = []
-      @timed_out_tools = Set.new
       @fact_search_rounds = 0
-      @image_authorization_denials = 0
+      @image_mode_errors = 0
       @excluded_tools = Array(excluded_tools).map(&:to_s)
       prose = status_request_prose(text)
       @direct_answer_requested = user_initiated && prose.match?(/(?:без (?:веб[- ]?)?поиска|не (?:гугли|ищи в интернете)|(?:сам(?:а)? (?:отвечай|ответь)|(?:отвечай|ответь) сам(?:а)?)(?=[.!?,\s]|\z)|without (?:web )?search|don.t search the web)/i)
@@ -270,7 +262,6 @@ module Agent
         @turn_status = classify_turn_status(result)
         return with_search_fallback_links(result)
       end
-      result = SongRevision::OFFER if @offer_song_revision && !trusted_simple_acknowledgement
       if @last_status_display && !status_only_request? && !result.to_s.empty?
         status = sanitize_telegram_identity_links(@last_status_display)
         result = "#{status}\n#{result}" unless result.include?(status)
@@ -282,7 +273,7 @@ module Agent
         notice = if @compound_image_receipts.any?
           @compound_image_receipts.join("\n")
         elsif reference_pending
-          @action_timeout_reply || IMAGE_REFERENCE_MISSING
+          IMAGE_REFERENCE_MISSING
         elsif image_pending
           'Для иллюстрации нужны подтверждённые данные. Задача не запущена.'
         else
@@ -295,16 +286,7 @@ module Agent
         notices = @compound_image_receipts.presence || [notice]
         result = notices.reduce(result) { |reply, message| join_image_reply(reply, message) }
       end
-      if @image_failure_notice == ToolAuthorization::INCOMPLETE_REPLY
-        if @compound_image_receipts.empty? && image_only_request?
-          result = @image_failure_notice
-        else
-          result = (@compound_image_receipts + [@image_failure_notice]).reduce(result) do |reply, notice|
-            join_image_reply(reply, notice)
-          end
-        end
-      end
-      result = join_image_reply(result, @action_timeout_reply || IMAGE_REFERENCE_MISSING) if reference_pending
+      result = join_image_reply(result, IMAGE_REFERENCE_MISSING) if reference_pending
       if @pending_prerequisites.any? && !(compound_image_reply? && image_pending && @compound_image_receipts.empty? &&
                                          @pending_prerequisites.keys.all? { |key| key.first == 'generate_image' })
         result = join_image_reply(result, deterministic_action_fallback(include_unverified: false))
@@ -392,7 +374,7 @@ module Agent
       end
 
       if @user_initiated && @tools_enabled && !@photo_source_present &&
-         (photo = ToolAuthorization.linked_replies(@tool_ctx).find { |row| row['photo'] })
+         (photo = ToolRouting.linked_replies(@tool_ctx).find { |row| row['photo'] })
         append_user_nudge(messages, "В цепочке ответа доступно исходное фото ##{photo.fetch('id')}. Для правки передай этот id в source_message_ids. Просмотр пикселей нужен только если без него нельзя выполнить запрос.")
       end
 
@@ -421,7 +403,6 @@ module Agent
         iter_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         tools = tools.reject do |definition|
           name = definition[:name] || definition.dig(:function, :name)
-          @denied_tools.include?(name) || @timed_out_tools.include?(name) ||
             (name == 'knowledge_search' && @fact_search_rounds >= MAX_FACT_SEARCH_ROUNDS) ||
             (name == 'generate_image' && @compound_image_acknowledgement)
         end
@@ -438,7 +419,6 @@ module Agent
           return '' unless @user_initiated
           return 'Модель не ответила. Поиск не выполнен.' if i.zero? && public_nickname_web?
           return deterministic_status_fallback || deterministic_action_fallback ||
-            @search_denial_fallback || @action_timeout_reply ||
             (factual_search_required? && !search_evidence_complete? ? unverified_search_reply : SAFE_FAILURE_REPLY)
         end
 
@@ -482,15 +462,12 @@ module Agent
             @direct_page_checked = true
             args = { 'url' => url }
             result = execute_tool('fetch_page', args)
-            return result if result == ToolAuthorization::TIMEOUT_REPLY
             if @pages_attempted.include?(url)
               return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page
               messages << build_watchdog_call('fetch_page', "read_link_#{i}", args)
               messages << build_tool_result_message("read_link_#{i}", result)
               next
             end
-            # The authorization check can establish that the URL is input text
-            # and the answer needs no network access. Keep the local draft.
           end
           if i.zero? && !tools.empty? && tools.any? { |tool| (tool[:name] || tool.dig(:function, :name)) == 'google_search' } &&
              @user_initiated && (public_nickname_web? || (!local_search_only? && !supplied_text_for_explanation? &&
@@ -704,7 +681,7 @@ module Agent
           end
         ordered_calls = duplicate_lookup && tool_calls.first[:name] == 'knowledge_search' ? tool_calls.reverse : tool_calls
         # Resolve web reads before a same-batch action. A rejected search has
-        # no evidence to wait for and must not suppress a separately authorized action.
+        # no evidence to wait for and must not suppress an independent action.
         reads, others = ordered_calls.partition do |call|
           inline_recall_call?(call) || %w[fetch_page view_image].include?(call[:name]) ||
             (!duplicate_lookup && %w[knowledge_search load_messages].include?(call[:name])) ||
@@ -712,7 +689,6 @@ module Agent
              (%w[text reference].include?(call[:input]['media_type']) ||
                (compound_photo_search_edit? && call[:input]['media_type'] == 'photo')))
         end
-        song_timeouts = 0
         (reads + others).each do |tc|
           if inline_recall_call?(tc)
             append_parallel_reads(messages, [tc])
@@ -721,7 +697,6 @@ module Agent
           generate_image_called = true if tc[:name] == 'generate_image'
           tool_t0  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           result   = execute_tool(tc[:name], tc[:input], same_batch: !reads.include?(tc))
-          song_timeouts += 1 if result == ToolAuthorization::TIMEOUT_REPLY && SONG_GENERATION_TOOLS.include?(tc[:name])
           sqlite_evidence << result.to_s[0, 4000] if tc[:name] == 'knowledge_search' && sqlite_evidence.size < 3
           tool_ms  = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - tool_t0) * 1000).round
           alog :info, "  #{tc[:name]} took=#{tool_ms}ms result_chars=#{result.length}"
@@ -738,27 +713,10 @@ module Agent
             @compound_image_draft = sanitize_telegram_identity_links(draft)
           end
         end
-        image_denial = if @timed_out_tools.include?('generate_image')
-          ToolAuthorization::TIMEOUT_REPLY
-        elsif @image_authorization_denials >= 2
-          IMAGE_AUTHORIZATION_DENIED
-        end
-        if image_denial
-          return deterministic_action_fallback || image_denial if image_only_request?
-          @image_failure_notice = image_denial
+        if @image_mode_errors >= 2
+          return deterministic_action_fallback || IMAGE_MODE_ERROR if image_only_request?
+          @image_failure_notice = IMAGE_MODE_ERROR
           break
-        end
-        # Count actual results. Two proposals for the same song tool can have
-        # different outcomes. A timeout alone has no job to verify in prose.
-        if song_timeouts.positive? && song_timeouts == tool_calls.length
-          receipt = deterministic_action_fallback
-          return ToolAuthorization::TIMEOUT_REPLY unless receipt
-
-          return "#{receipt}\nПроверка следующего запроса на музыку заняла слишком много времени. Этот запрос не запущен."
-        end
-        if tool_calls.all? { |call| @timed_out_tools.include?(call[:name]) } &&
-           tool_calls.none? { |call| tool_offered?(tools, call[:name]) }
-          return deterministic_action_fallback || ToolAuthorization::TIMEOUT_REPLY
         end
 
         if tool_calls.one? && tool_calls.first[:name] == 'compose_song' && @last_action_tool == 'compose_song' && @single_song
@@ -848,9 +806,9 @@ module Agent
     # Gated to real user turns (@user_initiated): the agent-event path echoes
     # the original request into @text and must not re-trigger image-gen.
     DRAW_DIRECTIVE = /(?:на|до|от|пере|под|за|с)?рису(?:й|йте)/i
-    # Deliberately broad only when a source image is attached/replied to.
-    # These verbs are ambiguous in plain text ("сними ролик", "убери комнату"),
-    # but unambiguously request an image edit when @image exists.
+    # A description of a command can contain the same verbs as a real edit.
+    TEXT_ONLY_REQUEST = /\A\s*(?:(?:бот|пожалуйста|please)[,\s]+)*(?:переведи(?:те)?|объясни(?:те)?|что значит|как (?:сказать|перевести|переводится)|что означает|translate|explain|what does|how (?:(?:do|would) you|to) (?:say|translate))\b/i
+
     def image_request_unanswered?
       return false unless @user_initiated
       return false if existing_photo_lookup?
@@ -859,6 +817,8 @@ module Agent
     end
 
     def direct_image_edit_request?
+      return false if routing_text.match?(TEXT_ONLY_REQUEST)
+
       @user_initiated && !existing_photo_lookup? &&
         (((@photo_source_present || @explicit_photo_ids.any?) &&
           (ImageGen::EditIntent.requested?(@text) || ImageGen::EditIntent.use_reference?(@text))) ||
@@ -867,6 +827,8 @@ module Agent
     end
 
     def draw_requested?
+      return false if routing_text.match?(TEXT_ONLY_REQUEST)
+
       prose = routing_text.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
       prose = prose.gsub(/(?:не|без|don't|do not)\s+(?:#{DRAW_DIRECTIVE})/i, ' ')
       prose.match?(DRAW_DIRECTIVE)
@@ -1214,11 +1176,11 @@ module Agent
           В первом запросе сохрани полную формулировку вопроса с точными именами и редкими словами, раскрыв местоимения. Не копируй переписку. Для независимых частей задай отдельные запросы одновременно.
           Уточняй только оставшийся пробел, если есть новая зацепка. Близость темы не доказывает связь с человеком или событием.
           Дай только найденный ответ. Если сведений нет, кратко скажи об этом и остановись. Не угадывай причины, личность или происхождение прозвища, не перечисляй посторонние совпадения.
-          Независимый поиск в интернете и по памяти запрашивай в одном ходе. Сведения из чата не передавай в веб-поиск.]
+          Независимый поиск в интернете и по памяти запрашивай в одном ходе. В google_search укажи routing.public_query — скопируй публичное название из вопроса без изменений и сведений из чата.]
         MEMORY
       elsif @user_initiated && @tools_enabled && Settings.chat_gpt&.fetch('parallel_reads', true) &&
          !local_search_only? && HindsightMemory.inline_available?(@chat_id)
-        content += "\n[Для ответа по памяти с проверкой источников доступен hindsight_recall. Если одна часть вопроса о прошлом чата, а другая о независимом публичном источнике, предпочитай hindsight_recall и текстовый google_search в одном ходе: результаты обоих придут сюда. knowledge_search подходит для просмотра отдельных строк базы. В публичный поиск передавай только публичный предмет запроса.]"
+        content += "\n[Для ответа по памяти с проверкой источников доступен hindsight_recall. Если одна часть вопроса о прошлом чата, а другая о независимом публичном источнике, предпочитай hindsight_recall и текстовый google_search в одном ходе: результаты обоих придут сюда. knowledge_search подходит для просмотра отдельных строк базы. Для google_search заполни routing.public_query точной цитатой из вопроса только о публичном предмете, сохрани все буквы и порядок слов.]"
       end
       content += "\n\n#{audio_hint}" if @audio
       if @visual_preview
@@ -1399,8 +1361,8 @@ module Agent
       statistic_search_ids = Set.new
       @compound_recall ||= calls.any? { |call| call[:name] == 'hindsight_recall' }
       calls.each do |call|
-        outputs[call[:id]] = execute_tool(call[:name], call[:input]) do |tool, input, context, decision|
-          statistic_search_ids << call[:id] if decision.single_public_statistic
+        outputs[call[:id]] = execute_tool(call[:name], call[:input]) do |tool, input, context, route|
+          statistic_search_ids << call[:id] if route.single_public_statistic
           args = JSON.parse(JSON.generate(input), freeze: true)
           handler = tool.handler
           if tool.name == 'hindsight_recall'
@@ -1422,11 +1384,6 @@ module Agent
           jobs << ParallelReads::Job.new(call[:id], tool.name, args, handler)
           nil
         end
-      end
-      jobs.reject! do |job|
-        next false unless @denied_tools.include?(job.name)
-        outputs[job.id] = ToolAuthorization::DENIAL
-        true
       end
       interrupt_for_correction! unless jobs.empty?
       outcomes = ParallelReads.run(jobs, progress: @progress, seconds: recall_requests.empty? ? ParallelReads::BATCH_SECONDS : HindsightMemory::INLINE_SECONDS)
@@ -1502,9 +1459,7 @@ module Agent
       if name == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && @statistic_search_this_iteration
         return DEFERRED_STATISTIC_SEARCH
       end
-      return ToolAuthorization::TIMEOUT_REPLY if @timed_out_tools.include?(name)
-      return IMAGE_AUTHORIZATION_DENIED if name == 'generate_image' && @image_authorization_denials >= 2 && image_only_request?
-      return ToolAuthorization::DENIAL if @denied_tools.include?(name.to_s)
+      return IMAGE_MODE_ERROR if name == 'generate_image' && @image_mode_errors >= 2 && image_only_request?
       if name == 'hindsight_recall'
         return @inline_recall_reply if @inline_recall_reply
         return HindsightMemory::OFFLINE if @compound_recall && !block_given?
@@ -1543,7 +1498,7 @@ module Agent
       end
       if name == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' &&
          @user_initiated && !public_lookup && !proof_followup? && !@direct_link_hint_given &&
-         !@excluded_tools.include?('fetch_page') && ToolRegistry.find('fetch_page') && !@denied_tools.include?('fetch_page') &&
+         !@excluded_tools.include?('fetch_page') && ToolRegistry.find('fetch_page') &&
          !@text.match?(EXPLICIT_RESEARCH) && (url = preferred_page_url) && !@pages_attempted.include?(url)
         @direct_link_hint_given = true
         return "В сообщении есть точная ссылка: #{url}. Если вопрос о ней, вызови fetch_page. Для отдельного вопроса об источниках можно продолжить веб-поиск."
@@ -1655,6 +1610,12 @@ module Agent
         messages = Settings.replies&.dig('admin_denied') rescue nil
         return messages&.sample || "Ошибка: недостаточно прав для #{name}"
       end
+      fields = input.is_a?(Hash) ? input.fetch('routing', {}) : {}
+      input = input.except('routing') if input.is_a?(Hash) && input.key?('routing')
+      route = ToolRouting.parse(effective_ctx, @text, fields, tool: tool,
+                                public_search: @compound_recall && name == 'google_search')
+      return ToolRouting::INVALID unless route
+
       if tool.resolve_target
         input = tool.resolve_target.call(input, effective_ctx)
         return materialize_result(input) if input.is_a?(Agent::ToolResult)
@@ -1663,41 +1624,36 @@ module Agent
         return 'Это изображение уже передано модели. Используй его без повторной загрузки.'
       end
       native_read = @user_initiated && name == 'knowledge_search' && HindsightMemory.fact_search?(@chat_id)
-      decision = authorize_call(tool.name, input, description: tool.description, effect: native_read ? :read : tool.effect,
-                                uses_audio: tool.uses_audio, context: effective_ctx)
-      if name == 'google_search' && decision.allowed && input['media_type'] == 'photo' &&
-         (compound_photo_search_edit? || decision.image_reference_required) && !decision.image_show_results
-        return 'Для генерации ищи референсы с media_type=reference. Отправляй найденные фото отдельно только по просьбе пользователя.'
+      if name == 'google_search' && input['media_type'] == 'photo' && compound_photo_search_edit? && !route.image_show_results
+        return 'Для генерации ищи референсы через google_search с media_type=reference. Отправляй найденные фото отдельно только по просьбе пользователя.'
       end
       if name == 'generate_video'
-        if decision.video_mode && decision.video_mode != input['mode'] && decision.denial_reason != :tool
-          @video_mode_retry = "Повтори generate_video с mode=#{decision.video_mode}. Сохрани запрошенные исходники."
+        if same_batch && input['source_message_ids'].present? && (@batch_history_photo_lookup || @batch_history_video_lookup)
+          return 'Сначала посмотри результаты поиска в истории. Затем передай ID выбранных источников.'
+        end
+        request = [route.source&.fetch('msg', nil), @text].compact.join("\n")
+        model = video_model(request, input, route)
+        mode = video_source_mode(request, input)
+        if mode && mode != input['mode']
+          @video_mode_retry = "Повтори generate_video с mode=#{mode}. Сохрани запрошенные исходники."
           return @video_mode_retry
         end
-        if decision.allowed && input['mode'] == 'reference' &&
-           input.fetch('model', VideoGen::DEFAULT_MODEL) != decision.video_model
-          @video_mode_retry = "Повтори generate_video с model=#{decision.video_model}. " \
-                              'Сохрани исходники и укажи их в запросе в формате этой модели.'
+        if input['mode'] == 'reference' && input.fetch('model', VideoGen::DEFAULT_MODEL) != model
+          @video_mode_retry = "Повтори generate_video с model=#{model}. Сохрани исходники и укажи их в запросе в формате этой модели."
           return @video_mode_retry
         end
         @video_mode_retry = nil
-        input = input.merge('model' => decision.video_model) if decision.allowed
-      end
-      if name == 'generate_video' && decision.allowed && same_batch && input['source_message_ids'].present? &&
-         (@batch_history_photo_lookup || @batch_history_video_lookup)
-        return 'Сначала посмотри результаты поиска в истории. Затем передай ID выбранных источников.'
-      end
-      if name == 'generate_image' && decision.allowed && decision.omit_flags.any?
-        input = input.merge(decision.omit_flags.to_h { |key| [key, false] })
+        input = input.merge('model' => model)
       end
       if name == 'generate_image'
-        @image_text_deliverable ||= decision.image_text_deliverable unless decision.image_text_deliverable.nil?
-        source = decision.source
-        if decision.allowed && source && source['role'] == 'user' && source.dig('who', 'uid') == @user.uid &&
+        @image_step_proposed = true
+        @image_text_deliverable = true if route.also_reply
+        source = route.source
+        if source && source['role'] == 'user' && source.dig('who', 'uid') == @user.uid &&
            source['msg'].present? && (image_operation(input, effective_ctx) == 'edit' ||
                                     ImageGen::EditIntent.requested?(source['msg']))
           if !@photo_source_present && @explicit_photo_ids.empty?
-            original_photo = ToolAuthorization.linked_replies(@tool_ctx).find do |row|
+            original_photo = ToolRouting.linked_replies(@tool_ctx).find do |row|
               row['id'] == source['reply_to'] && row['photo'] == true
             end
             if original_photo
@@ -1710,41 +1666,16 @@ module Agent
           end
           effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}")
         end
-        operation = decision.image_reference_required ? 'edit' : image_operation(input, effective_ctx)
-        if decision.image_mode && decision.image_mode != operation && decision.denial_reason != :tool
+        if image_operation(input, effective_ctx) == 'edit' && input['edit_source'] == true &&
+           !effective_ctx[:photo_source_present] && !effective_ctx[:image] && input['source_message_ids'].blank? &&
+           input['reference_ids'].blank? && !compound_photo_search_edit? && !@history_photo_request &&
+           !@tool_ctx[:reply_to_message_id] && !ImageGen::EditIntent.requested?(@text)
           @route_rejected = true
-          @image_authorization_denials += 1
-          return decision.image_mode == 'create' ?
-            'Пользователь просит новую иллюстрацию. Повтори вызов без edit_source и source_message_ids.' :
-            'Пользователь просит правку. Укажи согласованный исходник и передай edit_source=true.'
+          @image_mode_errors += 1
+          return 'Для новой иллюстрации вызови generate_image без edit_source.'
         end
       end
-      unless decision.allowed
-        if decision.denial_reason == :missing_prerequisite
-          @image_failure_notice = ToolAuthorization::INCOMPLETE_REPLY if name == 'generate_image'
-          return ToolAuthorization::INCOMPLETE_REPLY
-        end
-        @route_rejected = true
-        if decision.denial_reason == :timeout
-          if MEDIA_AUTHORIZATION_SECONDS.key?(name)
-            @timed_out_tools << name
-          else
-            @timed_out_proposal = [name, input]
-          end
-          @action_timeout_reply = ToolAuthorization::TIMEOUT_REPLY
-          return @action_timeout_reply
-        end
-        @image_authorization_denials += 1 if name == 'generate_image'
-        @search_denial_fallback = 'Что именно нужно найти?' if name == 'google_search'
-        @offer_song_revision ||= name == 'compose_song' && SongRevision.lookup(@tool_ctx, @text, offer_only: true)
-        return ToolAuthorization::DENIAL
-      end
-      if @timed_out_proposal == [name, input]
-        @timed_out_proposal = nil
-        @action_timeout_reply = nil
-      end
-      input = input.merge(decision.omit_flags.to_h { |key| [key, false] }) if name != 'generate_image' && decision.omit_flags.any?
-      scope = dependency_scope(name, decision)
+      scope = dependency_scope(name, route)
       return 'Укажи, какой из запрошенных результатов создаёт этот вызов.' unless scope
       return @dependent_action_receipts.fetch(scope) if @dependent_action_receipts.key?(scope)
 
@@ -1756,8 +1687,8 @@ module Agent
         if local_photo_lookup? && ImageGen::EditIntent.find_photo_then_edit?(@text) && history_ids.empty? && !effective_ctx[:photo_source_present]
           return 'Сначала выбери фото из этой темы и передай его ID в source_message_ids.'
         end
-        needs_references = @pending_image_references.include?(scope) || decision.image_reference_required ||
-          (scope.length == 1 && (@reference_search_required || compound_photo_search_edit?)) || input['reference_ids'].present?
+        needs_references = @pending_image_references.include?(scope) ||
+          (scope.length == 1 && compound_photo_search_edit?) || input['reference_ids'].present?
         if needs_references
           @pending_image_references << scope
           refs = selected_image_references(input['reference_ids'])
@@ -1781,9 +1712,9 @@ module Agent
         end
       end
 
-      if ReadDependencies::KINDS.key?(decision.prerequisite)
+      if ReadDependencies::KINDS.key?(route.prerequisite)
         @action_prerequisites[scope] ||= {
-          kind: decision.prerequisite, request: dependency_instruction(decision, scope), condition: decision.lookup_condition
+          kind: route.prerequisite, request: dependency_instruction(route, scope), condition: route.lookup_condition
         }
       end
       if (dependency = @action_prerequisites[scope])
@@ -1816,14 +1747,12 @@ module Agent
         @pending_prerequisites.delete(scope)
       end
       if name == 'google_search'
+        input = input.merge('query' => route.public_query) if route.public_query
         return 'Поисковый запрос пуст или слишком длинный.' unless input.is_a?(Hash) && valid_search_query?(input['query'])
-        input = input.merge('query' => decision.public_query) if decision.public_query
-        if decision.single_public_statistic && @user_initiated && !@compound_recall && @pending_prerequisites.empty?
+        if route.single_public_statistic && @user_initiated && !@compound_recall && @pending_prerequisites.empty?
           @single_public_statistic = true
           @statistic_search_this_iteration = true
         end
-        @search_denial_fallback = nil
-        @action_timeout_reply = nil
       end
       if name == 'google_search' && %w[photo gif reference].include?(input['media_type'])
         media_key = [input['media_type'], input['query'].strip.downcase.gsub(/\s+/, ' ')]
@@ -1832,7 +1761,6 @@ module Agent
         return @media_search_results[media_key] if @media_search_results.key?(media_key)
       end
       if name == 'google_search'
-        @reference_search_required = true if decision.image_reference_required
         case input['media_type']
         when 'reference'
           return IMAGE_REFERENCE_MISSING if @search_photo_display_failed
@@ -1844,7 +1772,7 @@ module Agent
             reference_bytes: WebSearch::PublicFetch::MAX_IMAGE_BYTES - images.sum { |ref| ref.fetch(:byte_size) },
             reference_digests: images.map { |ref| ref.fetch(:digest) })
         when 'photo'
-          if compound_photo_search_edit? || decision.image_reference_required
+          if compound_photo_search_edit?
             @batch_reference_read = true
             @search_photo_display_failed = true
             effective_ctx = effective_ctx.merge(record_search_photo_ids: method(:record_search_photo_ids))
@@ -1852,25 +1780,25 @@ module Agent
         end
       end
       @text_search_queries << query if query
-      multiple_outputs = scope.length > 1 || decision.multiple_instances
+      multiple_outputs = scope.length > 1
       if name == 'generate_video' && scope.length > 1
         _, origin, span = scope
         effective_ctx = effective_ctx.merge(video_output: [origin || 0, span.begin, span.end])
-        @video_batch_only = !decision.video_text_deliverable && @video_batch_only != false
+        @video_batch_only = !route.also_reply && @video_batch_only != false
         @action_deliverables.fetch(name).each do |location|
           source_id, range = location
-          next if source_id && source_id != decision.source&.fetch('id')
+          next if source_id && source_id != route.source&.fetch('id')
 
-          text = source_id ? decision.source.fetch('msg') : @text
+          text = source_id ? route.source.fetch('msg') : @text
           @video_output_labels[location] ||= text[range].to_s.squish.truncate(80)
         end
       end
       if name == 'compose_song' && @user_initiated
         revision = SongRevision.lookup(@tool_ctx, @text)
-        source = decision.source
+        source = route.source
         effective_ctx = effective_ctx.merge(song_revision: revision, request_text: source ? source.fetch('msg') : @text,
           song_brief_id: (source&.fetch('id') || @message_id unless multiple_outputs))
-        @single_song = decision.single_result && !multiple_outputs
+        @single_song = !route.also_reply && !multiple_outputs
       end
 
       if name == 'generate_image'
@@ -1880,14 +1808,10 @@ module Agent
       if cache_key && @image_call_cache.key?(cache_key)
         return @image_call_cache[cache_key]
       end
-      return yield(tool, input, effective_ctx, decision) if block_given?
+      return yield(tool, input, effective_ctx, route) if block_given?
       @pages_attempted << input['url'] if name == 'fetch_page'
       @batch_history_photo_lookup = true if name == 'load_messages' && input['photos_only'] == true
-      if native_read
-        # The socket is local. Only a failed read can require an external embedding.
-        fallback = -> { authorize_call(name, input, description: tool.description, effect: :external_read).allowed }
-        effective_ctx = effective_ctx.merge(authorize_embedding: fallback)
-      end
+      effective_ctx = effective_ctx.merge(native_only: true) if native_read
       if name == 'knowledge_search' && HindsightMemory.fact_search?(@chat_id)
         effective_ctx = effective_ctx.merge(record_fact_search: ->(refs) { @fact_lookup_refs["#{name} #{input.to_json}"] = refs })
       end
@@ -1921,7 +1845,7 @@ module Agent
       @local_radio_resolved = true if local_intent && @text.to_s.match?(local_intent)
       if result.is_a?(Agent::ToolResult) && result.action?
         @last_action_tool = name
-        @grounded_single_artifact = decision.single_result && !multiple_outputs && citations.present? && result.action_status == 'queued' &&
+        @grounded_single_artifact = !route.also_reply && !multiple_outputs && citations.present? && result.action_status == 'queued' &&
           %w[compose_song generate_image].include?(name) && !(name == 'generate_image' && compound_image_reply?)
       end
       if name == 'task_status' && result.is_a?(Agent::ToolResult) && result.action?
@@ -1942,16 +1866,15 @@ module Agent
       if !%w[generate_video task_status].include?(name) && result.is_a?(Agent::ToolResult) && result.action?
         @video_batch_only = false
       end
-      if (scope.length > 1 || citations.present?) && result.is_a?(Agent::ToolResult) && result.action? && %w[queued sent].include?(result.action_status)
+      # A retry cannot promote a single accepted song into a new variant batch.
+      song = %w[compose_song cover_audio add_vocals].include?(name)
+      if (song || multiple_outputs || citations.present?) && result.is_a?(Agent::ToolResult) &&
+         result.action? && %w[queued sent].include?(result.action_status)
         @dependent_action_receipts[scope] = materialized
       end
       if name == 'generate_image' && result.is_a?(Agent::ToolResult) && result.action_status == 'queued' &&
          (receipt = trusted_simple_acknowledgement)
         @compound_image_receipts |= [receipt]
-        if @image_failure_notice == ToolAuthorization::INCOMPLETE_REPLY
-          all_queued = @action_deliverables[name]&.all? { |location| @dependent_action_receipts.key?([name, *location]) }
-          @image_failure_notice = nil if !multiple_outputs || all_queued
-        end
         @compound_image_acknowledgement = receipt if compound_image_reply? && !multiple_outputs
       end
       @current_view_id = nil
@@ -1968,7 +1891,7 @@ module Agent
         end
       elsif name == 'fetch_page'
         materialized.first(16_000)
-      elsif decision.single_public_statistic
+      elsif route.single_public_statistic
         statistic_search_output(materialized, @statistic_discovery_rows)
       else
         truncate(materialized)
@@ -1985,15 +1908,16 @@ module Agent
       failure
     end
 
-    def dependency_scope(name, decision)
-      if decision.deliverables
+    def dependency_scope(name, route)
+      return [name] if @dependent_action_receipts.key?([name])
+      if route.deliverables
         return if @action_prerequisites.key?([name])
 
-        @action_deliverables[name] ||= decision.deliverables
+        @action_deliverables[name] ||= route.deliverables
       end
       outputs = @action_deliverables[name]
       return [name] unless outputs
-      selected = decision.deliverable
+      selected = route.deliverable
       if name == 'generate_video' && selected && !outputs.include?(selected)
         origin, range = selected
         matching = outputs.select { |id, known| origin == id && known.overlap?(range) }
@@ -2006,8 +1930,8 @@ module Agent
       [name, *selected]
     end
 
-    def dependency_instruction(decision, scope)
-      adopted = decision.source&.fetch('msg', nil).presence
+    def dependency_instruction(route, scope)
+      adopted = route.source&.fetch('msg', nil).presence
       _, origin, span = scope
       instruction = origin ? adopted : @text
       deliverable = instruction[span] if span
@@ -2098,8 +2022,15 @@ module Agent
     end
 
     def pending_direct_page
+      return if routing_text.match?(TEXT_ONLY_REQUEST)
+
+      # A supplied URL can itself be the text being counted or reformatted.
+      # Automatic reads are only for questions about the page's contents.
       url = preferred_page_url
       return unless url && !@pages_attempted.include?(url) && @tools_enabled && @user_initiated
+      prompt = status_request_prose(routing_text.gsub(url, ' '))
+      return if prompt.match?(/(?:не открывай|не переходи|do not open|don['’]t open)/i)
+      return unless prompt.match?(/\b(?:прочитай|открой|перескажи|суммаризируй|что (?:там|по ссылке|на странице)|о ч[её]м|read|open|summari[sz]e|what(?:'s| is) (?:there|on the page))\b/i)
       return if @public_nickname_search || @last_action_payload || local_search_only? || personal_event_context? || proof_followup?
       return if @excluded_tools.include?('fetch_page') || !ToolRegistry.find('fetch_page') || @text.match?(EXPLICIT_RESEARCH)
       url
@@ -2521,7 +2452,7 @@ module Agent
 
     def statistic_search_output(text, discovery)
       return truncate(text) unless @statistic_search_this_iteration && !@compound_recall &&
-        !(@excluded_tools.include?('fetch_page') || @denied_tools.include?('fetch_page')) && referenced_urls.empty?
+        !@excluded_tools.include?('fetch_page') && referenced_urls.empty?
 
       handler = ToolRegistry.find('fetch_page')&.handler
       return truncate(text) unless handler
@@ -2695,8 +2626,7 @@ module Agent
     end
 
     def video_batch_nudge
-      return if @video_batch_nudged || @video_output_labels.empty? || @video_results.empty? || @timed_out_tools.include?('generate_video') ||
-                @denied_tools.include?('generate_video')
+      return if @video_batch_nudged || @video_output_labels.empty? || @video_results.empty?
       return if RateLimiter.exceeded?(@chat_id, 'video', role: @user.role)
 
       pending = @video_output_labels.filter_map do |location, label|
@@ -2720,53 +2650,23 @@ module Agent
       @routing_text ||= @text.to_s.split(/^\s*\[(?:verse|chorus|bridge|intro|outro|куплет|припев|бридж|интро|аутро)\b[^\]\n]*\]/i, 2).first.to_s
     end
 
-    def authorize_call(name, args, description:, effect: :external_read, uses_audio: false, context: @tool_ctx)
-      return ToolAuthorization::TOOL_DENIED if @denied_tools.include?(name)
-      return ToolAuthorization::LOCAL_READ if effect == :read
-      if name == 'view_image' && @user_initiated && args.is_a?(Hash) && args['message_id'].is_a?(Integer)
-        id = args['message_id']
-        supplied = proof_reply&.fetch('linked_photo_id', nil) == id ||
-          ToolAuthorization.linked_replies(@tool_ctx).any? { |row| row['id'] == id && row['photo'] }
-        return ToolAuthorization::LOCAL_READ if supplied || id == @tool_ctx[:photo_source_message_id] || @explicit_photo_ids.include?(id)
-      end
-      @tool_decisions ||= {}
-      flags = ToolRegistry.find(name)&.parameters.to_h.select do |key, spec|
-        spec.is_a?(Hash) && spec[:separate_consent] && args.is_a?(Hash) && args[key] == true
-      end.keys
-      proposal = { name: name, effect: effect, description: description, arguments: args,
-                   optional_flags: flags,
-                   uses_audio: uses_audio }
-      proposal[:check_dependency] = true if @user_initiated && ToolRegistry.find(name)&.evidence_arguments
-      proposal[:public_query_required] = true if @compound_recall && name == 'google_search'
-      if name == 'generate_image'
-        @image_step_proposed = true
-        proposal[:image_operation] = image_operation(args, context)
-      end
-      cache_key = canonical_json(proposal)
-      decision = @tool_decisions[cache_key] ||= begin
-        # A schema repair shares the authorization deadline with the first call.
-        seconds = proposal[:check_dependency] || (name == 'google_search' && args['media_type'] == 'text') || (name == 'fetch_page' && @search_queries_by_url.key?(args['url'])) || (@compound_recall && %w[google_search hindsight_recall].include?(name)) ? 20 : 10
-        media_seconds = MEDIA_AUTHORIZATION_SECONDS[name]
-        public_text_read = !proposal[:public_query_required] &&
-          (name == 'fetch_page' || (name == 'google_search' && args['media_type'] == 'text'))
-        seconds = media_seconds if media_seconds
-        seconds = PUBLIC_TEXT_AUTHORIZATION_SECONDS if public_text_read
-        options = media_seconds || public_text_read ? { extended_thinking: false } : {}
-        Timeout.timeout(seconds) do
-          ToolAuthorization.decide(context, @text, proposal) do |payload|
-            interrupt_for_correction!
-            new_gpt([{role: 'user', content: payload}], ToolAuthorization::PROMPT, **options).call
-          end
-        end
-      rescue Timeout::Error
-        ToolAuthorization::TIMED_OUT
-      end
-      if decision.denial_reason == :timeout
-        @tool_decisions.delete(cache_key)
-        alog :warn, "Tool authorization timed out: #{name}"
-      end
-      @denied_tools << name if decision.denial_reason == :tool
-      decision
+    def video_model(request, input, route)
+      # A batch may use different models. Keep the primary agent's per-call
+      # selection when more than one choice appears in the brief.
+      seedance = /seedance|сидэнс|сиданс/i
+      return VideoGen::DEFAULT_MODEL unless request.match?(seedance)
+      return input.fetch('model', VideoGen::DEFAULT_MODEL) if route.deliverable || request.match?(/\b(?:wan|ван)\b/i)
+      return VideoGen::DEFAULT_MODEL if request.match?(/(?:не|без|not|without)\s+(?:#{seedance})/i)
+
+      'seedance-2.5-flash'
+    end
+
+    def video_source_mode(request, input)
+      sources = @tool_ctx[:video_references]
+      return 'reference' if sources.values.any? { |asset| asset[:video_file_id] } &&
+                            request.match?(/движени|повтори|референс|motion|reference/i)
+      return 'reference' if sources.any? && request.match?(/(?:нов\p{L}* (?:ролик|видео)|new video).*(?:с (?:этого )?фото|из (?:этого )?видео|from (?:this )?(?:photo|video))/i)
+      return 'text' if input['mode'] == 'image' && input['source_message_ids'].blank? && sources.empty?
     end
 
     def factual_search_required?
@@ -3156,6 +3056,8 @@ module Agent
     end
 
     def visual_inspection_request?
+      return false if routing_text.match?(TEXT_ONLY_REQUEST) && routing_text.match?(/:\s*\S/)
+
       @text.to_s.match?(/(?:что|кто|какой|какая|опиши|рассмотри|сравни|видишь|изображено|написано|прочита|распозна|надпис|текст|букв|ocr|transcri|read|what|describe|compare|see).{0,45}(?:фото|картин|изображен|photo|image)|(?:фото|картин|изображен|photo|image).{0,45}(?:что|кто|какой|опиши|сравни|видишь|прочита|распозна|надпис|текст|read|ocr|what|describe|compare)/i) || @text.to_s.strip.match?(/\A(?:что это|что здесь|что тут|опиши|what is this)\??\z/i) || (@photo_source_present && @text.to_s.match?(/\?|прочита|распозна|определи|классифицир|расшифруй|перепиши|проанализируй|сравни|transcrib|classify|compare|read/i))
     end
 
@@ -3377,10 +3279,7 @@ module Agent
       return 'fallback' if result == SAFE_FAILURE_REPLY
       return 'reference_unavailable' if result.to_s.include?(IMAGE_REFERENCE_MISSING)
       return 'dependency_unavailable' if @pending_prerequisites.any? || result.to_s.include?(ReadDependencies::UNAVAILABLE)
-      return 'authorization_timeout' if result == ToolAuthorization::TIMEOUT_REPLY
-      return 'authorization_incomplete' if result == ToolAuthorization::INCOMPLETE_REPLY || @image_failure_notice == ToolAuthorization::INCOMPLETE_REPLY
-      return 'authorization_denied' if result == IMAGE_AUTHORIZATION_DENIED || @image_failure_notice == IMAGE_AUTHORIZATION_DENIED
-      return 'authorization_timeout' if @image_failure_notice == ToolAuthorization::TIMEOUT_REPLY
+      return 'image_mode_error' if result == IMAGE_MODE_ERROR || @image_failure_notice == IMAGE_MODE_ERROR
       return 'action_failed' if @last_action_payload&.fetch(:status, nil) == 'failed' || (result == @historical_edit_error && @historical_edit_error)
       return 'unknown_status' if result == UNKNOWN_STATUS_REPLY
       return 'search_unverified' if result.to_s.start_with?('Не удалось найти подходящие текстовые источники')

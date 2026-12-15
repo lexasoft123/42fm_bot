@@ -11,7 +11,7 @@ Agent::ToolRegistry.register(
     count  = count < 1 ? 5 : [count, 20].min
     offset = [args['offset'].to_i, 0].max
     facts  = KnowledgeBase.search(args['query'], chat_id: ctx[:chat_id], top_k: count, offset: offset) do
-      !ctx[:native_only] && (!ctx[:authorize_embedding] || ctx[:authorize_embedding].call)
+      !ctx[:native_only]
     end
     return HindsightMemory::OFFLINE unless facts
     if facts.any? && ctx[:record_fact_search]

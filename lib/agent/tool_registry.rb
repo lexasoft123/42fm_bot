@@ -1,3 +1,5 @@
+require_relative 'tool_routing'
+
 module Agent
   class ToolRegistry
     ToolDef = Struct.new(:name, :description, :parameters, :handler, :admin_only, :effect, :uses_audio, :resolve_target, :parallel_key, :evidence_arguments, keyword_init: true)
@@ -26,6 +28,8 @@ module Agent
         end
         available.map do |t|
           props    = build_properties(t.parameters)
+          routing = ToolRouting.schema(t)
+          props['routing'] = routing if routing
           required = t.parameters.reject { |_k, v| v.is_a?(Hash) && v[:optional] }.keys
           if api_type == 'anthropic'
             { name: t.name, description: t.description,
@@ -50,7 +54,7 @@ module Agent
       # per-turn at runtime, after Settings is loaded, so lambdas that read
       # config (e.g. the generate_image `model` enum from ImageGen::Catalog)
       # are safe here even though they aren't at tool-require time.
-      INTERNAL_PARAM_KEYS = %i[separate_consent optional enum_source desc_suffix_source].freeze
+      INTERNAL_PARAM_KEYS = %i[optional enum_source desc_suffix_source].freeze
 
       def build_properties(parameters)
         parameters.each_with_object({}) do |(name, spec), out|

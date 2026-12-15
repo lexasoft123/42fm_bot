@@ -111,7 +111,6 @@ class ViFakeGptMaster
   end
 
   def call
-    return { allow: true, source: nil, omit_flags: [], prerequisite: 'none' }.to_json if @system_prompt == Agent::ToolAuthorization::PROMPT
 
     @@calls << { messages: @messages.map(&:dup), setting: @setting, method: :call }
     @@responses.shift
