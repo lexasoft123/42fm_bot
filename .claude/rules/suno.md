@@ -3,6 +3,8 @@ paths:
   - "lib/suno_client.rb"
   - "lib/suno_arrangement.rb"
   - "lib/suno_voice.rb"
+  - "lib/suno_stress.rb"
+  - "config/ruaccent/**"
   - "lib/suno_midi.rb"
   - "lib/task_handlers/suno_handler.rb"
   - "lib/task_handlers/suno_cover_art_handler.rb"
@@ -21,6 +23,9 @@ paths:
 ---
 
 # Suno gotchas
+
+- Check generated Russian stress marks against the read-only RUAccent index before saving lyrics. Leave homographs to the composer and preserve verbatim lyrics and locked choruses. Never lock a router-authored chorus into a revision. Require a literal match in the request or original lyrics. A local performance cue can occur between the chorus header and its sung text.
+- A named technique may be sung without being performed. Prefer one short local cue per phrase and concrete changes in accompaniment. Ritenuto calls for an immediate slower pulse. Ritardando calls for a gradual slowdown. Verify the recording separately.
 
 - Structured sheet music, pasted lyrics and appreciative replies can be context for discussion. Wait for a user request before starting a new composition, cover or Add Vocals. In genre revisions, distinguish the desired genre from a description of the current render.
 

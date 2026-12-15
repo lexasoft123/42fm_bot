@@ -7,6 +7,7 @@ require_relative 'suno_delivery'
 require_relative 'task_delivery_errors'
 require_relative '../media_download'
 require_relative '../suno_client'
+require_relative '../suno_stress'
 require_relative '../telegram_file'
 
 class SunoTaskHandler
@@ -21,6 +22,16 @@ class SunoTaskHandler
   MAX_LYRICS_LENGTH = 5_000
   MIN_SONG_LINES = 12
   class ComposerRefused < StandardError; end
+
+  RUSSIAN_DICTION = <<~TEXT
+    Для русского вокала восстанавливай ё. Ударения определяй по словарной норме для значения и
+    грамматической формы слова в этой строке. Проверяй профессиональные термины и омографы
+    по контексту. У производных слов не переноси ударение с корня автоматически.
+    Если запрошена разметка ударений, сначала определи ударный слог каждого многосложного слова.
+    Поставь U+0301 сразу после ударной гласной, кроме ё. Проверь каждую строку ещё раз по слогам.
+    Не сдвигай ударения ради рифмы. При правке только произношения и исполнения сохрани каждое
+    слово в исходном порядке. Менять можно только ударения, ремарки и разбивку на строки.
+  TEXT
 
   # Tasks whose source is a user-supplied upload (not composed from scratch).
   UPLOAD_TASK_TYPES = %w[suno_cover_audio suno_add_vocals].freeze
@@ -96,11 +107,13 @@ class SunoTaskHandler
         задан в заявке или стиле, пой на нём. Используй короткие певучие строки и
         маркеры [Verse], [Chorus]. Описания музыки и указания пользователю не являются
         словами песни. Верни только готовые слова внутри <lyrics>...</lyrics>.
+        #{RUSSIAN_DICTION}
         Заявка (JSON): #{JSON.generate(brief)}
       PROMPT
       response = song_composer_response(prompt, chat_id: task.chat_id, user_uid: params['user_uid'], purpose: 'suno_vocals')
       lyrics = response.to_s.strip[/\A<lyrics>(.+)<\/lyrics>\z/m, 1]&.strip
       raise 'Vocal composer returned no lyrics' if lyrics.blank? || lyrics == theme.strip
+      lyrics = SunoStress.correct(lyrics)
     end
     raise 'Vocal lyrics exceed Suno length limit' if lyrics.length > MAX_LYRICS_LENGTH
     return if params['lyrics'] == lyrics
@@ -292,7 +305,7 @@ class SunoTaskHandler
     end
     tags = literal || constrain_style(tags, p, instrumental: instrumental)
     raise 'Song lyrics exceed Suno length limit' if lyrics.to_s.length > MAX_LYRICS_LENGTH
-    if !instrumental && p['chorus'].present? && !includes_chorus?(lyrics, p['chorus'])
+    if !instrumental && p['chorus'].present? && choruses(lyrics).none? { |body| body.include?(p['chorus']) }
       raise 'Song lyrics omitted requested chorus'
     end
 
@@ -645,11 +658,21 @@ class SunoTaskHandler
     PROMPT
     return prompt + "Опиши только звучание. Используй готовые слова как контекст, не редактируй и не повторяй их.\n" if style_only
 
-    prompt + <<~PROMPT
+    prompt + RUSSIAN_DICTION + <<~PROMPT
       При смене метра или голоса указывай их в заголовке соответствующей секции, например
       [Chorus: female mezzo-soprano, 7/8 (3+2+2)]. Не вставляй исключения в текст или ремарки.
       Если дан chorus, помести его целиком дословно в припев. Если даны prior_lyrics и revision_feedback, меняй
       только то, о чём просит пользователь, и оставь остальные строки без изменений.
+      Если просят исполнить конкретные приёмы, дай каждому отдельную музыкальную фразу.
+      Перед ней поставь короткую английскую ремарку в квадратных скобках с одним слышимым действием.
+      Если в строке перечислено несколько приёмов, раздели её по смыслу на короткие строки с ремаркой
+      у каждого приёма. Не переставляй слова ради контраста. Не дроби фиксированный припев.
+      В tags задай характер контраста, без списка терминов.
+      Передавай штрихи через длину нот, паузы и силу атаки. Для постепенных изменений громкости
+      на протяжении нескольких строк вводи или убирай инструменты по одному. Задай слышимо разные
+      начальную и конечную фактуры. Выдели остановки концом строки и отдельной паузой [Break].
+      Различай внезапную смену темпа и постепенное изменение. Дай новому темпу несколько тактов.
+      Для каждого заданного размера укажи рисунок акцентов в сопровождении и отведи целую секцию.
     PROMPT
   end
 
@@ -671,9 +694,17 @@ class SunoTaskHandler
                           limit: MAX_STYLE_LENGTH, gender: brief.dig('controls', 'vocal_gender'), artist: brief['artist'])
   end
 
-  def includes_chorus?(lyrics, chorus)
-    lyrics.to_s.scan(/^\[[^\]\n]*(?:chorus|hook)[^\]\n]*\][ \t]*\r?\n([^\[]*)/i).any? do |(section)|
-      section.include?(chorus)
+  # Local cues such as [Hold final vowel] modify a line inside a section.
+  SECTION_HEADER = /^[ \t]*\[[ \t]*(?:(?:final|last|instrumental)[ \t]+)?
+                    (?:intro|verse|(?:pre[- ]?|post[- ]?)?chorus|hook|bridge|outro|break|instrumental|solo|
+                       interlude|build|drop|spoken[ ]word|куплет|припев|бридж|интро|аутро)\b[^\]\n]*\]/ix
+
+  def choruses(lyrics)
+    lyrics.split(/(?=#{SECTION_HEADER})/).filter_map do |section|
+      next unless section.match?(/\A[ \t]*\[[ \t]*(?:(?:final|last)[ \t]+)?(?:chorus|hook|припев)\b/i)
+
+      body = section.sub(SECTION_HEADER, '')
+      body if vocal_lines(body).any?
     end
   end
 
@@ -684,14 +715,8 @@ class SunoTaskHandler
     end
   end
 
-  def chorus_count(lyrics)
-    lyrics.split(/^(?=[ \t]*\[)/).count do |section|
-      section.match?(/\A[ \t]*\[[ \t]*(?:final[ \t]+)?(?:chorus|hook|припев)\b/i) && vocal_lines(section).any?
-    end
-  end
-
   def validate_revision!(brief, original, lyrics, words)
-    if brief['short_form'] != true && chorus_count(lyrics) < chorus_count(brief['prior_lyrics'])
+    if brief['short_form'] != true && choruses(lyrics).size < choruses(brief['prior_lyrics']).size
       raise 'Song revision dropped a chorus'
     end
     return if brief['revision_language_change'] == true
@@ -778,6 +803,7 @@ class SunoTaskHandler
     raise 'Song composer nested a title in lyrics' if lyrics.match?(%r{</?title\b}i)
     raise "GPT compose produced empty lyrics" if lyrics.empty?
     raise "GPT compose produced empty tags"   if tags.empty?
+    lyrics = SunoStress.correct(lyrics, chorus: p['chorus'])
     lines = vocal_lines(lyrics)
     if lines.size < minimum
       raise "Song composer returned only #{lines.size} vocal lines (minimum #{minimum})"

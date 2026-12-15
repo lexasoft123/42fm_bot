@@ -939,6 +939,43 @@ class SunoHandlerChainTest < BotTest
     assert_equal [FULL_SONG, 'V6_1', true], submissions.first.values_at(:lyrics, :model, :max_mode)
   end
 
+  def test_accented_revision_preserves_exact_chorus_and_local_performance_cues
+    chorus = "Ма́лая окта́ва\nКа́талог"
+    original = "[Verse]\nБасовый ключ\n[Chorus]\n#{chorus}"
+    task = make_song_task(with_cover_art: false, external_id: nil, title: nil, forum_thread_id: 7)
+    task.update!(params: task.params_hash.merge(
+      'request' => 'Расставь ударения. Примени все приёмы.', 'prior_lyrics' => original,
+      'revision_feedback' => 'Фермата и ритенуто', 'chorus' => chorus, 'model' => 'V6_1', 'prompt_context' => '[]',
+      'music_requirements' => 'fermata, ritenuto'
+    ).to_json)
+    expected = original.sub('Басовый', 'Басо́вый').sub('[Chorus]', "[Chorus]\n[Hold final vowel]")
+    composer = lambda do |prompt, **|
+      assert_includes prompt, 'U+0301'
+      assert_includes prompt, 'в исходном порядке'
+      assert_includes prompt, 'одним слышимым действием'
+      assert_includes prompt, 'fermata, ritenuto'
+      { lyrics: expected.sub('Басо́вый', 'Ба́совый'), tags: 'folk', title: 'На струне' }.to_json
+    end
+    payloads = []
+    client = Object.new
+    client.define_singleton_method(:submit) { |**args| payloads << args; 'accepted' }
+    @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+      @handler.stub(:song_composer_response, composer) do
+        SunoClient.stub(:new, client) { assert_equal :pending, @handler.call(BackgroundTask.find(task.id), silent_api) }
+      end
+    end
+    assert_equal expected, BackgroundTask.find(task.id).params_hash['lyrics']
+    assert_equal [expected], payloads.map { |body| body[:lyrics] }
+    assert_empty @handler.send(:choruses, "[Chorus]\n[Hold final vowel]\n[Verse]\n#{chorus}")
+  end
+
+  def test_dictionary_only_repairs_unambiguous_marked_words
+    phrase = "[Зво́нит]\n(ба́совый) ЗВО́НИШЬ, за́мок, замо́к, узнаю́, го́лоса, трава, огонёк."
+    assert_equal phrase.sub('ЗВО́НИШЬ', 'ЗВОНИ́ШЬ'), SunoStress.correct(phrase)
+    assert_equal 'Место знако́мо', SunoStress.correct('Место знакомо́')
+    assert_equal 'Его́ она́ пою́', SunoStress.correct('Е́го о́на по́ю')
+  end
+
   def test_incomplete_revision_retries_from_original_before_suno
     task = make_song_task(with_cover_art: false, external_id: nil, title: nil, forum_thread_id: 7)
     original = ("[Verse]\n" + "Половинка с точкой\n" * 8 + "[Chorus]\n" + "Считаем доли\n" * 4) * 3

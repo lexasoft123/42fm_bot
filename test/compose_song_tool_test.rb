@@ -477,11 +477,12 @@ class ComposeSongToolTest < BotTest
     Message.create!(chat_id: CHAT, role: 'bot', body: '[Verse] Original', message_id: 11,
       reply_to_message_id: 10, message_thread_id: 41)
 
-    call_tool({ 'revision_feedback' => 'Исправь рифму', 'lyrics' => 'Unrequested rewrite' },
+    call_tool({ 'revision_feedback' => 'Исправь рифму', 'lyrics' => 'Unrequested rewrite', 'chorus' => 'Originál' },
       forum_thread_id: 41, context: { reply_to_message_id: 11 })
     assert_equal '[Verse] Original', last_song_params['prior_lyrics']
     assert_equal 'Исправь рифму', last_song_params['revision_feedback']
     assert_nil last_song_params['lyrics']
+    assert_nil last_song_params['chorus']
 
     result = call_tool({ 'revision_feedback' => 'Исправь рифму', 'revision_source_message_id' => 11 },
       forum_thread_id: 42)
@@ -490,6 +491,11 @@ class ComposeSongToolTest < BotTest
     call_tool({ 'revision_feedback' => 'Сократи и переведи', 'short_form' => true, 'revision_language_change' => true },
       forum_thread_id: 41, context: { reply_to_message_id: 11 })
     assert_equal [true, true], last_song_params.values_at('short_form', 'revision_language_change')
+    ['Original', 'New line'].each do |chorus|
+      call_tool({ 'revision_feedback' => 'Поменяй припев', 'chorus' => chorus },
+        forum_thread_id: 41, context: { reply_to_message_id: 11, request_text: 'Поменяй припев на «New line»' })
+      assert_equal chorus, last_song_params['chorus']
+    end
   end
   def test_general_topic_can_only_reuse_lyrics_and_context_from_general
     ctx = { chat_id: CHAT, forum_chat: true, forum_thread_id: nil }
