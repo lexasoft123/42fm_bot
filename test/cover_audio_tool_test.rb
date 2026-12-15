@@ -66,6 +66,24 @@ class CoverAudioToolTest < BotTest
     @tool.handler.call(args, ctx)
   end
 
+  def test_requested_voice_on_upload_tools_and_retries
+    %w[add_vocals cover_audio].each do |name|
+      tool = Agent::ToolRegistry.find(name)
+      assert tool.parameters['vocal_gender'][:optional]
+      ctx = { chat_id: CHAT, user: @user, request_text: 'Сделай с женским хриплым вокалом' }
+      args = { 'upload_url' => 'https://example.com/song.mp3', 'style' => 'blues' }
+      task = BackgroundTask.find(tool.handler.call(args, ctx).task_id)
+      assert_equal 'f', task.params_hash['vocal_gender']
+      task.update!(status: 'failed')
+      retry_args = { 'retry_of_task_id' => task.id }
+      retry_task = BackgroundTask.find(tool.handler.call(retry_args, ctx.merge(request_text: 'Повтори')).task_id)
+      assert_equal 'f', retry_task.params_hash['vocal_gender']
+      retry_task.update!(status: 'failed')
+      changed = tool.handler.call(retry_args, ctx.merge(request_text: 'Try again with a male singer'))
+      assert_equal 'm', BackgroundTask.find(changed.task_id).params_hash['vocal_gender']
+    end
+  end
+
   def test_cover_and_add_vocals_persist_forum_thread
     call_tool({ 'style' => 'jazz', 'title' => 'Cover' }, forum_thread_id: 44)
     assert_equal 44, BackgroundTask.where(task_type: 'suno_cover_audio').last.params_hash['forum_thread_id']

@@ -2,6 +2,7 @@
 paths:
   - "lib/suno_client.rb"
   - "lib/suno_arrangement.rb"
+  - "lib/suno_voice.rb"
   - "lib/suno_midi.rb"
   - "lib/task_handlers/suno_handler.rb"
   - "lib/task_handlers/suno_cover_art_handler.rb"
@@ -42,6 +43,7 @@ Trap knowledge for Suno song generation, add-vocals, cover-audio, cover-art, and
 - Full vocal songs need at least 12 sung lines before checkpoint or submission. Keep fast punk songs complete with all chorus repeats written out. Route short drafts through the existing prompt retry budget. Preserve explicit `short_form` requests, sparse vocals, verbatim lyrics, instrumentals and revisions of prior lyrics.
 - Reserve `compose_song.title` for an explicit name. For unnamed tracks the existing call returns strict JSON with `tags` and `title`. Request `lyrics` only when writing or revising them. Style prompts must omit instructions for composing verses, including when given the complete lyrics as context. Keep it out of the lyrics and tags, save it before submit and reuse it for both Telegram tracks even if the provider returns different names. Do not mix up the Suno MIDI restriction on sending titles with the Telegram audio title.
 - A composer can omit the artist correctly and still have the literal musical requirements reintroduce the name. Strip the reference artist and API assignments from both sources before merging tags. Retain the descriptive techniques and structured controls.
+- A router can describe a single voice in prose and omit `vocal_gender`. Use SunoVoice before queuing all three vocal tools. Recover explicit preferences from the request and keep lyrics, quoted titles and exclusions out of the decision. Test the final Suno payload as well as the saved job.
 - Resolve musical requirements before selecting the model or controls. A key can be present only in the user request and missing from the tool arguments. Never infer it from generated titles or topics. Keep explicit music requirements literal. Deduplicate only generated additions. Preserve case, punctuation, and repeated chords. Regular V6_1 takes priority for constrained compositions unless the user selects another model. Preserve zero-valued custom controls on retries.
 - MIDI uses non-custom Generate only. Keep the score in task params and upload it before the paid submit checkpoint. Never send custom-only controls, title, negativeTags or Max Mode with midiUrls. A rejected score must not trigger an automatic resubmission. Never promise exact score reproduction.
 - The generated-song brief preserves full supplied lyrics, an exact chorus fragment, musical requirements, and revision feedback separately. Instrumentals use a style-only brief, set `instrumental: true`, omit lyrics at submission, and skip lyric delivery. Reuse prepared lyrics and style on retries. A rate-limited compose request asks the user to repeat the full brief. A composer refusal ends the task with a fixed notice and creates no retry event.

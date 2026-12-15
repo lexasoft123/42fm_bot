@@ -93,7 +93,7 @@ Agent::ToolRegistry.register(
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Отдельный припев передавай через chorus.' },
     'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
     'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Только фактические требования пользователя, кратко на английском. Даже одну тональность вынеси из темы в music_requirements («в си миноре» → «B minor»). Пропусти при запросе только жанра. Не придумывай голос, темп, жанр или структуру. Перепиши все аккорды дословно, включая последний повтор тоники, в исходном регистре и с точными длительностями. Без расчётов и объяснений. Такты через |. Имена исполнителей укажи только в artist, здесь опиши звук и технику исполнения. Исключения только в negative_tags.' },
-    'vocal_gender' => { type: 'string', optional: true, enum: %w[m f], description: 'Только если сам пользователь попросил мужской или женский голос. Не выбирай по жанру. Для дуэта или смены голосов опиши партии в music_requirements и пропусти это поле.' },
+    'vocal_gender' => SUNO_VOCAL_GENDER_PARAM,
     'style_weight' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Вес стиля, до 2 знаков. Только по прямому указанию.' },
     'weirdness_constraint' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Экспериментальность, до 2 знаков. Только по прямому указанию.' },
     'variety' => { type: 'integer', optional: true, minimum: 0, maximum: 4, description: 'Разнообразие от 0 до 4, только по прямому указанию.' },
@@ -123,7 +123,8 @@ Agent::ToolRegistry.register(
       args = args.except('midi_bars', 'midi_bpm')
     end
     requirements = SunoArrangement.requirements(args, request, ctx[:original_request_text])
-    args = args.merge('music_requirements' => requirements)
+    gender = SunoVoice.resolve(args, ctx, request: request, instrumental: instrumental)
+    args = args.merge('music_requirements' => requirements, 'vocal_gender' => gender)
     max_mode = args['max_mode'] == true
     requested = args['model'].to_s.strip.presence
     if !requested && (requirements.present? || args['midi_bars'])

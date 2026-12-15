@@ -82,6 +82,58 @@ class ComposeSongToolTest < BotTest
     assert_nil last_song_params['model']
   end
 
+  def test_explicit_voice_survives_missing_or_wrong_tool_field
+    # The router put the voice in the style alone for the reported blues request.
+    args = { 'music_requirements' => 'E7, deep raspy male vocals', 'negative_tags' => 'female vocals' }
+    call_tool(args, context: { request_text: 'Напиши блюз, чтоб пел глубокий мужской хриплый голос, всё в E' })
+    assert_equal 'm', last_song_params.dig('controls', 'vocal_gender')
+    assert_equal 0, last_song_params.dig('controls', 'variety')
+    assert_equal args['music_requirements'], last_song_params['music_requirements']
+
+    { 'Спой низким женским голосом' => 'f', 'Пусть поёт мужчина' => 'm',
+      'Вокал — женский' => 'f', 'Пусть поет девушка' => 'f',
+      'Use a gritty male lead vocal' => 'm', 'Sung by a woman' => 'f',
+      'No female vocals, use male vocals' => 'm', 'женский вокал, без мужского голоса' => 'f'
+    }.each do |request, expected|
+      call_tool({ 'vocal_gender' => expected == 'm' ? 'f' : 'm' }, context: { request_text: request })
+      assert_equal expected, last_song_params.dig('controls', 'vocal_gender'), request
+    end
+  end
+
+  def test_excluded_duets_and_tenor_sax_do_not_cancel_the_requested_voice
+    ['женский вокал без дуэта', 'female vocals, no duet', 'женский вокал с тенор-саксофоном'].each do |request|
+      call_tool({ 'music_requirements' => 'female vocals, tenor saxophone' }, context: { request_text: request })
+      assert_equal 'f', last_song_params.dig('controls', 'vocal_gender'), request
+    end
+  end
+
+  def test_voice_changes_in_followups_and_revisions
+    call_tool({ 'vocal_gender' => 'm' }, context: { request_text: 'Спой мужским голосом',
+      original_request_text: 'А теперь женским вокалом' })
+    assert_equal 'f', last_song_params.dig('controls', 'vocal_gender')
+    call_tool({}, context: { original_request_text: 'запускай',
+      song_revision: { request: 'Сделай быстрее с мужским вокалом', lyrics: 'same lyrics' } })
+    assert_equal 'm', last_song_params.dig('controls', 'vocal_gender')
+  end
+
+  def test_no_voice_guess_from_content_or_exclusions
+    args = { 'theme' => 'female singer', 'music_requirements' => 'metal, male vocals',
+             'lyrics' => 'I heard a female voice', 'negative_tags' => 'male vocals' }
+    ['Спой «Мужской голос»', 'Sing I heard a female voice', 'Блюз про мужчину',
+     'Без женского вокала', 'No male vocals', 'Спой про певицу', 'Напиши песню про то, как поёт мужчина'].each do |request|
+      call_tool(args, context: { request_text: request })
+      assert_nil last_song_params.dig('controls', 'vocal_gender'), request
+    end
+    ['Male vocals in verses and female in the chorus', 'Спой с женским вокалом и мужским припевом',
+     'дуэт, мужской вокал в куплете', 'male and female voices', 'мужской и женский вокал',
+     'male vocals in verse, female vocals in chorus', 'Без мужского голоса'].each do |request|
+      call_tool({ 'vocal_gender' => 'm' }, context: { request_text: request })
+      assert_nil last_song_params.dig('controls', 'vocal_gender'), request
+    end
+    call_tool({ 'instrumental' => true }, context: { request_text: 'Инструментал к песне с женским вокалом' })
+    assert_nil last_song_params.dig('controls', 'vocal_gender')
+  end
+
   def test_key_omitted_from_tool_arguments_controls_the_entire_instrumental_brief
     request = 'Сочини весёлый инструментальный прогрессив-сёрф-рок в си миноре'
     args = { 'genre' => 'прогрессив-сёрф-рок', 'instrumental' => true, 'theme' => 'Сёрф-рок в си миноре' }

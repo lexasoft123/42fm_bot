@@ -10,7 +10,7 @@ Agent::ToolRegistry.register(
     'lyrics'        => { type: 'string', description: 'ЛИТЕРАЛЬНЫЕ стихи, которые Suno будет петь дословно (custom mode). Указывай когда: (а) пользователь дал явный текст песни в этом сообщении, ИЛИ (б) хочешь изменить часть слов ранее сгенерированной ботом песни — тогда СКОПИРУЙ исходный текст с правками. Если пользователь просит ТОЛЬКО изменить музыку/стиль ранее сгенерированной песни и отвечает реплаем на её аудио — оставь `lyrics` пустым: хендлер сам подтянет оригинальный текст из исходной задачи. НИКОГДА не пихай сюда описание стиля/жанра — это будет спето как лирика. Если ничего из этого нет (новый трек постороннего источника) — оставь пустым и заполни `topic`. ' + SUNO_LANGUAGE_RULE_RU },
     'topic'         => { type: 'string', description: 'Короткая тема/идея (≤500 символов) для авто-генерации НОВОГО текста песни. Используй когда пользователь сказал "сделай кавер про X" или попросил кавер постороннего трека без явных стихов и без видимого исходного текста. Примеры: "про любовь и фронт", "про усталого программиста", "about a tired developer", "love and friday night". НИКОГДА не описывай здесь стиль/жанр/инструменты (это идёт в `style`). Если оставлен пустым и `lyrics` тоже пуст — будет использован `title`. ' + SUNO_LANGUAGE_RULE_RU },
     'upload_url'    => { type: 'string', description: 'Опциональный URL аудио, если пользователь дал ссылку. Если пустой — берётся URL прикреплённого файла.' },
-    'vocal_gender'  => { type: 'string', description: 'Опционально: "m" или "f". Игнорируется если instrumental=true.' },
+    'vocal_gender' => SUNO_VOCAL_GENDER_PARAM,
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
     'instrumental'  => { type: 'boolean', description: 'true если нужен инструментальный кавер в НОВОМ стиле (без вокала), e.g. "сделай инструментальную джаз-версию", или исходный трек инструментальный и пользователь не просит добавить вокал. По умолчанию false (с вокалом). При instrumental=true `lyrics`/`topic` игнорируются. Если нужен минус/караоке САМОЙ записи (оригинальная музыка без голоса) — это не сюда, а separate_vocals.' },
     'with_cover_art' => { type: 'boolean', description: 'true если пользователь хочет ещё и обложку. См. compose_song.' },
@@ -104,6 +104,7 @@ Agent::ToolRegistry.register(
       end
     end
 
+    instrumental = args['instrumental'] == true || rp['instrumental'] == true
     PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
     task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'suno_cover_audio',
@@ -117,9 +118,9 @@ Agent::ToolRegistry.register(
         title:            arg.call('title').strip.empty? ? 'Кавер от 42FM' : arg.call('title'),
         lyrics:           resolved_lyrics,
         topic:            arg.call('topic'),
-        vocal_gender:     args['vocal_gender'].to_s.strip.empty? ? rp['vocal_gender'] : args['vocal_gender'],
+        vocal_gender:     SunoVoice.resolve(args, ctx, inherited: rp['vocal_gender'], instrumental: instrumental),
         negative_tags:    arg.call('negative_tags'),
-        instrumental:     args['instrumental'] == true || rp['instrumental'] == true,
+        instrumental:     instrumental,
         with_cover_art:   args['with_cover_art'] == true,
         model:            model, # validated; a retry keeps the failed task's model unless overridden
         max_mode:         max_mode,

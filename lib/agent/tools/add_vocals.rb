@@ -11,7 +11,7 @@ Agent::ToolRegistry.register(
     'style'         => { type: 'string', description: 'Стиль вокала и общий характер на английском, через запятую. Без имён артистов — Suno их блокирует. Пример: "melancholic male vocals, indie rock, brooding, soft delivery"' },
     'title'         => { type: 'string', description: 'Название будущего трека (для caption и filename).' },
     'upload_url'    => { type: 'string', description: 'Опциональный URL аудио, если пользователь дал ссылку (а не прикрепил файл). Если оставить пустым — берётся URL прикреплённого файла.' },
-    'vocal_gender'  => { type: 'string', description: 'Опционально: "m" или "f" — пол вокалиста.' },
+    'vocal_gender' => SUNO_VOCAL_GENDER_PARAM,
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
     'with_cover_art' => { type: 'boolean', description: 'true если пользователь хочет ещё и обложку. См. compose_song.' },
     'model'         => SUNO_MODEL_PARAM,
@@ -102,7 +102,7 @@ Agent::ToolRegistry.register(
         request:          request,
         style:            arg.call('style'),
         title:            arg.call('title').strip.empty? ? 'Песня от 42FM' : arg.call('title'),
-        vocal_gender:     args['vocal_gender'].to_s.strip.empty? ? rp['vocal_gender'] : args['vocal_gender'],
+        vocal_gender:     SunoVoice.resolve(args, ctx, inherited: rp['vocal_gender']),
         negative_tags:    arg.call('negative_tags'),
         with_cover_art:   args['with_cover_art'] == true,
         model:            model, # validated; a retry keeps the failed task's model unless overridden

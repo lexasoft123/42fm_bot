@@ -97,11 +97,6 @@ module SunoArrangement
       raise ArgumentError, 'vocal_gender: m или f.'
     end
     requirements = args['music_requirements'].to_s
-    if requirements.match?(/\b(?:duet|alternating voices)\b|дуэт/i) ||
-       (requirements.match?(/\b(?:male|baritone|tenor)\b|мужск|баритон|тенор/i) &&
-        requirements.match?(/\b(?:female|soprano|contralto)\b|женск|сопрано|контральто/i))
-      controls.delete('vocal_gender')
-    end
     controls = PRESET.merge(controls) unless requirements.strip.empty?
     controls.empty? ? {} : { 'controls' => controls }
   end

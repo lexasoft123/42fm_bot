@@ -13,6 +13,12 @@
 # same rule but in the YAML world — kept word-for-word in sync with this
 # constant by test/suno_language_policy_test.rb regression greps.
 require_relative '../../suno_client' # SunoToolModel / SUNO_MODEL_PARAM below
+require_relative '../../suno_voice'
+
+SUNO_VOCAL_GENDER_PARAM = {
+  type: 'string', optional: true, enum: %w[m f],
+  description: 'Если пользователь явно задал один голос, обязательно передай m для мужского или f для женского, даже если голос уже описан в стиле. Не угадывай по жанру. Для инструментала, дуэта и смены голосов пропусти поле.'
+}.freeze
 
 SUNO_LANGUAGE_RULE_RU = <<~RULE.freeze
   ЯЗЫК ТЕКСТА — по жанру, а не по языку запроса: русско-говорящие жанры (частушка, шансон, бардовская, советский рок/панк/эстрада) → русский; остальные (rock, metal, pop, surf rock, blues, jazz, hip-hop, country, electronic, punk, folk и т.д.) → английский по умолчанию, даже если запрос пользователя на русском. Section markers ([Verse], [Chorus] и т.д.) и parenthetical stage directions внутри блоков ВСЕГДА на английском (Suno натренирован на английском словаре стилей). Если пользователь явно требует другой язык ("сделай рэп НА РУССКОМ") — слушайся override'а.
