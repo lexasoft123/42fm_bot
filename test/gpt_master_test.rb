@@ -633,6 +633,17 @@ class GptMasterTextOutcomeTest < BotTest
 end
 
 class GptMasterBodyBuildingTest < BotTest
+  def test_strict_schema_is_opt_in_and_specific_to_openai
+    schema = { name: 'suno_tags', strict: true, schema: { type: 'object' } }
+    body = GptMaster.new([], setting: 'openai_reasoning', json_schema: schema).send(:build_body)
+    assert_equal({ type: 'json_schema', json_schema: schema }, body[:response_format])
+    assert_equal 'low', body[:reasoning_effort]
+    refute GptMaster.new([], setting: 'openai_reasoning').send(:build_body).key?(:response_format)
+    %w[deepseek_override main].each do |setting|
+      refute GptMaster.new([], setting: setting, json_schema: schema).send(:build_body).key?(:response_format)
+    end
+  end
+
   def test_agent_web_tool_proposals_are_excluded_from_payload_dumps
     gpt = GptMaster.new([], setting: 'openai', purpose: 'agent')
     GPT_LOGGER.messages.clear

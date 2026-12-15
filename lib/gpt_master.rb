@@ -25,11 +25,14 @@ class GptMaster
   }.freeze
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true, record_usage: true, timeout: nil, debug_dump: true, extended_thinking: true)
+                 report_errors: true, record_usage: true, timeout: nil, debug_dump: true, extended_thinking: true,
+                 json_schema: nil)
     cfg      = self.class.resolve_setting(setting)
     @api_key  = cfg[:api_key]
     @api_url  = cfg[:api_url]
     @api_type = cfg[:api_type]
+    # Other chat-completions providers can reject OpenAI's strict schema option.
+    @json_schema = json_schema if cfg[:provider] == 'openai' && @api_type == 'openai'
     @model    = cfg[:model]
     @max_tokens      = cfg[:max_tokens]
     @max_completion_tokens = cfg[:max_completion_tokens]
@@ -386,6 +389,7 @@ class GptMaster
       elsif @max_tokens
         body[:max_tokens] = @max_tokens
       end
+      body[:response_format] = { type: 'json_schema', json_schema: @json_schema } if @json_schema
       body[:reasoning_effort] = @reasoning_effort if @reasoning_effort
       # DeepSeek V4-Pro accepts the same `thinking: {type: enabled}` shape we
       # use for Anthropic. Vanilla OpenAI chat-completions and Grok ignore

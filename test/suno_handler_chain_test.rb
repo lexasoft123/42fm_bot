@@ -791,12 +791,17 @@ class SunoHandlerChainTest < BotTest
         'request' => 'Сочини трек', 'prompt_context' => '[]', 'instrumental' => mode == :instrumental,
         'lyrics' => verbatim, 'genre' => 'рок', 'model' => 'V6_1').to_json)
       calls = []
-      composer = lambda do |prompt, purpose:, **|
+      composer = lambda do |prompt, purpose:, json_schema:, **|
         calls << purpose
-        assert_includes prompt, '<title>'
+        expected = mode == :vocal ? %w[lyrics tags title] : %w[tags title]
+        assert_equal true, json_schema[:strict]
+        assert_equal false, json_schema.dig(:schema, :additionalProperties)
+        assert_equal expected, json_schema.dig(:schema, :required)
+        assert_equal expected, json_schema.dig(:schema, :properties).keys
+        refute_includes prompt, '<title>'
+        refute_includes prompt, '[Chorus: female mezzo-soprano' unless mode == :vocal
         assert_includes prompt, verbatim.to_json if verbatim
-        lyrics = mode == :vocal ? "<lyrics>#{FULL_SONG}</lyrics>" : ''
-        "#{lyrics}<tags>rock, reverb</tags><title>#{name}</title>"
+        { lyrics: mode == :vocal ? FULL_SONG : nil, tags: 'rock, reverb', title: name }.compact.to_json
       end
       submits = []
       client = Object.new
@@ -822,10 +827,17 @@ class SunoHandlerChainTest < BotTest
   end
 
   def test_untitled_instrumental_never_submits_a_missing_or_malformed_name
-    ['','<title> </title>', '<title>A</title><title>B</title>', "<title>#{'x' * 81}</title>"].each do |bad|
+    invalid = [
+      '', '<tags>rock</tags><title>Old format</title>', '{"tags":"rock","title":"A","title":"B"}',
+      { tags: 'rock' }, { tags: 'rock', title: 'A', lyrics: 'unexpected verse' },
+      { tags: 'rock', title: 42 }, { tags: 'rock', title: ' ' }, { tags: 'rock', title: 'x' * 81 },
+      { tags: 'rock', title: '<title>A</title>' }, { tags: 'rock', title: "A\nB" },
+      { tags: "rock\n[Verse]", title: 'Real Name' }
+    ]
+    invalid.each do |bad|
       task = make_song_task(with_cover_art: false, external_id: nil, title: nil)
       task.update!(params: task.params_hash.merge('instrumental' => true).to_json)
-      @handler.stub(:song_composer_response, "<tags>rock</tags>#{bad}") do
+      @handler.stub(:song_composer_response, bad.is_a?(Hash) ? bad.to_json : bad) do
         SunoClient.stub(:new, -> { flunk 'Suno should not be called' }) do
           error = assert_raises(RuntimeError) { @handler.call(BackgroundTask.find(task.id), silent_api) }
           assert_match(/title/, error.message)
@@ -838,7 +850,7 @@ class SunoHandlerChainTest < BotTest
   def test_nested_title_cannot_leak_into_sung_lyrics
     task = make_song_task(with_cover_art: false, external_id: nil, title: nil, forum_thread_id: 7)
     task.update!(params: task.params_hash.merge('prompt_context' => '[]', 'genre' => 'рок').to_json)
-    response = "<lyrics>#{FULL_SONG}\n<title>Do not sing</title></lyrics><tags>rock</tags>"
+    response = { lyrics: "#{FULL_SONG}\n<title>Do not sing</title>", tags: 'rock', title: 'Real Name' }.to_json
     @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
       @handler.stub(:song_composer_response, response) do
         SunoClient.stub(:new, -> { flunk 'Suno should not be called' }) do
