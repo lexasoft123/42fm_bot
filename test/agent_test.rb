@@ -5941,6 +5941,60 @@ class RunnerTest < BotTest
     assert_equal 12, tctx[:forum_thread_id]
   end
 
+  def test_suno_authorization_timeout_stops_before_enqueue_and_prose_repair
+    require_relative '../lib/rate_limiter'
+    stub_settings!(auth: {}, suno: { 'model' => 'V6_1_WILD', 'models' => %w[V6_1_WILD V6_1] })
+    %w[suno cover_audio add_vocals].each { |file| load File.expand_path("../lib/agent/tools/#{file}.rb", __dir__) }
+    checks = []
+    FakeGptMaster.tool_decision = ->(proposal) { checks << proposal; raise Timeout::Error }
+    constructor = FakeGptMaster.method(:new)
+    thinking = []
+    capture = lambda do |*args, **opts|
+      thinking << opts.fetch(:extended_thinking, true) if opts[:system_prompt] == Agent::ToolAuthorization::PROMPT
+      constructor.call(*args, **opts)
+    end
+    requests = {
+      'compose_song' => 'Спой песню колхозный панк на 6.1 в Max Mode',
+      'cover_audio' => 'Сделай панк-кавер на 6.1 в Max Mode',
+      'add_vocals' => 'Добавь вокал на 6.1 в Max Mode'
+    }
+    FakeGptMaster.stub(:new, capture) do
+      requests.each do |name, text|
+        args = { 'title' => 'Панк', 'model' => 'V6_1', 'max_mode' => true }
+        FakeGptMaster.enqueue(anthropic_tool_call(name, args), anthropic_text('Песня не запустилась.'))
+        runner = build_runner(text: text, user: @user, message_id: 501)
+        assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.run
+        assert_equal 'authorization_timeout', runner.last_turn_metrics[:status]
+        assert_equal 1, runner.last_turn_metrics[:iterations]
+        assert_equal Agent::ToolAuthorization::TIMEOUT_REPLY, runner.send(:execute_tool, name, args.merge('title' => 'Панк 2'))
+      end
+    end
+    assert_equal requests.keys, checks.map { |proposal| proposal['name'] }
+    assert_equal [false, false, false], thinking
+    assert_empty BackgroundTask.where(chat_id: 100)
+  end
+
+  def test_suno_timeout_does_not_report_a_whole_batch_as_unstarted
+    require_relative '../lib/rate_limiter'
+    stub_settings!(auth: {}, suno: { 'model' => 'V6_1_WILD' })
+    load File.expand_path('../lib/agent/tools/suno.rb', __dir__)
+    checks = []
+    FakeGptMaster.tool_decision = lambda do |proposal|
+      checks << proposal.dig('arguments', 'title')
+      raise Timeout::Error if checks.length == 2
+
+      { allow: true, source: nil, omit_flags: [] }
+    end
+    calls = %w[Море Лес].map { |title| { name: 'compose_song', id: title, input: { 'title' => title } } }
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), nil)
+    runner = build_runner(text: 'Спой две песни про море и лес.', user: @user, message_id: 501)
+    reply = runner.run
+    assert_equal %w[Море Лес], checks
+    task = BackgroundTask.agent_media_for_message(100, 501).sole
+    assert_includes reply, "##{task.id}"
+    refute_includes reply, Agent::ToolAuthorization::TIMEOUT_REPLY
+  end
+
   def test_suno_max_mode_requires_independent_authorization
     require_relative '../lib/rate_limiter'
     stub_settings!(auth: { 'rate_limits' => {} }, suno: { 'model' => 'V6_1_WILD', 'models' => %w[V6_1_WILD V6_1] })

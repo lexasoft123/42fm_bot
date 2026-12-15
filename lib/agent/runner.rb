@@ -20,7 +20,11 @@ require_relative 'song_revision'
 module Agent
   class Runner
     OPTIONAL_REVIEW_SECONDS = 3
-    MEDIA_AUTHORIZATION_SECONDS = { 'generate_image' => 12, 'view_image' => 12, 'generate_video' => 20 }.freeze
+    SONG_GENERATION_TOOLS = %w[compose_song cover_audio add_vocals].freeze
+    MEDIA_AUTHORIZATION_SECONDS = {
+      'generate_image' => 12, 'view_image' => 12, 'generate_video' => 20,
+      **SONG_GENERATION_TOOLS.to_h { |name| [name, 20] }
+    }.freeze
     PUBLIC_TEXT_AUTHORIZATION_SECONDS = 12
     STATISTIC_SOURCE_SECONDS = 5
     STATISTIC_SOURCE_LIMIT = 3
@@ -708,6 +712,7 @@ module Agent
              (%w[text reference].include?(call[:input]['media_type']) ||
                (compound_photo_search_edit? && call[:input]['media_type'] == 'photo')))
         end
+        song_timeouts = 0
         (reads + others).each do |tc|
           if inline_recall_call?(tc)
             append_parallel_reads(messages, [tc])
@@ -716,6 +721,7 @@ module Agent
           generate_image_called = true if tc[:name] == 'generate_image'
           tool_t0  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           result   = execute_tool(tc[:name], tc[:input], same_batch: !reads.include?(tc))
+          song_timeouts += 1 if result == ToolAuthorization::TIMEOUT_REPLY && SONG_GENERATION_TOOLS.include?(tc[:name])
           sqlite_evidence << result.to_s[0, 4000] if tc[:name] == 'knowledge_search' && sqlite_evidence.size < 3
           tool_ms  = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - tool_t0) * 1000).round
           alog :info, "  #{tc[:name]} took=#{tool_ms}ms result_chars=#{result.length}"
@@ -741,6 +747,14 @@ module Agent
           return deterministic_action_fallback || image_denial if image_only_request?
           @image_failure_notice = image_denial
           break
+        end
+        # Count actual results. Two proposals for the same song tool can have
+        # different outcomes. A timeout alone has no job to verify in prose.
+        if song_timeouts.positive? && song_timeouts == tool_calls.length
+          receipt = deterministic_action_fallback
+          return ToolAuthorization::TIMEOUT_REPLY unless receipt
+
+          return "#{receipt}\nПроверка следующего запроса на музыку заняла слишком много времени. Этот запрос не запущен."
         end
         if tool_calls.all? { |call| @timed_out_tools.include?(call[:name]) } &&
            tool_calls.none? { |call| tool_offered?(tools, call[:name]) }
