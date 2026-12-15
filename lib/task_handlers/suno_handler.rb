@@ -1,3 +1,4 @@
+require 'cgi'
 require_relative '../agent/read_dependencies'
 require_relative '../hindsight_memory'
 require_relative 'agent_event_emitter'
@@ -194,7 +195,7 @@ class SunoTaskHandler
     Например для Rammstein: "industrial metal, Tanz-Metall, slow heavy doom-paced stomp, mid-tempo grinding rhythm, heavy distorted thick palm-muted downtuned riffs, prominent driving bass, thunderous hammering drums, cinematic orchestral synth pads, deep low clean baritone German vocals, operatic delivery, rolled R consonants, declamatory spoken-word verses, dramatic vibrato, glossy polished production"
     Например для Цоя: "russian post-punk, 80s Soviet new wave, melancholic deadpan baritone, monotone delivery, jangly clean guitar, minor key, steady simple drums, anthemic refrain, restrained sparse arrangement"
     Если даны текст/название песни — определи по ним подходящий стиль.
-    Когда используется автономно — верни ТОЛЬКО теги через запятую, без пояснений. Когда используется внутри combined-call (compose_lyrics_and_tags) — оборачивай содержимое в XML по инструкциям в формате ответа ниже. В любом случае: минимум 8 тегов, целься в 180-280 символов суммарно (для эмуляции конкретного артиста лучше ближе к верхней границе — Suno нужно больше distinctive descriptors, чтобы не скатиться к жанровому среднему). Без имён артистов!
+    Формат ответа указан в конце задания. Дай минимум 8 тегов, целься в 180-280 символов суммарно (для эмуляции конкретного артиста лучше ближе к верхней границе — Suno нужно больше distinctive descriptors, чтобы не скатиться к жанровому среднему). Без имён артистов!
 
     Жанр: %{genre}
     Исполнитель (для определения стиля, НЕ включать имя в теги): %{artist}
@@ -207,7 +208,7 @@ class SunoTaskHandler
 
     artist = p['artist'].to_s.strip
     genre  = p['genre'].to_s.strip
-    title  = (p['title'].presence || build_title(p)).slice(0, 80)
+    title  = p['title'].to_s.slice(0, 80)
     instrumental = p['instrumental'] == true
 
     begin
@@ -281,9 +282,9 @@ class SunoTaskHandler
     lyrics = p['lyrics'].presence unless instrumental
     tags = p['tags'].presence if usable_style?(p['tags'])
     if !instrumental && !lyrics
-      lyrics, tags = compose_lyrics_and_tags(p, task, genre: genre, artist: artist, title: title)
-    elsif !tags
-      tags = resolve_tags(genre, artist, title, brief: p, chat_id: task.chat_id, user_uid: p['user_uid'])
+      lyrics, tags, title = compose_lyrics_and_tags(p, task, genre: genre, artist: artist, title: title)
+    elsif !tags || title.blank?
+      tags, title = resolve_tags(genre, artist, title, brief: p, chat_id: task.chat_id, user_uid: p['user_uid'])
     end
     tags = constrain_style(tags, p, instrumental: instrumental)
     raise 'Song lyrics exceed Suno length limit' if lyrics.to_s.length > MAX_LYRICS_LENGTH
@@ -562,9 +563,29 @@ class SunoTaskHandler
     parts.join(' | ')
   end
 
-  def resolve_tags(genre, artist, title = '', brief: {}, chat_id: nil, user_uid: nil)
+  CREATIVE_TITLE = <<~PROMPT.freeze
+    Придумай одно самобытное, запоминающееся название трека, обычно 2–5 слов, до 80 символов.
+    Для песни выбери сильную фразу из припева или конкретную деталь истории на языке текста.
+    Для инструментала передай настроение через яркий образ, место или действие на языке запроса.
+    Учитывай явное пожелание о языке названия. Избегай клише, пересказа задания, жанра, лада,
+    тональности, темпа, имени исполнителя и названия модели. Без кавычек, подписей и пояснений.
+    Заверши ответ отдельным блоком <title>название</title> вне других блоков.
+  PROMPT
+
+  # Strip the final block before parsing lyrics. A title nested inside
+  # another block must never become part of the sung text or style.
+  def split_song_title(response)
+    content, _, block = response.to_s.rpartition('<title>')
+    title = block[%r{\A([^<>]*)</title>\s*\z}, 1].to_s.strip
+    unless content.rstrip.end_with?('</tags>') && !content.match?(%r{</?title\b}i) &&
+           title.length.between?(1, 80) && title.match?(/[[:alnum:]]/) && !title.match?(/[[:cntrl:]]/)
+      raise 'Song composer returned no usable title'
+    end
+    [content, title]
+  end
+
+  def resolve_tags(genre, artist, title, brief:, chat_id:, user_uid:)
     known = SunoClient.resolve_genre(genre)
-    return known if known && artist.empty? && title.empty? && brief.empty?
     prompt = (TAGS_PROMPT % {
       genre: genre.empty? ? 'рок' : genre,
       artist: artist.empty? ? 'не указан' : artist,
@@ -573,24 +594,35 @@ class SunoTaskHandler
     if brief['instrumental'] == true
       prompt += "\nЭто инструментальная пьеса. Опиши аранжировку и инструменты. Не указывай вокал или тексты.\n"
     end
+    if title.empty?
+      prompt += "\nВерни теги внутри <tags>...</tags>.\n#{CREATIVE_TITLE}"
+    else
+      prompt += "\nВерни ТОЛЬКО теги через запятую, без пояснений."
+    end
     response = song_composer_response(prompt, chat_id: chat_id, user_uid: user_uid, purpose: 'suno_tags')
+    if title.empty?
+      response, title = split_song_title(response)
+      response = response[%r{<tags>([^<>]*)</tags>}, 1]
+    end
     tags = response.to_s.strip.gsub(/^["']|["']$/, '')
-    return tags if usable_style?(tags)
-    return known || genre.presence || 'rock' if brief['request'].blank? || brief['music_requirements'].present?
-
-    raise 'Song composer returned unusable style with an explicit brief'
+    unless usable_style?(tags)
+      raise 'Song composer returned unusable style with an explicit brief' if brief['request'].present? && brief['music_requirements'].blank?
+      tags = known || genre.presence || 'rock'
+    end
+    [tags, title]
   end
 
   def song_brief_prompt(brief, include_lyrics: false)
     fields = brief.slice('request', 'topic', 'music_requirements', 'chorus', 'instrumental',
                          'prior_lyrics', 'revision_feedback', 'verified_request', 'verified_sources')
-    fields['controls'] = brief['controls'] if brief['controls']
+    fields['vocal_gender'] = brief.dig('controls', 'vocal_gender')
     fields['lyrics'] = brief['lyrics'] if include_lyrics && brief['lyrics'].present?
     <<~PROMPT
 
       Данные заявки (JSON): #{JSON.generate(fields.compact)}
       Запрос пользователя и точные музыкальные требования важнее жанровых шаблонов и примеров.
       Передай все явные музыкальные требования в теги аранжировки, сохраняя точные ноты, лад, тональность и числа.
+      Имена исполнителей передай только через описание звучания. Не включай в теги имена и параметры API.
       При смене метра или голоса указывай их в заголовке соответствующей секции, например
       [Chorus: female mezzo-soprano, 7/8 (3+2+2)]. Не вставляй исключения в текст или ремарки.
       Если дан chorus, помести его целиком дословно в припев. Если даны prior_lyrics и revision_feedback, меняй
@@ -615,7 +647,7 @@ class SunoTaskHandler
   def constrain_style(tags, brief, instrumental:)
     raise 'Song composer returned unusable style' unless usable_style?(tags)
     SunoArrangement.style(tags, brief['music_requirements'], instrumental: instrumental,
-                          limit: MAX_STYLE_LENGTH, gender: brief.dig('controls', 'vocal_gender'))
+                          limit: MAX_STYLE_LENGTH, gender: brief.dig('controls', 'vocal_gender'), artist: brief['artist'])
   end
 
   def includes_chorus?(lyrics, chorus)
@@ -678,7 +710,7 @@ class SunoTaskHandler
       #{tags_part}
 
       ## Формат ответа
-      Верни ДВА XML-блока, ничего больше:
+      Верни только указанные XML-блоки:
 
       <lyrics>
       [Intro]
@@ -693,11 +725,13 @@ class SunoTaskHandler
       ВАЖНО: когда формируешь <tags>, опирайся на ФАКТИЧЕСКОЕ настроение/темп/энергию написанного выше <lyrics> — не только на запрошенные жанр и артиста. Точные указания пользователя по темпу, размеру, голосам и гармонии приоритетны. Не добавляй противоречащие теги.
     PROMPT
 
+    prompt += CREATIVE_TITLE if title.empty?
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: composing lyrics+tags for '#{subject}' (#{genre}#{artist.empty? ? '' : ", artist: #{artist}"})"
 
     response = song_composer_response(prompt, chat_id: task.chat_id, user_uid: p['user_uid'], purpose: 'suno_compose')
     raise "GPT compose returned empty" if response.nil? || response.strip.empty? || response.strip == 'жпт не жпт'
 
+    response, title = split_song_title(response) if title.empty?
     # Take the last matching block if the model echoes the format example.
     lyrics_blocks = response.scan(%r{<lyrics>(.+?)</lyrics>}m)
     tags_blocks   = response.scan(%r{<tags>(.+?)</tags>}m)
@@ -706,6 +740,7 @@ class SunoTaskHandler
 
     lyrics = lyrics_blocks.last.first.strip
     tags   = tags_blocks.last.first.strip.gsub(/^["']|["']$/, '')
+    raise 'Song composer nested a title in lyrics' if lyrics.match?(%r{</?title\b}i)
     raise "GPT compose produced empty lyrics" if lyrics.empty?
     raise "GPT compose produced empty tags"   if tags.empty?
     if full_song?(p) && (lines = vocal_lines(lyrics)) < MIN_SONG_LINES
@@ -713,15 +748,7 @@ class SunoTaskHandler
     end
 
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: composed lyrics #{lyrics.length} chars, tags='#{tags}'"
-    [lyrics, tags]
-  end
-
-  def build_title(p)
-    parts = ['42FM']
-    parts << p['artist'] if p['artist'].to_s != ''
-    parts << p['topic'] if p['topic'].to_s != ''
-    parts << p['genre'] if parts.size == 1
-    parts.join(' - ').slice(0, 80)
+    [lyrics, tags, title]
   end
 
   def lyrics_prompt
@@ -742,15 +769,15 @@ class SunoTaskHandler
     artist = params['artist'].to_s.strip
     performer = artist.empty? ? '42FM Bot' : artist
 
-    caption = "🎵 *#{title}*"
-    caption += "\n🎸 #{params['genre']}" if params['genre']
-    caption += " (#{artist})" if artist != ''
+    caption = "🎵 <b>#{CGI.escapeHTML(title)}</b>"
+    caption += "\n🎸 #{CGI.escapeHTML(params['genre'].to_s)}" if params['genre']
+    caption += " (#{CGI.escapeHTML(artist)})" if artist != ''
 
     temp_files = []
     media = []
 
     clips.each_with_index do |clip, i|
-      clip_title = clip['title'] || title
+      clip_title = task.task_type == 'suno_generate' ? title : (clip['title'].presence || title)
       filename = build_filename(performer, clip_title, i + 1, clips.size)
       tmp = download_to_tempfile(clip['audio_url'], filename, chat_id: chat_id)
       next unless tmp
@@ -760,7 +787,7 @@ class SunoTaskHandler
       entry = { type: 'audio', media: "attach://#{attach_key}",
                 title: clip_title, performer: performer }
       entry[:caption] = caption if i == 0
-      entry[:parse_mode] = 'Markdown' if i == 0
+      entry[:parse_mode] = 'HTML' if i == 0
       media << entry
     end
 

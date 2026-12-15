@@ -87,12 +87,12 @@ end
 Agent::ToolRegistry.register(
   name: 'compose_song', effect: :paid,
   evidence_arguments: %w[theme lyrics chorus music_requirements revision_feedback title artist genre instrumental negative_tags midi_bars midi_bpm vocal_gender],
-  description: 'Генерирует песню через Suno AI. Заполни тему и передай точные музыкальные требования отдельным полем. Для точных требований автоматически выбирается V6_1. Не обещай точное воспроизведение партитуры. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
+  description: 'Генерирует новый трек через Suno AI. Просьба спеть готовые слова под заданный аккомпанемент без исходного аудио — это compose_song с lyrics. Для вокала поверх существующей записи используй add_vocals. Заполни тему и передай точные музыкальные требования отдельным полем. Для точных требований автоматически выбирается V6_1. Не обещай точное воспроизведение партитуры. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Отдельный припев передавай через chorus.' },
     'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
-    'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Только фактические требования пользователя, кратко на английском. Даже одну тональность вынеси из темы в music_requirements («в си миноре» → «B minor»). Пропусти при запросе только жанра. Не придумывай голос, темп, жанр или структуру. Перепиши все аккорды дословно, включая последний повтор тоники, в исходном регистре и с точными длительностями. Без расчётов и объяснений. Такты через |. Исключения только в negative_tags.' },
+    'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Только фактические требования пользователя, кратко на английском. Даже одну тональность вынеси из темы в music_requirements («в си миноре» → «B minor»). Пропусти при запросе только жанра. Не придумывай голос, темп, жанр или структуру. Перепиши все аккорды дословно, включая последний повтор тоники, в исходном регистре и с точными длительностями. Без расчётов и объяснений. Такты через |. Имена исполнителей укажи только в artist, здесь опиши звук и технику исполнения. Исключения только в negative_tags.' },
     'vocal_gender' => { type: 'string', optional: true, enum: %w[m f], description: 'Только если сам пользователь попросил мужской или женский голос. Не выбирай по жанру. Для дуэта или смены голосов опиши партии в music_requirements и пропусти это поле.' },
     'style_weight' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Вес стиля, до 2 знаков. Только по прямому указанию.' },
     'weirdness_constraint' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Экспериментальность, до 2 знаков. Только по прямому указанию.' },
@@ -105,7 +105,7 @@ Agent::ToolRegistry.register(
     'revision_feedback' => { type: 'string', optional: true, description: 'Что пользователь хочет поправить в прежнем тексте и какие строки или секции сохранить дословно.' },
     'revision_source_message_id' => { type: 'integer', optional: true, description: 'ID сообщения с песней или текстом бота, если пользователь просит переработать эту песню. Для прямого ответа используется reply автоматически.' },
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
-    'title'  => { type: 'string', description: 'Название песни' },
+    'title'  => { type: 'string', optional: true, description: 'Только название, явно заданное пользователем. Передай его дословно. Если название не задано или просят придумать его, пропусти title. Композитор сам назовёт трек. Тема, слова припева и описание стиля сами по себе не задают название.' },
     'artist' => { type: 'string', description: 'Исполнитель/группа, если песня в их стиле (e.g. "Rammstein", "Цой"). Пустая строка если не указан.' },
     'genre'  => { type: 'string', description: 'Жанр на русском (e.g. "рок", "метал", "рэп")' },
     'model'  => SUNO_MODEL_PARAM.merge(description: 'Только по прямой просьбе. При точных музыкальных требованиях бот сам выберет 6.1, в остальных случаях 6.1 Wild.'),
@@ -157,7 +157,8 @@ Agent::ToolRegistry.register(
       next Agent::ToolResult.action(status: :failed, action: 'compose_song',
         user_text: 'Не нашёл исходный текст для правки. Ответь на нужную песню или её текст.')
     end
-    title = args['title'].to_s.presence || 'Песня от 42FM'
+    title = args['title'].to_s.strip.presence
+    title = nil if title == 'Песня от 42FM' && ![request, ctx[:original_request_text]].compact.any? { |text| text.include?(title) }
     brief = {
       negative_tags: negative_tags,
       title: title,
@@ -217,12 +218,13 @@ Agent::ToolRegistry.register(
         forum_thread_id: ctx[:forum_thread_id], user_uid: ctx[:user]&.uid))
     next SunoSongBrief.existing_receipt(task) if key && !task.previously_new_record?
 
+    label = title ? "Песня «#{title}»" : 'Песня'
     suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
     suffix += ' Для MIDI выбрана V6_WILD.' if brief[:midi] && brief[:model] != model
     Agent::ToolResult.action(
       status: :queued, action: 'compose_song', task_id: task.id, task_type: task.task_type,
       phase: :queued, delivery: :pending,
-      user_text: "Песня «#{title}» поставлена в очередь генерации и скоро будет отправлена в чат#{suffix}"
+      user_text: "#{label} поставлена в очередь генерации и скоро будет отправлена в чат#{suffix}"
     )
   }
 )

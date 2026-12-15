@@ -53,6 +53,20 @@ class ComposeSongToolTest < BotTest
     @tool.handler.call(args, ctx)
   end
 
+  def test_title_is_optional_and_only_named_tracks_show_a_name_in_the_receipt
+    assert @tool.parameters['title'][:optional]
+    [true, false].each do |instrumental|
+      queued = call_tool('instrumental' => instrumental, 'theme' => 'Ночной поезд', 'title' => ' ')
+      assert_nil last_song_params['title']
+      refute_includes queued.user_text, '«'
+      titled = call_tool('instrumental' => instrumental, 'title' => 'Окно & снег')
+      assert_equal 'Окно & снег', last_song_params['title']
+      assert_includes titled.user_text, '«Окно & снег»'
+    end
+    call_tool({ 'title' => 'Песня от 42FM' }, context: { request_text: 'Назови «Песня от 42FM»' })
+    assert_equal 'Песня от 42FM', last_song_params['title']
+  end
+
   def test_precise_music_selects_regular_61_and_keeps_user_controls
     receipt = call_tool('music_requirements' => 'D Dorian, 5/4, male baritone', 'vocal_gender' => 'm')
     job = BackgroundTask.find(receipt.task_id).params_hash

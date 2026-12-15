@@ -110,9 +110,27 @@ module SunoArrangement
     [instrumental ? 'instrumental' : nil, requirements.to_s.strip].compact.reject(&:empty?).join(', ')
   end
 
-  def style(tags, requirements, instrumental:, limit:, gender: nil)
-    literal = requirements.to_s.strip
-    prefix = required_style(requirements, instrumental: instrumental)
+  # Both the literal brief and generated tags can contain the reference
+  # artist, even when the other source has correctly described the sound.
+  CONTROL_ASSIGNMENT = /(?:\{\s*)?["']?\b(?:style_?weight|weirdness_?constraint|variety|vocal_?gender)["']?\s*[:=]\s*["']?(?:\d+(?:\.\d+)?|male|female|m|f)\b["']?(?:\s*\})?/i
+
+  def style_text(text, artist)
+    cleaned = text.to_s.gsub(CONTROL_ASSIGNMENT, '')
+    name = artist.to_s.strip
+    unless name.empty?
+      escaped = name.split.map { |word| Regexp.escape(word) }.join('\s+')
+      reference = /(?<![[:alnum:]])(?:in the style of\s+|inspired by\s+|like\s+)?#{escaped}(?![[:alnum:]])(?:['’]s|[-–— ](?:style|inspired)\b)?/i
+      cleaned = cleaned.gsub(reference, '')
+    end
+    return text.to_s if cleaned == text.to_s
+
+    cleaned.gsub(/\A[\s,]+|[\s,]+\z/, '').gsub(/,\s*(?=,)/, '').gsub(/, {2,}/, ', ')
+  end
+
+  def style(tags, requirements, instrumental:, limit:, gender: nil, artist: nil)
+    literal = style_text(requirements, artist).strip
+    tags = style_text(tags, artist)
+    prefix = required_style(literal, instrumental: instrumental)
     raise 'Musical requirements exceed Suno style length limit' if prefix.length > limit
 
     locked = DIMENSIONS.select { |pattern| prefix.match?(pattern) }

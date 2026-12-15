@@ -90,6 +90,25 @@ class SunoHandlerChainTest < BotTest
     end
   end
 
+  def test_reference_artist_and_api_controls_do_not_leak_into_style
+    brief = {
+      'artist' => 'Stevie Ray Vaughan',
+      'music_requirements' => 'E minor, Stevie Ray Vaughan-style heavy string bends, E, Am, B7, E',
+      'controls' => { 'vocal_gender' => 'm', 'style_weight' => 0.85, 'weirdness_constraint' => 0.25, 'variety' => 0 }
+    }
+    extra = 'Texas blues, STEVIE RAY VAUGHAN, wide vibrato, style_weight=0.85, weirdnessConstraint: 0.25, variety=0, vocal_gender=m'
+    style = @handler.send(:constrain_style, extra, brief, instrumental: false)
+    assert_equal 'E minor, heavy string bends, E, Am, B7, E, Texas blues, wide vibrato', style
+    payload = @handler.send(:song_submission, brief.merge('tags' => style))
+    assert_equal brief['controls'], payload[:controls]
+    assert_equal 'Stevie Ray Vaughan', brief['artist']
+    assert_equal 'E,Am,B7,E, wide vibrato', SunoArrangement.style(
+      'wide vibrato, {"vocal_gender":"m","variety":0}', '"style_weight":0.85, E,Am,B7,E',
+      instrumental: false, limit: 1000)
+    assert_equal 'shimmering, shimmer', SunoArrangement.style('shimmering, M83-inspired shimmer', '',
+      artist: 'M83', instrumental: false, limit: 1000)
+  end
+
   def test_midi_upload_failure_precedes_paid_submit_and_reuses_prepared_score
     score = { 'midi_bpm' => 96, 'midi_bars' => ['5/4 3+2 D3,F3,A3,C4'] }
     task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, max_attempts: 60,
@@ -360,7 +379,7 @@ class SunoHandlerChainTest < BotTest
   end
 
   def test_song_delivery_receipt_survives_reentry_without_resend
-    task = make_song_task(with_cover_art: false)
+    task = make_song_task(with_cover_art: false, title: 'Волна & <прибой>_1')
     task.update!(params: task.params_hash.merge('forum_thread_id' => 77).to_json)
     task = BackgroundTask.find(task.id)
     api = DeliveryApi.new
@@ -373,6 +392,10 @@ class SunoHandlerChainTest < BotTest
     assert_equal :pending, @handler.call(BackgroundTask.find(task.id), api)
     assert_equal 1, api.groups.size
     assert_equal 77, api.groups.first[:message_thread_id]
+    media = JSON.parse(api.groups.first.fetch(:media))
+    assert_equal ['Волна & <прибой>_1'] * 2, media.map { |track| track['title'] }
+    assert_equal 'HTML', media.first['parse_mode']
+    assert_includes media.first['caption'], 'Волна &amp; &lt;прибой&gt;_1'
     checkpoint = BackgroundTask.find(task.id)
     assert_equal 'persisting_delivery', checkpoint.lifecycle_phase
     assert_equal 'delivered', checkpoint.delivery_status
@@ -760,6 +783,75 @@ class SunoHandlerChainTest < BotTest
     SunoClient.singleton_class.send(:remove_method, :__new)      rescue nil
   end
 
+  def test_untitled_tracks_are_named_in_the_existing_composer_call_and_reuse_the_name
+    [[:instrumental, 'Соль в кармане'], [:vocal, 'Turn Up the Sound'], [:verbatim, 'Свет в окне']].each do |mode, name|
+      task = make_song_task(with_cover_art: false, external_id: nil, title: nil, forum_thread_id: 7)
+      verbatim = "[Verse]\nМой свет в окне" if mode == :verbatim
+      task.update!(params: task.params_hash.merge(
+        'request' => 'Сочини трек', 'prompt_context' => '[]', 'instrumental' => mode == :instrumental,
+        'lyrics' => verbatim, 'genre' => 'рок', 'model' => 'V6_1').to_json)
+      calls = []
+      composer = lambda do |prompt, purpose:, **|
+        calls << purpose
+        assert_includes prompt, '<title>'
+        assert_includes prompt, verbatim.to_json if verbatim
+        lyrics = mode == :vocal ? "<lyrics>#{FULL_SONG}</lyrics>" : ''
+        "#{lyrics}<tags>rock, reverb</tags><title>#{name}</title>"
+      end
+      submits = []
+      client = Object.new
+      client.define_singleton_method(:submit) do |**payload|
+        submits << payload
+        raise 'Suno /api/v1/generate failed: code=430 call frequency too high' if submits.one?
+        "accepted-#{mode}"
+      end
+      @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+        @handler.stub(:song_composer_response, composer) do
+          SunoClient.stub(:new, client) do
+            assert_raises(RuntimeError) { @handler.call(BackgroundTask.find(task.id), silent_api) }
+            assert_equal name, BackgroundTask.find(task.id).params_hash['title']
+            assert_equal :pending, @handler.call(BackgroundTask.find(task.id), silent_api)
+          end
+        end
+      end
+      assert_equal [mode == :vocal ? 'suno_compose' : 'suno_tags'], calls
+      assert_equal [name, name], submits.map { |s| s[:title] }
+      assert_equal [mode == :vocal ? FULL_SONG : verbatim], submits.map { |s| s[:lyrics] }.uniq
+      refute_includes submits.first[:tags], '<title>'
+    end
+  end
+
+  def test_untitled_instrumental_never_submits_a_missing_or_malformed_name
+    ['','<title> </title>', '<title>A</title><title>B</title>', "<title>#{'x' * 81}</title>"].each do |bad|
+      task = make_song_task(with_cover_art: false, external_id: nil, title: nil)
+      task.update!(params: task.params_hash.merge('instrumental' => true).to_json)
+      @handler.stub(:song_composer_response, "<tags>rock</tags>#{bad}") do
+        SunoClient.stub(:new, -> { flunk 'Suno should not be called' }) do
+          error = assert_raises(RuntimeError) { @handler.call(BackgroundTask.find(task.id), silent_api) }
+          assert_match(/title/, error.message)
+        end
+      end
+      assert_equal 1, BackgroundTask.find(task.id).params_hash['prompt_failures']
+    end
+  end
+
+  def test_nested_title_cannot_leak_into_sung_lyrics
+    task = make_song_task(with_cover_art: false, external_id: nil, title: nil, forum_thread_id: 7)
+    task.update!(params: task.params_hash.merge('prompt_context' => '[]', 'genre' => 'рок').to_json)
+    response = "<lyrics>#{FULL_SONG}\n<title>Do not sing</title></lyrics><tags>rock</tags>"
+    @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
+      @handler.stub(:song_composer_response, response) do
+        SunoClient.stub(:new, -> { flunk 'Suno should not be called' }) do
+          error = assert_raises(RuntimeError) { @handler.call(BackgroundTask.find(task.id), silent_api) }
+          assert_match(/title/, error.message)
+        end
+      end
+    end
+    params = BackgroundTask.find(task.id).params_hash
+    assert_equal 1, params['prompt_failures']
+    refute params['song_prepared']
+  end
+
   def test_one_verse_punk_draft_retries_before_any_suno_request
     task = make_song_task(with_cover_art: false, external_id: nil, forum_thread_id: 7)
     task.update!(params: task.params_hash.merge(
@@ -806,7 +898,7 @@ class SunoHandlerChainTest < BotTest
       @handler.stub(:song_composer_response, "<lyrics>#{lyrics}</lyrics><tags>punk</tags>") do
         [{ 'short_form' => true }, { 'prior_lyrics' => 'Радио!', 'revision_feedback' => 'Add one word' }].each do |fields|
           result = @handler.send(:compose_lyrics_and_tags, brief.merge(fields), task, genre: 'панк', artist: '', title: 'Эфир')
-          assert_equal [lyrics, 'punk'], result
+          assert_equal [lyrics, 'punk', 'Эфир'], result
         end
       end
     end
