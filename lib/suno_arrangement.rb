@@ -1,0 +1,104 @@
+require_relative 'suno_midi'
+
+module SunoArrangement
+  module_function
+
+  # Musical notation is ordered, case-sensitive data. Only generated additions
+  # are disposable. Match each locked dimension against optional tags separately.
+  MAX_STYLE_LENGTH = 1000
+  DIMENSIONS = [
+    /\d\s*bpm\b|\b(?:bpm|tempo|quarter notes? per minute|allegro|adagio|fast|slow|midtempo|largo|presto)\b|темп|уд\/мин/i,
+    %r{\b\d{1,2}\s*/\s*(?:2|4|8|16)\b|time signature|waltz|размер}i,
+    /\b(?:key|chords?|harmony|progression|major|minor|dorian|phrygian|mixolydian|lydian|ionian|aeolian|locrian|[a-g][#♯b♭]?(?:m|maj|min|dim|aug|sus)?\d*)\b|дорий|тональност|мажор|минор/i,
+    /\b(?:male|female|vocals?|voice|duet|choir|baritone|bass voice|tenor|alto|contralto|soprano|instrumental)\b|вокал|голос|баритон|тенор|сопрано/i
+  ].freeze
+  WEIGHTS = %w[style_weight weirdness_constraint].freeze
+  CONTROLS = (WEIGHTS + %w[variety vocal_gender]).freeze
+  PRESET = { 'style_weight' => 0.85, 'weirdness_constraint' => 0.25, 'variety' => 0 }.freeze
+
+  # A router may describe a five-chord cadence as a four-bar loop and
+  # omit the return to tonic. Repair only unambiguous truncated prefixes.
+  CHORD = %r{(?<![[:alnum:]])[A-G][#♯b♭]?(?:maj|min|dim|aug|sus|m)?\d*(?:/[A-G][#♯b♭]?)?(?![[:alnum:]])}
+  SEQUENCE = /#{CHORD}(?:[ \t]*[,|→–—-][ \t]*#{CHORD}){2,}/
+
+  def restore_cadence(request, requirements)
+    source = request.scan(SEQUENCE).uniq
+    return requirements unless source.one?
+
+    chords = source.first.scan(CHORD)
+    return requirements unless chords.first == chords.last
+
+    # Only repair a plain final list. A duration or other annotation can
+    # interrupt a complete progression and make a prefix look incomplete.
+    return requirements unless requirements.scan(SEQUENCE).one?
+
+    requirements.sub(/(?:\A|(?<=[,:;]))\s*\K(?i:\d+-bar chord loop:\s*)?#{SEQUENCE}(?=\.?\s*\z)/) do |phrase|
+      notes = phrase.scan(CHORD)
+      notes == chords[0...-1] ? source.first : phrase
+    end
+  end
+
+  def options(args, instrumental:, locked:)
+    controls = args.slice(*CONTROLS).compact
+    controls.delete('vocal_gender') if instrumental || controls['vocal_gender'] == ''
+    if args.slice('midi_bars', 'midi_bpm').compact.any?
+      if locked || args['max_mode'] == true || controls.any?
+        raise ArgumentError, 'MIDI несовместим с дословным текстом, фиксированным припевом, Max Mode и настройками custom mode.'
+      end
+      score = args.slice('midi_bars', 'midi_bpm')
+      SunoMidi.render(score)
+      return { 'midi' => score }
+    end
+
+    WEIGHTS.each do |name|
+      value = controls[name]
+      next unless controls.key?(name)
+      unless value.is_a?(Numeric) && value.between?(0, 1) && value.round(2) == value
+        raise ArgumentError, "#{name}: число от 0 до 1, максимум два знака после запятой."
+      end
+    end
+    if controls.key?('variety') && !(controls['variety'].is_a?(Integer) && controls['variety'].between?(0, 4))
+      raise ArgumentError, 'variety: целое число от 0 до 4.'
+    end
+    if controls.key?('vocal_gender') && !%w[m f].include?(controls['vocal_gender'])
+      raise ArgumentError, 'vocal_gender: m или f.'
+    end
+    requirements = args['music_requirements'].to_s
+    if requirements.match?(/\b(?:duet|alternating voices)\b|дуэт/i) ||
+       (requirements.match?(/\b(?:male|baritone|tenor)\b|мужск|баритон|тенор/i) &&
+        requirements.match?(/\b(?:female|soprano|contralto)\b|женск|сопрано|контральто/i))
+      controls.delete('vocal_gender')
+    end
+    controls = PRESET.merge(controls) unless requirements.strip.empty?
+    controls.empty? ? {} : { 'controls' => controls }
+  end
+
+  def required_style(requirements, instrumental:)
+    [instrumental ? 'instrumental' : nil, requirements.to_s.strip].compact.reject(&:empty?).join(', ')
+  end
+
+  def style(tags, requirements, instrumental:, limit:, gender: nil)
+    literal = requirements.to_s.strip
+    prefix = required_style(requirements, instrumental: instrumental)
+    raise 'Musical requirements exceed Suno style length limit' if prefix.length > limit
+
+    locked = DIMENSIONS.select { |pattern| prefix.match?(pattern) }
+    locked << DIMENSIONS.last if gender
+    seen = prefix.downcase.split(/,\s*/).map(&:strip)
+    parts = prefix.empty? ? [] : [prefix]
+    tags.split(/,(?![^()]*\))/).each do |raw|
+      tag = raw.strip
+      next if tag.empty? || seen.include?(tag.downcase)
+      next if locked.any? { |pattern| tag.match?(pattern) }
+      next if literal.include?('|') && (tag.include?('|') || tag.match?(/chord per bar/i))
+      next if tag.match?(/\A(?:without|no)\s/i) && !prefix.empty?
+      next if parts.sum(&:length) + parts.length * 2 + tag.length > limit
+
+      parts << tag
+      seen << tag.downcase
+    end
+    return gender == 'm' ? 'male vocals' : 'female vocals' if gender && parts.empty?
+    raise 'Song composer returned unusable style' if parts.empty?
+    parts.join(', ')
+  end
+end

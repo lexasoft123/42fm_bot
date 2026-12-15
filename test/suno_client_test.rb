@@ -34,6 +34,70 @@ class SunoClientTest < Minitest::Test
     HTTParty.singleton_class.send(:remove_method, :__post)
   end
 
+  def test_custom_music_controls_preserve_zero_and_omit_instrumental_gender
+    captured = []
+    controls = { 'vocal_gender' => 'm', 'style_weight' => 0.9, 'weirdness_constraint' => 0, 'variety' => 0 }
+    with_stubbed_post(captured: captured) do
+      [false, true].each do |instrumental|
+        SunoClient.new.submit(title: 'Music', lyrics: 'Song', tags: 'rock', controls: controls, instrumental: instrumental)
+      end
+    end
+    body = captured.first[:body]
+    assert_equal [true, 'm', 0.9, 0, 0], body.values_at('customMode', 'vocalGender', 'styleWeight',
+                                                       'weirdnessConstraint', 'variety')
+    refute captured.last[:body].key?('vocalGender')
+  end
+
+  def test_midi_score_is_bounded_and_preserves_meter_changes_accidentals_and_repeats
+    score = { 'midi_bpm' => 96, 'midi_bars' => ['5/4 3+2 D3,F3,A3,C4 | D4 E4 F4 A4 C5',
+                                                '7/8 2+2+3 G2,B2,D3'] * 2 }
+    bytes = SunoMidi.render(score)
+    assert_equal "MThd\x00\x00\x00\x06".b, bytes.byteslice(0, 8)
+    assert_equal bytes.bytesize - 22, bytes.byteslice(18, 4).unpack1('N')
+    assert_equal 2, bytes.scan("\xff\x58\x04\x05\x02".b).size
+    assert_equal 2, bytes.scan("\xff\x58\x04\x07\x03".b).size
+    assert_equal 2, bytes.scan([144, 53, 72].pack('C*')).size
+    assert_equal SunoMidi.render(score.merge('midi_bars' => ['3/4 3 Eb4'])),
+                 SunoMidi.render(score.merge('midi_bars' => ['3/4 3 D#4']))
+    [[], ['3/4 3 -'], ['4/4 2+2 X4'], ['3/4 3 C4 | E4'], ['3/4 3 C4'] * 65].each do |bars|
+      assert_raises(ArgumentError) { SunoMidi.render(score.merge('midi_bars' => bars)) }
+    end
+  end
+
+  def test_midi_upload_then_non_custom_generation_omits_custom_options
+    captured = []
+    url = 'https://tempfile.redpandaai.co/midi/ex.mid'
+    upload = { 'success' => true, 'data' => { 'downloadUrl' => url } }
+    config = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__))['suno']
+    with_suno_settings(config) do
+      client = SunoClient.new
+      with_stubbed_post(captured: captured, body: upload) do
+        assert_equal url, client.upload_midi('midi_bpm' => 96, 'midi_bars' => ['5/4 3+2 D3,F3,A3,C4'])
+      end
+      with_stubbed_post(code: 413, body: { 'msg' => 'do not echo this response' }) do
+        error = assert_raises(RuntimeError) { client.upload_midi('midi_bpm' => 96, 'midi_bars' => ['4/4 4 D3']) }
+        assert TaskRunner.permanent_error?(error)
+        refute_includes error.message, 'echo'
+      end
+      assert_equal 'https://sunoapiorg.redpandaai.co/api/file-base64-upload', captured.first[:url]
+      assert Base64.strict_decode64(captured.first[:body]['base64Data'].split(',').last).start_with?('MThd')
+      with_stubbed_post(captured: captured) do
+        [false, true].each do |instrumental|
+          client.submit(title: 'Ignored', lyrics: 'Original lyrics', tags: 'rock', model: 'V6_1',
+                        negative_tags: 'choir', midi_url: url, instrumental: instrumental)
+          body = captured.last[:body]
+          assert_equal [false, [url], 'V6_1'], body.values_at('customMode', 'midiUrls', 'model')
+          assert_empty body.keys & %w[negativeTags title styleWeight vocalGender variety maxMode weirdnessConstraint]
+          assert_includes body['prompt'], 'choir'
+          assert_equal !instrumental, body.key?('lyrics')
+        end
+        assert_raises(ArgumentError) do
+          client.submit(title: 't', lyrics: '', tags: 's', model: 'V6_1', midi_url: url, max_mode: true)
+        end
+      end
+    end
+  end
+
   def test_add_vocals_posts_to_correct_endpoint_with_required_fields
     captured = []
     task_id = with_stubbed_post(captured: captured) do

@@ -86,13 +86,20 @@ end
 
 Agent::ToolRegistry.register(
   name: 'compose_song', effect: :paid,
-  evidence_arguments: %w[theme lyrics chorus music_requirements revision_feedback title artist genre instrumental negative_tags],
-  description: 'Генерирует песню через Suno AI. Заполни тему и передай точные музыкальные требования отдельным полем. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
+  evidence_arguments: %w[theme lyrics chorus music_requirements revision_feedback title artist genre instrumental negative_tags midi_bars midi_bpm vocal_gender],
+  description: 'Генерирует песню через Suno AI. Заполни тему и передай точные музыкальные требования отдельным полем. Для точных требований автоматически выбирается V6_1. Не обещай точное воспроизведение партитуры. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При переработке старой песни укажи источник и замечания пользователя. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Отдельный припев передавай через chorus.' },
     'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
-    'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Передай конкретные значения пользователя без округления и домыслов.' },
+    'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Только фактические требования пользователя, кратко на английском. Пропусти при обычном запросе жанра. Не придумывай голос, темп, жанр или структуру. Перепиши все аккорды дословно, включая последний повтор тоники, в исходном регистре и с точными длительностями. Без расчётов и объяснений. Такты через |. Исключения только в negative_tags.' },
+    'vocal_gender' => { type: 'string', optional: true, enum: %w[m f], description: 'Только если сам пользователь попросил мужской или женский голос. Не выбирай по жанру. Для дуэта или смены голосов опиши партии в music_requirements и пропусти это поле.' },
+    'style_weight' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Вес стиля, до 2 знаков. Только по прямому указанию.' },
+    'weirdness_constraint' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Экспериментальность, до 2 знаков. Только по прямому указанию.' },
+    'variety' => { type: 'integer', optional: true, minimum: 0, maximum: 4, description: 'Разнообразие от 0 до 4, только по прямому указанию.' },
+    'midi_bpm' => { type: 'number', optional: true, minimum: 20, maximum: 400, description: 'Для midi_bars обязательно. Четвертей в минуту. 72 пунктирных четверти = 108 четвертей.' },
+    'midi_bars' => { type: 'array', items: { type: 'string' }, optional: true, maxItems: 64,
+      description: 'Передай midi_bpm вместе с midi_bars при запросе MIDI или точной инструментальной партитуры с заданными нотами/аккордами и размером. Когда заданы лишь аккорды, не сочиняй мелодию. Для песни с вокалом только по просьбе о MIDI. Без Max Mode, дословного текста, фиксированного припева, vocal_gender, style_weight, weirdness_constraint и variety. Каждый такт: размер, группировка, аккорд через запятую, необязательная мелодия через | по одной ноте на единицу знаменателя. Пример ["5/4 3+2 D3,F3,A3,C4 | D4 E4 F4 A4 C5","7/8 2+2+3 G2,B2,D3"]. Пауза или отсутствие аккорда: -. Сохрани music_requirements.' },
     'short_form' => { type: 'boolean', optional: true, description: 'Только если запрошен короткий текст, джингл, фрагмент, одна частушка или редкие вокальные фразы. По умолчанию полная песня, в том числе для быстрого панка.' },
     'instrumental' => { type: 'boolean', optional: true, description: 'true только для нового трека без вокала, не указывай lyrics или chorus.' },
     'revision_feedback' => { type: 'string', optional: true, description: 'Что пользователь хочет поправить в прежнем тексте и какие строки или секции сохранить дословно.' },
@@ -101,22 +108,33 @@ Agent::ToolRegistry.register(
     'title'  => { type: 'string', description: 'Название песни' },
     'artist' => { type: 'string', description: 'Исполнитель/группа, если песня в их стиле (e.g. "Rammstein", "Цой"). Пустая строка если не указан.' },
     'genre'  => { type: 'string', description: 'Жанр на русском (e.g. "рок", "метал", "рэп")' },
-    'model'  => SUNO_MODEL_PARAM,
+    'model'  => SUNO_MODEL_PARAM.merge(description: 'Только по прямой просьбе. При точных музыкальных требованиях бот сам выберет 6.1, в остальных случаях 6.1 Wild.'),
     'max_mode' => SUNO_MAX_MODE_PARAM,
     'with_cover_art' => { type: 'boolean', description: 'true если пользователь хочет ещё и обложку. После доставки песни автоматически создастся задача на cover_art (отдельный rate-limit не тратится сверх «suno», но если бакет уже исчерпан в момент чейна — обложка тихо пропустится).' },
   },
   handler: ->(args, ctx) {
+    revision = ctx[:song_revision]
+    request = revision ? revision.fetch(:request) : ctx[:request_text].to_s
+    instrumental = !revision && args['instrumental'] == true
+    # In non-custom mode a lyric attachment may be rewritten. A meter or
+    # chord request alone does not opt a singer into MIDI conditioning.
+    midi_requested = [request, ctx[:original_request_text]].compact.any? { |text| text.match?(/\b(?:midi|миди)\b|\.mid\b/i) }
+    unless instrumental || midi_requested
+      args = args.except('midi_bars', 'midi_bpm')
+    end
     max_mode = args['max_mode'] == true
-    model, model_error = SunoToolModel.resolve(args['model'], max_mode: max_mode)
+    requested = args['model'].to_s.strip.presence
+    if !requested && (args['music_requirements'].present? || args['midi_bars'])
+      requested = SunoClient.match_model('V6_1')
+    end
+    model, model_error = SunoToolModel.resolve(requested, max_mode: max_mode)
     next model_error if model_error
 
-    revision = ctx[:song_revision]
     revision_key = revision && (revision[:offer_id] || ctx[:message_id])
     if revision_key && (previous = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_generate')
                           .where("CASE WHEN json_valid(params) THEN json_extract(params, '$.revision_key') END = ?", revision_key).first)
       next SunoSongBrief.existing_receipt(previous)
     end
-    request = revision ? revision.fetch(:request) : ctx[:request_text].to_s
     genre = args['genre'].to_s.presence || 'рок'
     negative_tags = args['negative_tags'].to_s
     if (correction = SunoSongBrief.genre_correction(request))
@@ -126,7 +144,11 @@ Agent::ToolRegistry.register(
       end
       negative_tags = (tags + [unwanted_genre]).uniq.join(', ')
     end
-    instrumental = !revision && args['instrumental'] == true
+    requirements = SunoArrangement.restore_cadence(request, args['music_requirements'].to_s)
+    required = SunoArrangement.required_style(requirements, instrumental: instrumental)
+    if required.length > SunoArrangement::MAX_STYLE_LENGTH || negative_tags.length > 1000
+      next 'Сократи требования вместе с пометкой instrumental и исключения до 1000 символов каждое. Сохрани точные значения.'
+    end
     revision_feedback = args['revision_feedback'].to_s.presence unless revision
     revision_source_id = args['revision_source_message_id'] || ctx[:reply_to_message_id]
     prior_lyrics = SunoSongBrief.source_lyrics(ctx, revision_source_id) if revision_feedback && revision_source_id
@@ -142,7 +164,7 @@ Agent::ToolRegistry.register(
       chorus: instrumental ? nil : args['chorus'].to_s.presence,
       topic: args['theme'].to_s.strip.presence,
       request: request.presence,
-      music_requirements: args['music_requirements'].to_s.presence,
+      music_requirements: requirements.presence,
       instrumental: instrumental,
       revision_key: revision_key, prior_lyrics: prior_lyrics,
       revision_feedback: revision_feedback,
@@ -153,6 +175,18 @@ Agent::ToolRegistry.register(
       # resubmits use the same model.
       model: model,
     }
+    begin
+      locked = brief[:lyrics] || brief[:chorus] || prior_lyrics
+      arrangement = SunoArrangement.options(args, instrumental: instrumental, locked: locked)
+      if arrangement['midi'] && !SunoMidi::MODELS.include?(model)
+        # Match the provider's automatic MIDI fallback and persist what will run.
+        brief[:model] = SunoClient.match_model('V6_WILD')
+        next 'MIDI поддерживают только V6_1, V6_1_WILD и V6_WILD.' unless brief[:model]
+      end
+      brief.merge!(arrangement.transform_keys(&:to_sym))
+    rescue ArgumentError => error
+      next error.message
+    end
     brief[:short_form] = true if args['short_form'] == true && !instrumental && !brief[:lyrics] && !prior_lyrics
     brief[:max_mode] = true if max_mode
     if ctx[:verified_sources]
@@ -183,6 +217,7 @@ Agent::ToolRegistry.register(
     next SunoSongBrief.existing_receipt(task) if key && !task.previously_new_record?
 
     suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
+    suffix += ' Для MIDI выбрана V6_WILD.' if brief[:midi] && brief[:model] != model
     Agent::ToolResult.action(
       status: :queued, action: 'compose_song', task_id: task.id, task_type: task.task_type,
       phase: :queued, delivery: :pending,

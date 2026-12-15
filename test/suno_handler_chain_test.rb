@@ -73,6 +73,53 @@ class SunoHandlerChainTest < BotTest
     )
   end
 
+  def test_literal_chords_and_accidentals_are_opaque_only_extra_tags_are_filtered
+    required = 'D Dorian, 96 BPM, 5/4, solo female contralto, C, Am, F, G, C, i, IV, i, iv, V, i, C+, C°, C'
+    style = @handler.send(:constrain_style, 'D major, 4/4, 125 BPM, male baritone, Rhodes, rhodes',
+                          { 'music_requirements' => required }, instrumental: false)
+    assert_equal "#{required}, Rhodes", style
+    assert_equal '90 BPM, rock', @handler.send(:constrain_style, 'rock, 180bpm',
+      { 'music_requirements' => '90 BPM' }, instrumental: false)
+    assert_equal 'jazz', @handler.send(:constrain_style, 'jazz, female vocals',
+      { 'controls' => { 'vocal_gender' => 'm' } }, instrumental: false)
+    near_limit = 'A' * 998
+    assert_equal near_limit, @handler.send(:constrain_style, 'jazz', { 'music_requirements' => near_limit },
+                                          instrumental: false)
+    assert_raises(RuntimeError) do
+      @handler.send(:constrain_style, 'jazz', { 'music_requirements' => 'B' * 1001 }, instrumental: false)
+    end
+  end
+
+  def test_midi_upload_failure_precedes_paid_submit_and_reuses_prepared_score
+    score = { 'midi_bpm' => 96, 'midi_bars' => ['5/4 3+2 D3,F3,A3,C4'] }
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, max_attempts: 60,
+      params: { instrumental: true, model: 'V6_1', title: 'Steps', tags: 'jazz', midi: score }.to_json)
+    client = Object.new
+    uploads = []
+    submits = []
+    client.define_singleton_method(:upload_midi) do |value|
+      uploads << value
+      raise 'upload unavailable' if uploads.length == 1
+      'https://tempfile.redpandaai.co/midi/test.mid'
+    end
+    client.define_singleton_method(:submit) { |**kwargs| submits << kwargs; 'job1' }
+    SunoClient.stub(:new, client) do
+      assert_raises(RuntimeError) { @handler.call(task, silent_api) }
+      assert_empty submits
+      task = BackgroundTask.find(task.id)
+      assert task.params_hash['song_prepared']
+      refute task.params_hash['submit_in_flight']
+      assert_equal :pending, @handler.call(task, silent_api)
+    end
+    assert_equal [score, score], uploads
+    assert_equal 1, submits.length
+    assert submits.first[:midi_url]
+    task = BackgroundTask.find(task.id)
+    refute_includes task.params, 'redpandaai'
+    assert_equal :failed, with_poll(generation_failed: true, error: 'source rejected') { @handler.call(task, silent_api) }
+    assert_equal 'job1', task.reload.external_id
+  end
+
   def test_grounded_song_checks_composed_lyrics_before_submission_and_reuses_checkpoint
     task = make_song_task(with_cover_art: false, external_id: nil)
     refs = [{ 'source' => 'https://radio.example/bio', 'quote' => 'hosts the station midnight show' },

@@ -53,6 +53,71 @@ class ComposeSongToolTest < BotTest
     @tool.handler.call(args, ctx)
   end
 
+  def test_precise_music_selects_regular_61_and_keeps_user_controls
+    receipt = call_tool('music_requirements' => 'D Dorian, 5/4, male baritone', 'vocal_gender' => 'm')
+    job = BackgroundTask.find(receipt.task_id).params_hash
+    assert_equal 'V6_1', job['model']
+    assert_equal({ 'style_weight' => 0.85, 'weirdness_constraint' => 0.25,
+                   'variety' => 0, 'vocal_gender' => 'm' }, job['controls'])
+    call_tool('music_requirements' => 'male verse, female chorus', 'model' => 'V6_1_WILD',
+              'style_weight' => 0, 'weirdness_constraint' => 1, 'variety' => 4, 'vocal_gender' => 'm')
+    assert_equal 'V6_1_WILD', last_song_params['model']
+    assert_equal({ 'style_weight' => 0, 'weirdness_constraint' => 1, 'variety' => 4 }, last_song_params['controls'])
+    call_tool('genre' => 'rock')
+    refute last_song_params.key?('controls')
+    assert_nil last_song_params['model']
+  end
+
+  def test_bad_controls_and_incompatible_midi_never_enqueue
+    score = { 'midi_bpm' => 96, 'midi_bars' => ['5/4 3+2 D3,F3,A3,C4', '7/8 2+2+3 G2,B2,D3'] }
+    invalid = [{ 'style_weight' => 1.01 }, { 'weirdness_constraint' => 0.015 }, { 'variety' => 1.5 },
+               { 'vocal_gender' => 'other' }, score.except('midi_bpm'), score.merge('max_mode' => true),
+               score.merge('lyrics' => 'Exact'), score.merge('chorus' => 'Exact'),
+               score.merge('variety' => 0), score.merge('midi_bars' => ['7/8 3+2 C4'])]
+    invalid << { 'instrumental' => true, 'music_requirements' => 'a' * 987 }
+    invalid << { 'negative_tags' => 'a' * 1001 }
+    invalid.each { |args| assert_kind_of String, call_tool(args, context: { request_text: 'Сделай с MIDI' }) }
+    assert_equal 0, BackgroundTask.count
+    call_tool(score.merge('instrumental' => true))
+    assert_equal score, last_song_params['midi']
+    assert_equal 'V6_1', last_song_params['model']
+    refute last_song_params.key?('controls')
+    call_tool(score.merge('model' => 'V6'), context: { request_text: 'Песня с миди' })
+    assert_equal 'V6_WILD', last_song_params['model']
+  end
+
+  def test_vocal_chords_alone_do_not_opt_into_non_custom_lyrics
+    args = { 'music_requirements' => 'Eb | Cm7 | Abmaj7 | Bb7 | Eb', 'vocal_gender' => 'm',
+             'midi_bpm' => 108, 'midi_bars' => ['6/8 3+3 Eb3,G3,Bb3'] }
+    call_tool(args, context: { request_text: 'Спой тенором в 6/8 под аккорды Eb Cm7 Abmaj7 Bb7 Eb' })
+    refute last_song_params.key?('midi')
+    assert_equal 'm', last_song_params.dig('controls', 'vocal_gender')
+    assert_equal args['music_requirements'], last_song_params['music_requirements']
+    call_tool(args.except('vocal_gender'), context: { request_text: 'Спой с MIDI-референсом' })
+    assert_equal 108, last_song_params.dig('midi', 'midi_bpm')
+  end
+
+  def test_midi_requested_in_routed_followup_retains_the_score
+    call_tool({ 'midi_bpm' => 80, 'midi_bars' => ['4/4 4 E3,G3,B3'] },
+              context: { request_text: 'Спой про маяк', original_request_text: 'Запускай с MIDI' })
+    assert_equal 80, last_song_params.dig('midi', 'midi_bpm')
+  end
+
+  def test_original_cadence_survives_router_dropping_the_last_chord
+    literal = 'Eb, Cm7, Abmaj7, Bb7, Eb'
+    call_tool({ 'music_requirements' => '6/8, 4-bar chord loop: Eb | Cm7 | Abmaj7 | Bb7' },
+              context: { request_text: "Спой про ключ. Аккорды #{literal}." })
+    assert_equal "6/8, #{literal}", last_song_params['music_requirements']
+    assert_equal 'C | G | Am', SunoArrangement.restore_cadence(literal, 'C | G | Am')
+  end
+
+  def test_cadence_repair_leaves_annotated_chords_alone
+    source = 'C | G | Am | C'
+    ['C | G | Am (2 beats) | C', 'C | G | Am | C', 'C (2 beats) | C | G | Am'].each do |annotated|
+      assert_equal annotated, SunoArrangement.restore_cadence(source, annotated)
+    end
+  end
+
   def test_repeat_tool_calls_and_replayed_message_share_a_durable_receipt
     ctx = { message_id: 46, user_initiated: true }
     brief = { 'theme' => 'summer rain', 'genre' => 'rock' }
@@ -201,7 +266,7 @@ class ComposeSongToolTest < BotTest
       else
         definitions.find { |item| item.dig(:function, :name) == 'compose_song' }.dig(:function, :parameters)
       end
-      %w[lyrics chorus instrumental music_requirements short_form].each do |key|
+      %w[lyrics chorus instrumental music_requirements short_form style_weight variety weirdness_constraint vocal_gender midi_bars midi_bpm].each do |key|
         assert schema[:properties].key?(key)
         refute_includes schema[:required], key
       end

@@ -15,7 +15,7 @@ class SunoTaskHandler
 
   MAX_PROMPT_FAILURES = 3
   MAX_SUBMIT_FAILURES = 3
-  MAX_STYLE_LENGTH = 1_000
+  MAX_STYLE_LENGTH = SunoArrangement::MAX_STYLE_LENGTH
   MAX_LYRICS_LENGTH = 5_000
   MIN_SONG_LINES = 12
   class ComposerRefused < StandardError; end
@@ -212,6 +212,9 @@ class SunoTaskHandler
 
     begin
       prepare_song(task, p, genre: genre, artist: artist, title: title, instrumental: instrumental)
+      client = SunoClient.new
+      submission = song_submission(p)
+      submission[:midi_url] = client.upload_midi(p['midi']) if p['midi']
     rescue ComposerRefused
       mark_failed_and_notify(task, api, 'composer_refused')
       return :failed
@@ -219,14 +222,13 @@ class SunoTaskHandler
       return bail_or_retry(task, api, p, 'prompt_failures', MAX_PROMPT_FAILURES, "compose: #{e.message}", raise_on_retry: e)
     end
 
-    client = SunoClient.new
     return fail_changed_memory(task, api) if changed_memory?(task, p)
 
     # Persist before the POST. A missing response cannot prove Suno did not bill for this job.
     p['submit_in_flight'] = true
     ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
     begin
-      suno_task_id = client.submit(**song_submission(p))
+      suno_task_id = client.submit(**submission)
     rescue => e
       return unknown_song_submit(task, api, error_detail: e.class.name) unless known_song_submit_failure?(e)
 
@@ -246,11 +248,12 @@ class SunoTaskHandler
   def song_submission(params)
     { title: params['title'], lyrics: params['lyrics'], tags: params['tags'],
       negative_tags: params['negative_tags'].to_s, instrumental: params['instrumental'] == true,
-      model: params['submit_model'], max_mode: params['max_mode'] == true }
+      model: params['submit_model'], max_mode: params['max_mode'] == true,
+      controls: params.fetch('controls', {}) }
   end
 
   def known_song_submit_failure?(error)
-    return true if error.is_a?(SunoClient::UnsupportedMaxMode)
+    return true if error.is_a?(SunoClient::UnsupportedOptions)
     return true if TaskDeliveryErrors.pre_send_connection_error?(error)
 
     code = error.message[/\ASuno \/api\/v1\/generate failed: (?:code=)?(4\d{2})(?=\s|\z)/, 1].to_i
@@ -301,7 +304,8 @@ class SunoTaskHandler
         verifier.record(source_kind, source, refs.map { |ref| ref.fetch('quote') }.join("\n"))
       end
       request = p['verified_request'] || p.fetch('request')
-      grounded = verifier.verify(kind, request, 'submit_song', song_submission(prepared)) do |body, instruction|
+      evidence = song_submission(prepared).merge(midi: prepared['midi']).compact
+      grounded = verifier.verify(kind, request, 'submit_song', evidence) do |body, instruction|
         timeout = kind == 'read' ? 25 : 50
         GptMaster.new([{ role: 'user', content: body }], setting: 'agent', chat_id: task.chat_id,
                       purpose: 'suno_verify', system_prompt: instruction, extended_thinking: false,
@@ -326,7 +330,7 @@ class SunoTaskHandler
     # SunoClient#submit_error): retrying can't help, and re-raising would let
     # TaskRunner fail the task with a raw "Ошибка: …" and no agent_event.
     # Fail here with the (URL-redacted) detail instead.
-    if raise_on_retry.is_a?(SunoClient::UnsupportedMaxMode) || TaskRunner.permanent_error?(raise_on_retry)
+    if raise_on_retry.is_a?(SunoClient::UnsupportedOptions) || TaskRunner.permanent_error?(raise_on_retry)
       LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: #{counter} permanent rejection, not retrying: #{safe_reason}"
       mark_failed_and_notify(task, api, counter.sub(/_failures\z/, '_rejected'), error_detail: safe_reason)
       return :failed
@@ -392,7 +396,7 @@ class SunoTaskHandler
   # the reason; the cover_failed / add_vocals_failed event tells the agent to
   # offer a later retry (retry_of_task_id) instead.
   def handle_generation_failure(task, api, detail)
-    if UPLOAD_TASK_TYPES.include?(task.task_type)
+    if UPLOAD_TASK_TYPES.include?(task.task_type) || task.params_hash['midi']
       mark_failed_and_notify(task, api, 'suno_source_rejected', error_detail: detail)
       return :failed
     end
@@ -580,12 +584,15 @@ class SunoTaskHandler
   def song_brief_prompt(brief, include_lyrics: false)
     fields = brief.slice('request', 'topic', 'music_requirements', 'chorus', 'instrumental',
                          'prior_lyrics', 'revision_feedback', 'verified_request', 'verified_sources')
+    fields['controls'] = brief['controls'] if brief['controls']
     fields['lyrics'] = brief['lyrics'] if include_lyrics && brief['lyrics'].present?
     <<~PROMPT
 
       Данные заявки (JSON): #{JSON.generate(fields.compact)}
       Запрос пользователя и точные музыкальные требования важнее жанровых шаблонов и примеров.
       Передай все явные музыкальные требования в теги аранжировки, сохраняя точные ноты, лад, тональность и числа.
+      При смене метра или голоса указывай их в заголовке соответствующей секции, например
+      [Chorus: female mezzo-soprano, 7/8 (3+2+2)]. Не вставляй исключения в текст или ремарки.
       Если дан chorus, помести его целиком дословно в припев. Если даны prior_lyrics и revision_feedback, меняй
       только то, о чём просит пользователь, и оставь остальные строки без изменений.
       Если даны verified_request и verified_sources, сохрани требования исходного запроса и используй выдержки
@@ -607,12 +614,8 @@ class SunoTaskHandler
 
   def constrain_style(tags, brief, instrumental:)
     raise 'Song composer returned unusable style' unless usable_style?(tags)
-    requirements = brief['music_requirements'].to_s.gsub(/\s+/, ' ').strip
-    required = [instrumental ? 'instrumental' : nil, requirements.presence].compact.join(', ')
-    raise 'Musical requirements exceed Suno style length limit' if required.length > MAX_STYLE_LENGTH
-    phrases = [required, tags].reject(&:empty?).join(', ').split(/,(?![^()]*\)|\s*\d+\s*\/)/)
-    phrases.map(&:strip).reject(&:empty?).uniq { |phrase| phrase.downcase.scan(/[[:alnum:]#♯♭]+/) }
-           .join(', ').slice(0, MAX_STYLE_LENGTH)
+    SunoArrangement.style(tags, brief['music_requirements'], instrumental: instrumental,
+                          limit: MAX_STYLE_LENGTH, gender: brief.dig('controls', 'vocal_gender'))
   end
 
   def includes_chorus?(lyrics, chorus)
@@ -687,7 +690,7 @@ class SunoTaskHandler
       industrial metal, Tanz-Metall, ...
       </tags>
 
-      ВАЖНО: когда формируешь <tags>, опирайся на ФАКТИЧЕСКОЕ настроение/темп/энергию написанного выше <lyrics> — не только на запрошенные жанр и артиста. Если текст получился медленным и мрачным, теги должны это отражать.
+      ВАЖНО: когда формируешь <tags>, опирайся на ФАКТИЧЕСКОЕ настроение/темп/энергию написанного выше <lyrics> — не только на запрошенные жанр и артиста. Точные указания пользователя по темпу, размеру, голосам и гармонии приоритетны. Не добавляй противоречащие теги.
     PROMPT
 
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: composing lyrics+tags for '#{subject}' (#{genre}#{artist.empty? ? '' : ", artist: #{artist}"})"

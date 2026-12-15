@@ -1,4 +1,7 @@
 require 'httparty'
+require 'base64'
+require 'securerandom'
+require_relative 'suno_arrangement'
 
 class SunoClient
   POLL_INTERVAL = 8
@@ -102,7 +105,8 @@ class SunoClient
   # Used only when settings carry no `suno.model`. The old 'V4' fallback had
   # tighter limits (lyrics 3000 / style 200 / title 80) than our prompts assume.
   DEFAULT_MODEL = 'V6_1_WILD'
-  class UnsupportedMaxMode < ArgumentError; end
+  class UnsupportedOptions < ArgumentError; end
+  class UnsupportedMaxMode < UnsupportedOptions; end
   MAX_MODE_MODELS = %w[V6 V6_MINI V6_WILD V6_1 V6_1_WILD].freeze
 
   def initialize
@@ -171,15 +175,48 @@ class SunoClient
   end
   private :generation_options
 
-  # Submit song generation request. Returns task_id string.
-  # `negative_tags` is omitted from the POST body when empty (as in
-  # cover_audio; add_vocals is the exception — the field is required there).
-  def submit(title:, lyrics:, tags:, negative_tags: '', instrumental: false, model: nil, max_mode: false)
-    body = { customMode: true, style: tags, title: title,
-             **generation_options(model, max_mode), instrumental: instrumental,
-             callBackUrl: 'https://example.com/noop' }
-    body[:prompt] = lyrics unless instrumental
-    body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
+  # The provider stores uploads for three days. Generate a fresh reference
+  # before each new submit, including retries, without persisting bearer URLs.
+  def upload_midi(score)
+    raise UnsupportedOptions, 'MIDI upload requires SunoAPI.org' unless @base_url == 'https://api.sunoapi.org'
+
+    payload = { base64Data: "data:audio/midi;base64,#{Base64.strict_encode64(SunoMidi.render(score))}",
+                uploadPath: 'midi', fileName: "#{SecureRandom.uuid}.mid" }
+    response = HTTParty.post('https://sunoapiorg.redpandaai.co/api/file-base64-upload',
+                             body: payload.to_json, headers: headers, timeout: 30, no_follow: true)
+    data = response.parsed_response
+    unless response.code == 200 && data.is_a?(Hash) && data['success'] == true
+      code = response.code == 200 && data.is_a?(Hash) ? data['code'] : response.code
+      raise submit_error('/api/file-base64-upload', code, 'MIDI upload rejected')
+    end
+
+    url = data.dig('data', 'downloadUrl').to_s
+    raise 'Suno MIDI upload returned invalid URL' unless url.match?(%r{\Ahttps://(?:tempfile|sunoapiorg)\.redpandaai\.co/\S+\z}i)
+    url
+  end
+
+  def submit(title:, lyrics:, tags:, negative_tags: '', instrumental: false, model: nil, max_mode: false,
+             controls: {}, midi_url: nil)
+    body = { customMode: !midi_url, style: tags, **generation_options(model, max_mode),
+             instrumental: instrumental, callBackUrl: 'https://example.com/noop' }
+    if midi_url
+      unless SunoMidi::MODELS.include?(body[:model]) && !max_mode && controls.empty?
+        raise UnsupportedOptions, 'Incompatible Suno MIDI options'
+      end
+      body[:midiUrls] = [midi_url]
+      prompt = instrumental ? 'Instrumental. No vocals or lyrics.' : 'Sing the attached lyrics.'
+      body[:prompt] = "#{prompt} Follow the MIDI harmony and rhythm. #{tags}"
+      body[:prompt] << " Avoid: #{negative_tags}." unless negative_tags.to_s.empty?
+      body[:lyrics] = lyrics unless instrumental
+    else
+      body[:title] = title
+      body[:prompt] = lyrics unless instrumental
+      body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
+      body[:vocalGender] = controls['vocal_gender'] if !instrumental && controls['vocal_gender']
+      body[:styleWeight] = controls['style_weight'] if controls['style_weight']
+      body[:weirdnessConstraint] = controls['weirdness_constraint'] if controls['weirdness_constraint']
+      body[:variety] = controls['variety'] if controls['variety']
+    end
     post_for_task_id('/api/v1/generate', **body)
   end
 
