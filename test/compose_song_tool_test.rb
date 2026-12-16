@@ -255,6 +255,32 @@ class ComposeSongToolTest < BotTest
     assert_equal 'V6_WILD', last_song_params['model']
   end
 
+  def test_midi_mix_requires_explicit_vocal_score_and_valid_cues
+    args = { 'midi_mix' => true, 'midi_bpm' => 120, 'midi_bars' => ['3/4 3 C3,E3,G3'] * 4,
+             'midi_cues' => ['1 Море', '3 Парус'], 'lyrics' => "Море тихое\nПарус белый" }
+    ctx = { request_text: 'Спой женским голосом точно по MIDI' }
+    [args.merge('instrumental' => true), args.except('midi_bars'), args.merge('midi_cues' => ['1 Лес']),
+     args.merge('midi_cues' => ['3 Море', '2 Парус']), args.merge('midi_cues' => ['5 Парус']),
+     args.merge('midi_bpm' => 240)].each { |bad| assert_kind_of String, call_tool(bad, context: ctx) }
+    assert_kind_of String, call_tool(args, context: ctx.merge(original_request_text: 'Теперь без MIDI'))
+    assert_equal 0, BackgroundTask.count
+    result = call_tool(args, context: ctx)
+    assert_includes result.user_text, 'Сведу вокал'
+    assert_equal true, last_song_params['midi_mix']
+    assert_equal 'f', last_song_params.dig('controls', 'vocal_gender')
+    assert_equal %w[midi_bars midi_bpm midi_cues], last_song_params['midi'].keys.sort
+  end
+
+  def test_mix_opt_in_respects_reference_only_and_keep_backing_requests
+    args = { 'midi_mix' => true, 'midi_bpm' => 120, 'midi_bars' => ['4/4 4 C3'] * 4,
+             'midi_cues' => ['1 Море'], 'lyrics' => 'Море тихое' }
+    call_tool(args, context: { request_text: 'Сохрани MIDI-фонограмму, спой песню' })
+    assert last_song_params['midi_mix']
+    call_tool(args.merge('midi_mix' => false), context: { request_text: 'Спой с MIDI-референсом' })
+    refute last_song_params.key?('midi_mix')
+    refute last_song_params['midi'].key?('midi_cues')
+  end
+
   def test_explicit_midi_keeps_supplied_words_and_chorus
     score = { 'midi_bpm' => 120, 'midi_bars' => ['4/4 2+2 - | C4:3/8 D4:1/8 -:1/2', '@80 3/4 3 D3,F3,A3'] }
     %w[lyrics chorus].each do |field|

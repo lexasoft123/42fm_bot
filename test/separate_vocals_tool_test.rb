@@ -28,6 +28,13 @@ class SeparateVocalsToolTest < BotTest
   CHAT = -1234567897
   TG_URL = 'https://api.telegram.org/file/botX:Y/music/file_9.mp3'.freeze
 
+  def test_local_mix_cannot_silently_select_unmixed_provider_source
+    song = make_song(external_id: 'cover-local', title: 'Луна')
+    song.update!(params: { midi_mix: true }.to_json)
+    assert_includes call_tool({ 'suno_task_id' => 'cover-local', 'mode' => 'vocals' }), 'MIDI'
+    assert_equal 1, BackgroundTask.count
+  end
+
   def setup
     super
     @tool = Agent::ToolRegistry.find('separate_vocals')

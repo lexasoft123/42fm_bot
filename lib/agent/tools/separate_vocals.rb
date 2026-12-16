@@ -51,7 +51,7 @@ module SeparateVocalsTool
   def suno_source(task_id, clip_index, task)
     p = task&.params_hash || {}
     { kind: :suno, task_id: task_id, clip_index: clip_index,
-      title: p['title'], performer: p['artist'].to_s }
+      title: p['title'], performer: p['artist'].to_s, midi_mix: p['midi_mix'] }.compact
   end
 
   def audio_source(audio)
@@ -189,6 +189,9 @@ Agent::ToolRegistry.register(
     # the limit check): a rate-limited deferral must record WHICH track, so
     # the cron retry — which has no audio/reply context — re-selects it.
     source = SeparateVocalsTool.resolve_source(args, ctx)
+    if source && source[:midi_mix]
+      next 'В Suno хранится исходный кавер. Для разделения MIDI-микса прикрепи сам файл.'
+    end
     role = ctx[:user]&.role
     unless source
       unless RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)

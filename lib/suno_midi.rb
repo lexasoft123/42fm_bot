@@ -10,10 +10,26 @@ class SunoMidi
     new(score).render
   end
 
-  def initialize(score)
+  # Use the same parsed events for the local audio render and the MIDI file.
+  def self.performance(score)
+    new(score, mix: true).performance
+  end
+
+  def performance
+    @notes = []
+    @starts = []
+    @seconds = 0.0
+    render
+    raise ArgumentError, 'Длина MIDI для сведения — от 6 до 480 секунд.' unless @seconds.between?(6, 480.001)
+
+    { notes: @notes, bars: @starts, duration: @seconds }
+  end
+
+  def initialize(score, mix: false)
     @bars = score['midi_bars']
     @bpm = score['midi_bpm']
-    raise ArgumentError, 'MIDI: укажи от 1 до 64 тактов.' unless @bars.is_a?(Array) && @bars.size.between?(1, 64)
+    limit = mix ? 256 : 64
+    raise ArgumentError, "MIDI: укажи от 1 до #{limit} тактов." unless @bars.is_a?(Array) && @bars.size.between?(1, limit)
     @track = ''.b
     @tick = @last = 0
   end
@@ -46,6 +62,7 @@ class SunoMidi
       raise ArgumentError, 'MIDI: темп в четвертях в минуту должен быть от 20 до 400.'
     end
     micros = (60_000_000.0 / bpm).round
+    @tick_seconds = micros / 1_000_000.0 / PPQ
     event(@tick, 255, 81, 3, micros >> 16, (micros >> 8) & 255, micros & 255)
   end
 
@@ -127,6 +144,22 @@ class SunoMidi
     end
     events.keys.sort.each do |time|
       events[time].each { |bytes| event(@tick + time, *bytes) }
+    end
+    if @notes
+      @starts << @seconds
+      active = {}
+      events.keys.sort.each do |time|
+        events[time].each do |status, pitch, velocity|
+          key = [status & 15, pitch]
+          if velocity.positive?
+            active[key] = [time, velocity]
+          else
+            start, strength = active.delete(key)
+            @notes << [@seconds + start * @tick_seconds, (time - start) * @tick_seconds, key.first, pitch, strength]
+          end
+        end
+      end
+      @seconds += length * @tick_seconds
     end
     @tick += length
   end

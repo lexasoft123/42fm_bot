@@ -97,6 +97,41 @@ class SunoClientTest < Minitest::Test
     assert bytes.end_with?([0x81, 0x70, 129, 60, 0, 0, 137, 37, 0, 0x81, 0x70, 255, 47, 0].pack('C*'))
   end
 
+  def test_mix_render_keeps_tempo_meter_rest_and_dotted_duration
+    score = { 'midi_bpm' => 120, 'midi_bars' => ['3/4 3 - | C4:3/8 -:3/8', '@80 4/4 4 D3', '@120 4/4 4 F3'] }
+    render = SunoMidi.performance(score)
+    assert_equal [0, 1.5, 4.5], render[:bars]
+    assert_equal 6.5, render[:duration]
+    assert_includes render[:notes], [0, 0.75, 1, 60, 86]
+    refute render[:notes].any? { |time, length, *| time < 1.5 && time + length > 0.75 }
+    assert_raises(ArgumentError) { SunoMidi.performance(score.merge('midi_bars' => ['@20 16/2 16 G3'] * 8)) }
+    long = score.merge('midi_bars' => ['3/4 3 G3'] * 100)
+    assert_raises(ArgumentError) { SunoMidi.render(long) }
+    assert_equal 150, SunoMidi.performance(long)[:duration]
+  end
+
+  def test_midi_mix_audio_upload_and_cover_preserve_lyrics_and_voice
+    captured = []
+    client = SunoClient.new
+    url = 'https://tempfile.redpandaai.co/audio/a.mp3'
+    with_stubbed_post(captured: captured, body: { 'success' => true, 'data' => { 'downloadUrl' => url } }) do
+      assert_equal url, client.upload_backing('mp3')
+      assert_equal 'data:audio/mpeg;base64,bXAz', captured.last[:body]['base64Data']
+    end
+    with_stubbed_post(captured: captured) do
+      client.cover_audio(upload_url: url, style: 'pop', title: 'Moon', prompt: 'Луна', custom_mode: true,
+                         vocal_gender: 'f', mix_controls: {})
+      body = captured.last[:body]
+      assert_equal [true, false, 'Луна', 'Луна', 'f', 1.0, 0.15, 0.1],
+        body.values_at('customMode', 'instrumental', 'lyrics', 'prompt', 'vocalGender', 'audioWeight', 'styleWeight', 'weirdnessConstraint')
+      refute body.key?('midiUrls')
+    end
+    with_stubbed_post(captured: captured, body: { 'code' => 200, 'data' => { 'alignedWords' => [1] } }) do
+      assert_equal [1], client.aligned_words('a', 'b')
+      assert_equal({ 'taskId' => 'a', 'audioId' => 'b' }, captured.last[:body])
+    end
+  end
+
   def test_midi_upload_then_non_custom_generation_omits_custom_options
     captured = []
     url = 'https://tempfile.redpandaai.co/midi/ex.mid'

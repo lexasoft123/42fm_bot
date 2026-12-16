@@ -23,6 +23,13 @@ require_relative '../lib/agent/tools/convert_to_wav'
 class ConvertToWavToolTest < BotTest
   CHAT = -1234567893
 
+  def test_local_mix_cannot_silently_select_unmixed_provider_source
+    song = make_song(external_id: 'cover-local', title: 'Луна')
+    song.update!(params: { midi_mix: true }.to_json)
+    assert_includes call_tool({ 'suno_task_id' => 'cover-local', 'mode' => 'vocals' }), 'MIDI'
+    assert_equal 1, BackgroundTask.count
+  end
+
   def setup
     super
     @tool = Agent::ToolRegistry.find('convert_to_wav')

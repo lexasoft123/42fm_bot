@@ -50,6 +50,11 @@ Agent::ToolRegistry.register(
       suno_task_id = source.external_id
     end
 
+    source ||= BackgroundTask.find_by(chat_id: ctx[:chat_id], external_id: suno_task_id)
+    if source&.params_hash&.dig('midi_mix')
+      next 'Suno может вернуть только исходный кавер, без локального MIDI-сведения. WAV не заказан.'
+    end
+
     clip_index = (args['clip_index'] || 1).to_i
     clip_index = 1 unless [1, 2].include?(clip_index)
 

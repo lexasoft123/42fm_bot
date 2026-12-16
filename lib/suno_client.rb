@@ -178,12 +178,20 @@ class SunoClient
   # The provider stores uploads for three days. Generate a fresh reference
   # before each new submit, including retries, without persisting bearer URLs.
   def upload_midi(score)
-    raise UnsupportedOptions, 'MIDI upload requires SunoAPI.org' unless @base_url == 'https://api.sunoapi.org'
+    upload_reference(SunoMidi.render(score), 'midi', 'mid', 'midi')
+  end
 
-    payload = { base64Data: "data:audio/midi;base64,#{Base64.strict_encode64(SunoMidi.render(score))}",
-                uploadPath: 'midi', fileName: "#{SecureRandom.uuid}.mid" }
+  def upload_backing(mp3)
+    upload_reference(mp3, 'audio', 'mp3', 'mpeg')
+  end
+
+  def upload_reference(bytes, folder, extension, subtype)
+    raise UnsupportedOptions, 'Reference upload requires SunoAPI.org' unless @base_url == 'https://api.sunoapi.org'
+
+    payload = { base64Data: "data:audio/#{subtype};base64,#{Base64.strict_encode64(bytes)}",
+                uploadPath: folder, fileName: "#{SecureRandom.uuid}.#{extension}" }
     response = HTTParty.post('https://sunoapiorg.redpandaai.co/api/file-base64-upload',
-                             body: payload.to_json, headers: headers, timeout: 30, no_follow: true)
+                             body: payload.to_json, headers: headers, timeout: 90, no_follow: true)
     data = response.parsed_response
     unless response.code == 200 && data.is_a?(Hash) && data['success'] == true
       code = response.code == 200 && data.is_a?(Hash) ? data['code'] : response.code
@@ -193,6 +201,18 @@ class SunoClient
     url = data.dig('data', 'downloadUrl').to_s
     raise 'Suno MIDI upload returned invalid URL' unless url.match?(%r{\Ahttps://(?:tempfile|sunoapiorg)\.redpandaai\.co/\S+\z}i)
     url
+  end
+
+  private :upload_reference
+
+  def aligned_words(task_id, audio_id)
+    response = HTTParty.post("#{@base_url}/api/v1/generate/get-timestamped-lyrics",
+      body: { taskId: task_id, audioId: audio_id }.to_json, headers: headers, timeout: 30, no_follow: true)
+    data = response.parsed_response
+    words = data.dig('data', 'alignedWords') if response.code == 200 && data.is_a?(Hash) && data['code'] == 200
+    raise 'No Suno lyric timing' unless words.is_a?(Array) && words.size.between?(1, 6000)
+
+    words
   end
 
   def submit(title:, lyrics:, tags:, negative_tags: '', instrumental: false, model: nil, max_mode: false,
@@ -254,13 +274,19 @@ class SunoClient
   # `instrumental: true` skips vocals entirely; `prompt` then describes mood/
   # instrumentation only (no vocals to sing).
   def cover_audio(upload_url:, style:, title:, prompt:, custom_mode:,
-                  negative_tags: '', vocal_gender: nil, instrumental: false, model: nil, max_mode: false)
+                  negative_tags: '', vocal_gender: nil, instrumental: false, model: nil, max_mode: false,
+                  mix_controls: nil)
     body = { uploadUrl: upload_url, customMode: custom_mode, instrumental: instrumental,
              style: style, title: title, prompt: prompt,
              **generation_options(model, max_mode), callBackUrl: 'https://example.com/noop' }
     body[:lyrics] = prompt if custom_mode && !instrumental && !prompt.to_s.empty?
     body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
     body[:vocalGender]  = vocal_gender  if vocal_gender && !instrumental
+    if mix_controls
+      body[:audioWeight] = 1.0
+      body[:styleWeight] = mix_controls.fetch('style_weight', 0.15)
+      body[:weirdnessConstraint] = mix_controls.fetch('weirdness_constraint', 0.10)
+    end
     post_for_task_id('/api/v1/generate/upload-cover', **body)
   end
 
@@ -491,7 +517,7 @@ class SunoClient
         # The delivery handler compares fallback text with the original brief.
         # `model_name`: which model Suno actually ran — logged and kept in
         # the task result so a model switch can be verified from prod data.
-        { audio_url: song['audioUrl'] || song['audio_url'],
+        { audio_id: song['id'], audio_url: song['audioUrl'] || song['audio_url'],
           title: song['title'], duration: song['duration'],
           lyrics: song['lyrics'].to_s.empty? ? song['prompt'] : song['lyrics'],
           model_name: song['modelName'] || song['model_name'] }

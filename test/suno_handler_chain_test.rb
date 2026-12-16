@@ -109,6 +109,97 @@ class SunoHandlerChainTest < BotTest
       artist: 'M83', instrumental: false, limit: 1000)
   end
 
+  def test_midi_mix_phrase_positions_include_split_syllables_and_repeated_sections
+    lyrics = "[Verse]\nМо́ре спит\nМоре спит"
+    score = { 'midi_bars' => ['4/4 4 C3'] * 6, 'midi_cues' => ['2 Море', '5 Море'] }
+    points = SunoMidiMix.cues(score, lyrics)
+    assert_equal [[0, 1], [8, 4]], points
+    words = ["[Verse]\nМо́", "ре спит\n", 'Море ', 'спит'].each_with_index.map do |word, i|
+      { 'word' => word, 'startS' => i, 'endS' => i + 0.8, 'success' => true }
+    end
+    assert_equal [[0, 1.8, 2], [2, 3.8, 8]], SunoMidiMix.timing(words, lyrics, points, [0,2,4,6,8,10])
+    assert_raises(RuntimeError) { SunoMidiMix.timing(words.drop(1), lyrics, points, [0,2,4,6,8,10]) }
+    assert_equal [[0, 0], [8, 3]], SunoMidiMix.cues(score.except('midi_cues'), lyrics)
+  end
+
+  def test_midi_mix_cue_starts_at_a_whole_word
+    score = { 'midi_bars' => %w[a b c], 'midi_cues' => ['3 На'] }
+    assert_equal [[0, 0], [6, 2]], SunoMidiMix.cues(score, "Страна\nНа реке")
+    assert_raises(ArgumentError) { SunoMidiMix.cues(score, "Страна\nНад рекой") }
+  end
+
+  def test_midi_mix_transient_fetch_is_bounded_and_keeps_paid_cover
+    task = make_song_task(with_cover_art: false)
+    task.update!(params: { midi_mix: true, delivery_result: [{ audio_url: 'https://cdn/song' }] }.to_json)
+    api = DeliveryApi.new
+    SunoMidiMix.stub(:poll, ->(_) { raise SunoMidiMix::FetchError }) do
+      2.times { assert_equal :pending, @handler.call(BackgroundTask.find(task.id), api) }
+      item = BackgroundTask.find(task.id)
+      assert_equal 2, item.retry_count
+      assert_equal 'sun-task-123', item.external_id
+      assert_equal :failed, @handler.call(item, api)
+    end
+    assert_empty api.groups
+  end
+
+  def test_completed_mix_is_reused_until_telegram_receipt
+    key = [123, :mix]
+    assert_nil SunoMidiMix.poll(key) { %w[a b] }
+    SunoMidiMix::JOBS.fetch(key).first.wait(2)
+    2.times { assert_equal %w[a b], SunoMidiMix.poll(key) { flunk 'repeated separation' } }
+  ensure
+    SunoMidiMix.release(key.first)
+  end
+
+  def test_midi_mix_waits_for_both_mixes_and_never_resends_from_receipt
+    params = { title: 'Тест', lyrics: 'Волна', tags: 'pop', model: 'V6_1', midi_mix: true, controls: { vocal_gender: 'm' },
+               midi: { midi_bpm: 120, midi_bars: ['4/4 4 C3'] * 4 }, forum_thread_id: 75 }
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, params: params.to_json)
+    client = Object.new
+    calls = []
+    client.define_singleton_method(:upload_backing) { |bytes| calls << bytes; 'https://cdn/input' }
+    client.define_singleton_method(:cover_audio) { |**kwargs| calls << kwargs; 'cover1' }
+    client.define_singleton_method(:poll_once) { |_| [1,2].map { |i| { audio_url: "https://cdn/#{i}", audio_id: i.to_s } } }
+    api = DeliveryApi.new
+    uploads = []
+    api.define_singleton_method(:sendMediaGroup) do |**kwargs|
+      uploads.concat([:audio0, :audio1].map { |key| File.binread(kwargs[key].local_path) })
+      super(**kwargs)
+    end
+    run = -> { @handler.call(BackgroundTask.find(task.id), api) }
+    responses = [nil, 'score', nil, %w[mixed1 mixed2]]
+    SunoClient.stub(:new, client) do
+      SunoMidiMix.stub(:poll, ->(_) { responses.shift }) do
+        4.times { assert_equal :pending, run.call }
+        assert_empty api.groups
+        assert_equal :pending, run.call
+        assert_equal :pending, run.call
+        assert_equal :done, run.call
+      end
+    end
+    assert_equal 'score', calls.first
+    assert_equal 2, calls.length
+    assert_equal ['Волна', 'm', true], calls.last.values_at(:prompt, :vocal_gender, :custom_mode)
+    assert_equal %w[mixed1 mixed2], uploads
+    assert_equal 75, api.groups.first[:message_thread_id]
+    assert_equal 8, BackgroundTask.find(task.id).params_hash.dig('delivery_result', 0, 'duration')
+    refute_includes BackgroundTask.find(task.id).params, 'https://'
+  end
+
+  def test_failed_midi_mix_does_not_send_raw_covers_or_rebill
+    task = make_song_task(with_cover_art: false)
+    task.update!(params: { midi_mix: true, delivery_result: [{ audio_url: 'https://cdn/song' }] }.to_json)
+    api = DeliveryApi.new
+    SunoMidiMix.stub(:poll, ->(_) { raise 'alignment failed' }) do
+      assert_equal :failed, @handler.call(BackgroundTask.find(task.id), api)
+    end
+    assert_empty api.groups
+    item = BackgroundTask.find(task.id)
+    assert_equal 'failed', item.status
+    assert_equal 'sun-task-123', item.external_id
+    refute_includes item.params, 'https://'
+  end
+
   def test_midi_vocal_submission_keeps_exact_lyrics_and_validates_chorus_before_upload
     lyrics = "[Verse]\nБа́совый ключ\n[Chorus]\nС го́лоса в но́ту"
     score = { 'midi_bpm' => 120, 'midi_bars' => ['4/4 4 C3', '@80 4/4 4 G3'] }

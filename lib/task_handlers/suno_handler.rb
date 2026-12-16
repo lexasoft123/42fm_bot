@@ -229,7 +229,19 @@ class SunoTaskHandler
       prepare_song(task, p, genre: genre, artist: artist, title: title, instrumental: instrumental)
       client = SunoClient.new
       submission = song_submission(p)
-      submission[:midi_url] = client.upload_midi(p['midi']) if p['midi']
+      if p['midi_mix']
+        performance = SunoMidi.performance(p.fetch('midi'))
+        SunoMidiMix.cues(p['midi'], p['lyrics'])
+        backing = SunoMidiMix.poll([task.id, :render]) { SunoMidiMix.run(performance) }
+        return :pending unless backing
+
+        submission = { upload_url: client.upload_backing(backing), custom_mode: true, prompt: p['lyrics'],
+                       title: p['title'], style: p['tags'], negative_tags: p['negative_tags'],
+                       vocal_gender: p.dig('controls', 'vocal_gender'), model: p['submit_model'],
+                       max_mode: p['max_mode'] == true, mix_controls: p.fetch('controls', {}) }
+      elsif p['midi']
+        submission[:midi_url] = client.upload_midi(p['midi'])
+      end
     rescue ComposerRefused
       mark_failed_and_notify(task, api, 'composer_refused')
       return :failed
@@ -243,7 +255,7 @@ class SunoTaskHandler
     p['submit_in_flight'] = true
     ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
     begin
-      suno_task_id = client.submit(**submission)
+      suno_task_id = p['midi_mix'] ? client.cover_audio(**submission) : client.submit(**submission)
     rescue => e
       return unknown_song_submit(task, api, error_detail: e.class.name) unless known_song_submit_failure?(e)
 
@@ -271,7 +283,7 @@ class SunoTaskHandler
     return true if error.is_a?(SunoClient::UnsupportedOptions)
     return true if TaskDeliveryErrors.pre_send_connection_error?(error)
 
-    code = error.message[/\ASuno \/api\/v1\/generate failed: (?:code=)?(4\d{2})(?=\s|\z)/, 1].to_i
+    code = error.message[/\ASuno \/api\/v1\/generate(?:\/upload-cover)? failed: (?:code=)?(4\d{2})(?=\s|\z)/, 1].to_i
     SunoClient::PERMANENT_SUBMIT_CODES.include?(code) || [405, 430, 455].include?(code)
   end
 
@@ -383,6 +395,7 @@ class SunoTaskHandler
     when :retry
       # SUCCESS without clips — a worker hiccup; a fresh job fixes it for
       # every task type.
+      return handle_generation_failure(task, api, 'empty result') if task.params_hash['midi_mix']
       resubmit_or_fail(task, api)
     when :failed
       mark_failed_and_notify(task, api, 'suno_failed')
@@ -497,6 +510,7 @@ class SunoTaskHandler
     'suno_add_vocals'  => 'Не удалось добавить вокал',
   }.freeze
   QUEUED_FAILURE_NOTICES = {
+    'midi_mix_failed' => 'Не удалось совместить оба вокальных дубля с партитурой. Исходные каверы не отправляю. Повторно генерацию не запускал.',
     'submit_outcome_unknown' => 'Suno не подтвердил запуск песни. Повторный запуск может списать кредиты.',
     'memory_sources_changed' => 'Факты из памяти чата изменились. Песня не запущена. Повтори запрос, чтобы поискать сведения заново.',
   }.freeze
@@ -824,6 +838,16 @@ class SunoTaskHandler
     PROMPT
   end
 
+  def mixed_audio(task, params)
+    id = task.external_id
+    SunoMidiMix.poll([task.id, :mix]) { SunoMidiMix.build(id, params) }
+  rescue SunoMidiMix::FetchError
+    retry_suno_delivery(task, 'mix_fetch_failures') ? nil : :failed
+  rescue StandardError => e
+    LOGGER.warn "Suno MIDI mix task=#{task.id} failed: #{e.class}"
+    :failed
+  end
+
   def deliver_cached_audio(task, api)
     params = task.params_hash
     clips = params['delivery_result']
@@ -836,13 +860,28 @@ class SunoTaskHandler
     caption += "\n🎸 #{CGI.escapeHTML(params['genre'].to_s)}" if params['genre']
     caption += " (#{CGI.escapeHTML(artist)})" if artist != ''
 
+    if params['midi_mix']
+      mixes = mixed_audio(task, params)
+      return :pending unless mixes
+      if mixes == :failed
+        mark_failed_and_notify(task, api, 'midi_mix_failed')
+        return :failed
+      end
+      caption += "\nВокал Suno • сведение с MIDI"
+    end
     temp_files = []
     media = []
 
     clips.each_with_index do |clip, i|
       clip_title = task.task_type == 'suno_generate' ? title : (clip['title'].presence || title)
       filename = build_filename(performer, clip_title, i + 1, clips.size)
-      tmp = download_to_tempfile(clip['audio_url'], filename, chat_id: chat_id)
+      if mixes
+        tmp = Tempfile.new(['suno-mix', '.mp3'], binmode: true)
+        tmp.write(mixes.fetch(i))
+        tmp.rewind
+      else
+        tmp = download_to_tempfile(clip['audio_url'], filename, chat_id: chat_id)
+      end
       next unless tmp
 
       temp_files << { file: tmp, name: filename }
@@ -882,6 +921,10 @@ class SunoTaskHandler
       notify_delivery_failed(task, api, title)
       return :failed
     end
+    if mixes
+      duration = SunoMidi.performance(params['midi'])[:duration]
+      clips.each { |clip| clip.merge!('duration' => duration, 'midi_mix' => true) }
+    end
     cache_suno_delivery_receipt(task, messages) ? :pending : :failed
   rescue => e
     cleanup_audio_tempfiles(temp_files || [])
@@ -889,6 +932,10 @@ class SunoTaskHandler
     return :pending if retry_suno_delivery(task, 'delivery_failures')
     notify_delivery_failed(task, api, title)
     :failed
+  ensure
+    if params && params['midi_mix'] && (task.status == 'failed' || suno_delivery_receipt(task))
+      SunoMidiMix.release(task.id)
+    end
   end
 
   def persist_audio_receipt(task, api)
