@@ -205,16 +205,6 @@ class SunoClient
 
   private :upload_reference
 
-  def aligned_words(task_id, audio_id)
-    response = HTTParty.post("#{@base_url}/api/v1/generate/get-timestamped-lyrics",
-      body: { taskId: task_id, audioId: audio_id }.to_json, headers: headers, timeout: 30, no_follow: true)
-    data = response.parsed_response
-    words = data.dig('data', 'alignedWords') if response.code == 200 && data.is_a?(Hash) && data['code'] == 200
-    raise 'No Suno lyric timing' unless words.is_a?(Array) && words.size.between?(1, 6000)
-
-    words
-  end
-
   def submit(title:, lyrics:, tags:, negative_tags: '', instrumental: false, model: nil, max_mode: false,
              controls: {}, midi_url: nil)
     body = { customMode: !midi_url, style: tags, **generation_options(model, max_mode),
@@ -275,17 +265,17 @@ class SunoClient
   # instrumentation only (no vocals to sing).
   def cover_audio(upload_url:, style:, title:, prompt:, custom_mode:,
                   negative_tags: '', vocal_gender: nil, instrumental: false, model: nil, max_mode: false,
-                  mix_controls: nil)
+                  guide_controls: nil)
     body = { uploadUrl: upload_url, customMode: custom_mode, instrumental: instrumental,
              style: style, title: title, prompt: prompt,
              **generation_options(model, max_mode), callBackUrl: 'https://example.com/noop' }
     body[:lyrics] = prompt if custom_mode && !instrumental && !prompt.to_s.empty?
     body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
     body[:vocalGender]  = vocal_gender  if vocal_gender && !instrumental
-    if mix_controls
+    if guide_controls
       body[:audioWeight] = 1.0
-      body[:styleWeight] = mix_controls.fetch('style_weight', 0.15)
-      body[:weirdnessConstraint] = mix_controls.fetch('weirdness_constraint', 0.10)
+      body[:styleWeight] = guide_controls.fetch('style_weight', 0.15)
+      body[:weirdnessConstraint] = guide_controls.fetch('weirdness_constraint', 0.10)
     end
     post_for_task_id('/api/v1/generate/upload-cover', **body)
   end

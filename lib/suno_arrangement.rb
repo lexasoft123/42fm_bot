@@ -1,5 +1,5 @@
 require_relative 'suno_midi'
-require_relative 'suno_midi_mix'
+require_relative 'suno_guide'
 
 module SunoArrangement
   module_function
@@ -108,8 +108,8 @@ module SunoArrangement
   def options(args, instrumental:)
     controls = args.slice(*CONTROLS).compact
     controls.delete('vocal_gender') if instrumental || controls['vocal_gender'] == ''
-    if args['midi_mix'] == true
-      raise ArgumentError, 'Для сведения с MIDI нужен вокал без variety.' if instrumental || controls.key?('variety')
+    if args['score_cover'] == true
+      raise ArgumentError, 'Для кавера по партитуре нужен вокал без variety.' if instrumental || controls.key?('variety')
     elsif args.slice('midi_bars', 'midi_bpm').compact.any?
       if args['max_mode'] == true || controls.any?
         raise ArgumentError, 'MIDI несовместим с Max Mode, vocal_gender, style_weight, weirdness_constraint и variety.'
@@ -132,7 +132,7 @@ module SunoArrangement
     if controls.key?('vocal_gender') && !%w[m f].include?(controls['vocal_gender'])
       raise ArgumentError, 'vocal_gender: m или f.'
     end
-    return { 'midi_mix' => true, 'controls' => controls } if args['midi_mix'] == true
+    return { 'score_cover' => true, 'controls' => controls } if args['score_cover'] == true
 
     requirements = args['music_requirements'].to_s
     controls = PRESET.merge(controls) unless requirements.strip.empty?

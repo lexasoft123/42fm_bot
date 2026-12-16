@@ -1869,7 +1869,7 @@ class SunoSendAudioDeliveryTest < BotTest
     require_relative '../lib/task_handlers/suno_handler'
     @handler = SunoTaskHandler.new
     @handler.define_singleton_method(:sleep) { |_| } # skip retry backoff
-    @handler.define_singleton_method(:download_to_tempfile) do |_url, _name, chat_id: nil, suffix: '.mp3'|
+    @handler.define_singleton_method(:download_to_tempfile) do |_url, _name, suffix: '.mp3', **_|
       tmp = Tempfile.new(['clip', suffix])
       tmp.binmode
       tmp.write('x' * 16)

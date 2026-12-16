@@ -41,6 +41,13 @@ class SunoTaskHandler
   UPLOAD_TASK_TYPES = %w[suno_cover_audio suno_add_vocals].freeze
 
   def call(task, api)
+    # Resume in-flight covers with native delivery. Already accepted local
+    # mixes keep their original provenance for WAV and stem lookups.
+    params = task.params_hash
+    if params['midi_mix'] && !suno_delivery_receipt(task)
+      params['score_cover'] = params.delete('midi_mix')
+      task.update!(params: params.to_json)
+    end
     if suno_delivery_receipt(task)
       persist_audio_receipt(task, api)
     elsif suno_delivery_result(task)
@@ -233,17 +240,15 @@ class SunoTaskHandler
       prepare_song(task, p, genre: genre, artist: artist, title: title, instrumental: instrumental)
       client = SunoClient.new
       submission = song_submission(p)
-      if p['midi_mix']
-        performance = SunoMidi.performance(p.fetch('midi'))
-        SunoMidiMix.cues(p['midi'], p['lyrics'])
-        backing = SunoMidiMix.poll([task.id, :render]) { SunoMidiMix.run(performance) }
+      if p['score_cover']
+        backing = SunoGuide.poll(task.id) { SunoGuide.run(SunoGuide.prepare(p.fetch('midi'), p.fetch('lyrics'))) }
         return :waiting if backing == :waiting
         return :pending unless backing
 
         submission = { upload_url: client.upload_backing(backing), custom_mode: true, prompt: p['lyrics'],
                        title: p['title'], style: p['tags'], negative_tags: p['negative_tags'],
                        vocal_gender: p.dig('controls', 'vocal_gender'), model: p['submit_model'],
-                       max_mode: p['max_mode'] == true, mix_controls: p.fetch('controls', {}) }
+                       max_mode: p['max_mode'] == true, guide_controls: p.fetch('controls', {}) }
       elsif p['midi']
         submission[:midi_url] = client.upload_midi(p['midi'])
       end
@@ -260,7 +265,7 @@ class SunoTaskHandler
     p['submit_in_flight'] = true
     ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
     begin
-      suno_task_id = p['midi_mix'] ? client.cover_audio(**submission) : client.submit(**submission)
+      suno_task_id = p['score_cover'] ? client.cover_audio(**submission) : client.submit(**submission)
     rescue => e
       return unknown_song_submit(task, api, error_detail: e.class.name) unless known_song_submit_failure?(e)
 
@@ -335,7 +340,7 @@ class SunoTaskHandler
     return if p['song_prepared'] == true
 
     prepared = prepare_draft(task, p, genre: genre, artist: artist, title: title, instrumental: instrumental)
-    if p['midi_mix'] && !p['midi']
+    if p['score_cover'] && !p['midi']
       # Persist the draft before the separate score call. Retry only the
       # score, even if a worker restarts between these two requests.
       unless p['draft_prepared']
@@ -417,7 +422,7 @@ class SunoTaskHandler
     when :retry
       # SUCCESS without clips — a worker hiccup; a fresh job fixes it for
       # every task type.
-      return handle_generation_failure(task, api, 'empty result') if task.params_hash['midi_mix']
+      return handle_generation_failure(task, api, 'empty result') if task.params_hash['score_cover']
       resubmit_or_fail(task, api)
     when :failed
       mark_failed_and_notify(task, api, 'suno_failed')
@@ -532,7 +537,7 @@ class SunoTaskHandler
     'suno_add_vocals'  => 'Не удалось добавить вокал',
   }.freeze
   QUEUED_FAILURE_NOTICES = {
-    'midi_mix_failed' => 'Не удалось подстроить ритм обоих дублей по партитуре. Исходные каверы не отправляю. Повторно генерацию не запускал.',
+
     'submit_outcome_unknown' => 'Suno не подтвердил запуск песни. Повторный запуск может списать кредиты.',
     'memory_sources_changed' => 'Факты из памяти чата изменились. Песня не запущена. Повтори запрос, чтобы поискать сведения заново.',
   }.freeze
@@ -710,19 +715,24 @@ class SunoTaskHandler
       начальную и конечную фактуры. Выдели остановки концом строки и отдельной паузой [Break].
       Различай внезапную смену темпа и постепенное изменение. Дай новому темпу несколько тактов.
       Для каждого заданного размера укажи рисунок акцентов в сопровождении и отведи целую секцию.
+      Привяжи смены к границам секций. Укажи размер, группировку и заданный BPM прямо в заголовке.
+      Например, [Bridge: 3/4, bass on one, two light chords]. Для ritenuto укажи резкий переход
+      на медленный пульс и его длину, а при возврате пометь следующую секцию [Chorus: a tempo].
+      Длительности с паузами демонстрируй в отдельном инструментальном ответе между фразами.
+      Не добавляй смены и примеры, которых нет в заявке.
     PROMPT
   end
 
   # Plan after the final words are known, so a revision or a repeated
   # chorus cannot shift the phrase anchors. Save with the prepared song.
   def compose_score(brief, task)
-    lines = SunoMidiMix.sung_lines(brief.fetch('lyrics'))
+    lines = SunoGuide.sung_lines(brief.fetch('lyrics'))
     raise 'Empty vocal score' if lines.empty?
 
     phrases = lines.each_slice((lines.size / 128.0).ceil).map { |group| group.join(' ') }
     bar = { type: 'string', pattern: SunoMidi::BAR_PATTERN }
     index = { type: 'integer', minimum: 1, maximum: phrases.size }
-    level = { type: 'string', enum: SunoMidiMix::LEVELS }
+    level = { type: 'string', enum: SunoGuide::LEVELS }
     span = { 'first' => index, 'last' => index, 'from' => level, 'to' => level }
     fields = { 'dynamics' => { type: 'array', maxItems: 64, items: { type: 'object', properties: span,
                                required: span.keys, additionalProperties: false } },
@@ -740,7 +750,7 @@ class SunoTaskHandler
       midi_bpm — начальный темп в четвертях в минуту (20–400).
       В intro запиши только такты запрошенного инструментального вступления, иначе пустой массив.
       В phrases запиши ровно #{phrases.size} массивов тактов, по одному для каждой фразы в таком порядке:
-      #{JSON.generate(phrases.map { |words| [words, SunoMidiMix.syllables(words)] })} (текст и число слогов)
+      #{JSON.generate(phrases.map { |words| [words, SunoGuide.syllables(words)] })} (текст и число слогов)
       В dynamics передай все заданные изменения громкости. Без указаний — []. first и last — номера
       фраз в списке выше с 1 включительно, не номера тактов. Задай from и to одинаковыми для постоянного
       уровня, от pp до ff для crescendo и наоборот для diminuendo. Отдельно укажи тихие и громкие фразы.
@@ -754,7 +764,12 @@ class SunoTaskHandler
       Достаточно одного аккорда на такт. Пиши только ноты с октавами без пробелов после запятых.
       Не добавляй комментарии. Для смены темпа ставь @BPM перед размером, например
       "@80 4/4 4 C3,E3,G3". Для ritenuto замедлись сразу, для возврата восстанови исходный темп.
+      Соблюдай границы и число тактов из ремарок, включая crescendo, diminuendo и ritenuto.
+      Не объединяй в такт строки с разным размером, темпом или динамикой. При смене метра
+      дай новому пульсу установиться до следующей смены, если длина не задана.
       Не добавляй мелодию, кроме явно заданных примеров длительностей.
+      Если нужно показать паузу, оставь её без аккорда. Помести инструментальный ответ
+      в конец группы тактов предшествующей фразы, оставив время на её пение.
       Заданные длительности сыграй нотами после |, пауза — дефис, сумма точно равна такту.
       Пример "4/4 4 - | C4:3/8 G4:1/8 -:1/2". Длительности — доли целой ноты.
       Для паузы на весь такт пиши "4/4 4 - | -:1/1", не оставляй дефис без нот или пауз.
@@ -781,11 +796,11 @@ class SunoTaskHandler
       end
     end
     score = { 'midi_bpm' => data.fetch('midi_bpm'), 'midi_bars' => bars, 'midi_cues' => cues }
-    dynamics = SunoMidiMix.dynamics(data.fetch('dynamics', []), phrases)
+    dynamics = SunoGuide.dynamics(data.fetch('dynamics', []), phrases)
     raise InvalidScore, 'Missing dynamics' if brief['vocal_timing'] == 'dynamics' && dynamics.empty?
     score['midi_dynamics'] = dynamics unless dynamics.empty?
     SunoMidi.performance(score, brief)
-    SunoMidiMix.cues(score, brief.fetch('lyrics'))
+    SunoGuide.cues(score, brief.fetch('lyrics'))
     score
   rescue ArgumentError, KeyError, TypeError, JSON::ParserError => e
     # Keep local limits such as 480 seconds out of HTTP status detection.
@@ -836,7 +851,7 @@ class SunoTaskHandler
       raise 'Song revision dropped a chorus'
     end
     if brief['performance_only']
-      tokens = ->(s) { SunoMidiMix.sung_text(s).downcase.tr('ё', 'е').delete("\u0301").scan(/[[:alnum:]]+/) }
+      tokens = ->(s) { SunoGuide.sung_text(s).downcase.tr('ё', 'е').delete("\u0301").scan(/[[:alnum:]]+/) }
       raise 'Performance revision changed the words' unless tokens.call(lyrics) == tokens.call(brief['prior_lyrics'])
     end
     return if brief['revision_language_change'] == true
@@ -948,16 +963,6 @@ class SunoTaskHandler
     PROMPT
   end
 
-  def mixed_audio(task, params)
-    id = task.external_id
-    SunoMidiMix.poll([task.id, :mix]) { SunoMidiMix.build(id, params) }
-  rescue SunoMidiMix::FetchError
-    retry_suno_delivery(task, 'mix_fetch_failures') ? nil : :failed
-  rescue StandardError => e
-    LOGGER.warn "Suno MIDI mix task=#{task.id} failed: #{e.class}"
-    :failed
-  end
-
   def deliver_cached_audio(task, api)
     params = task.params_hash
     clips = params['delivery_result']
@@ -970,15 +975,9 @@ class SunoTaskHandler
     caption += "\n🎸 #{CGI.escapeHTML(params['genre'].to_s)}" if params['genre']
     caption += " (#{CGI.escapeHTML(artist)})" if artist != ''
 
-    if params['midi_mix']
-      mixes = mixed_audio(task, params)
-      return :waiting if mixes == :waiting
-      return :pending unless mixes
-      if mixes == :failed
-        mark_failed_and_notify(task, api, 'midi_mix_failed')
-        return :failed
-      end
-      caption += "\nАранжировка Suno • коррекция ритма по партитуре"
+    if params['score_cover'] && clips.size != 2
+      mark_failed_and_notify(task, api, 'song_download_failed')
+      return :failed
     end
     temp_files = []
     media = []
@@ -986,13 +985,7 @@ class SunoTaskHandler
     clips.each_with_index do |clip, i|
       clip_title = task.task_type == 'suno_generate' ? title : (clip['title'].presence || title)
       filename = build_filename(performer, clip_title, i + 1, clips.size)
-      if mixes
-        tmp = Tempfile.new(['suno-mix', '.mp3'], binmode: true)
-        tmp.write(mixes.fetch(i).fetch(:audio))
-        tmp.rewind
-      else
-        tmp = download_to_tempfile(clip['audio_url'], filename, chat_id: chat_id)
-      end
+      tmp = download_to_tempfile(clip['audio_url'], filename, chat_id: chat_id, strict_mp3: params['score_cover'])
       next unless tmp
 
       temp_files << { file: tmp, name: filename }
@@ -1032,11 +1025,6 @@ class SunoTaskHandler
       notify_delivery_failed(task, api, title)
       return :failed
     end
-    if mixes
-      clips.each_with_index do |clip, i|
-        clip.merge!('midi_mix' => true, 'duration' => mixes.fetch(i).fetch(:duration))
-      end
-    end
     cache_suno_delivery_receipt(task, messages) ? :pending : :failed
   rescue => e
     cleanup_audio_tempfiles(temp_files || [])
@@ -1044,10 +1032,6 @@ class SunoTaskHandler
     return :pending if retry_suno_delivery(task, 'delivery_failures')
     notify_delivery_failed(task, api, title)
     :failed
-  ensure
-    if params && params['midi_mix'] && (task.status == 'failed' || suno_delivery_receipt(task))
-      SunoMidiMix.release(task.id)
-    end
   end
 
   def persist_audio_receipt(task, api)

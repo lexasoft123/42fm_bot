@@ -7,7 +7,7 @@ paths:
 
 # Docker build gotchas
 
-- Suno timing uses the distribution packages python3-numpy, ffmpeg and rubberband-cli. Verify both score rendering and stereo time mapping on the runtime image.
+- Suno Cover guides use python3-numpy and ffmpeg before generation. Verify guide rendering on the runtime image.
 
 - `numo-linalg-alt` needs the C LAPACKE API, not only Fortran LAPACK. Keep `libopenblas-dev` + `liblapacke-dev` in the builder, pass `--with-blas=openblas --with-lapacke=lapacke`, and keep `libopenblas0-pthread` + `liblapacke` in the runtime image.
 - If LAPACKE headers are missing, the gem silently downloads and compiles a private full OpenBLAS, adding roughly 4.5 minutes to a cold build. Deleting its vendored libraries afterward produces unresolved `LAPACKE_*` symbols at runtime and a container restart loop.

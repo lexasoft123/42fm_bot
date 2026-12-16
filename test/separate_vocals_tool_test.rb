@@ -28,6 +28,18 @@ class SeparateVocalsToolTest < BotTest
   CHAT = -1234567897
   TG_URL = 'https://api.telegram.org/file/botX:Y/music/file_9.mp3'.freeze
 
+  def test_native_score_cover_uses_provider_source
+    song = make_song(external_id: 'native-cover', title: 'Луна')
+    song.update!(params: { score_cover: true,
+      delivery_receipt: [{ message_id: 501 }, { message_id: 502 }],
+      delivery_result: [{ audio_id: 'first' }, { audio_id: 'second' }] }.to_json)
+    Message.create!(role: 'bot', chat_id: CHAT, message_id: 502,
+                    body: '[песня: Луна (2/2)]', bg_task_external_id: song.external_id)
+    call_tool({}, reply_to_message_id: 502)
+    assert_equal 2, BackgroundTask.count
+    assert_equal ['native-cover', 2, 'second'], BackgroundTask.last.params_hash.values_at('source_task_id', 'clip_index', 'audio_id')
+  end
+
   def test_local_mix_cannot_silently_select_unmixed_provider_source
     song = make_song(external_id: 'cover-local', title: 'Луна')
     song.update!(params: { midi_mix: true }.to_json)

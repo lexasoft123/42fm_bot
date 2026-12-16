@@ -18,7 +18,7 @@ class SunoMidi
 
   # Use the same parsed events for the local audio render and the MIDI file.
   def self.performance(score, brief = nil)
-    new(score, mix: true).performance(brief)
+    new(score, guide: true).performance(brief)
   end
 
   def performance(brief = nil)
@@ -28,21 +28,18 @@ class SunoMidi
     @rest_lengths = []
     @notes = []
     @starts = []
-    @grid = []
-    @written = []
-    @rests = []
     @seconds = 0.0
     render
-    raise ArgumentError, 'Длина MIDI для сведения — от 6 до 480 секунд.' unless @seconds.between?(5.999, 480.001)
+    raise ArgumentError, 'Длина MIDI для образца — от 6 до 480 секунд.' unless @seconds.between?(5.999, 480.001)
     check_requirements(brief) if brief
 
-    { notes: @notes, bars: @starts, grid: @grid, written: @written, rests: @rests, duration: @seconds }
+    { notes: @notes, bars: @starts, duration: @seconds }
   end
 
-  def initialize(score, mix: false)
+  def initialize(score, guide: false)
     @bars = score['midi_bars']
     @bpm = score['midi_bpm']
-    limit = mix ? 256 : 64
+    limit = guide ? 256 : 64
     raise ArgumentError, "MIDI: укажи от 1 до #{limit} тактов." unless @bars.is_a?(Array) && @bars.size.between?(1, limit)
     @track = ''.b
     @tick = @last = 0
@@ -194,7 +191,6 @@ class SunoMidi
     end
     @pitched ||= events.any?
 
-    @grid << [@tempo, unit, groups.dup] if @notes
     accent = 0
     count.times do |i|
       strength = i == accent ? 92 : 36
@@ -212,10 +208,6 @@ class SunoMidi
       events[time].each { |bytes| event(@tick + time, *bytes) }
     end
     if @notes
-      @written << @starts.size if melody.any?
-      if chord.empty?
-        rests.each { |r| @rests << [@starts.size, r.begin * @tick_seconds, r.end * @tick_seconds] }
-      end
       @starts << @seconds
       active = {}
       events.keys.sort.each do |time|

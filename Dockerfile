@@ -27,7 +27,7 @@ RUN bundle config set --local without development \
 FROM ruby:4.0-slim
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    python3-numpy ffmpeg rubberband-cli \
+    python3-numpy ffmpeg \
     sox \
     libsox-fmt-mp3 \
     opus-tools \

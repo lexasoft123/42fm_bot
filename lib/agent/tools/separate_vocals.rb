@@ -51,6 +51,7 @@ module SeparateVocalsTool
   def suno_source(task_id, clip_index, task)
     p = task&.params_hash || {}
     { kind: :suno, task_id: task_id, clip_index: clip_index,
+      audio_id: p.dig('delivery_result', clip_index - 1, 'audio_id'),
       title: p['title'], performer: p['artist'].to_s, midi_mix: p['midi_mix'] }.compact
   end
 
@@ -222,6 +223,7 @@ Agent::ToolRegistry.register(
     when :suno
       params[:source_task_id] = source[:task_id]
       params[:clip_index]     = source[:clip_index]
+      params[:audio_id]       = source[:audio_id] if source[:audio_id]
     when :url
       params[:audio_url] = source[:url]
     when :telegram

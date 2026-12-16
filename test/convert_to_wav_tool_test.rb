@@ -23,6 +23,18 @@ require_relative '../lib/agent/tools/convert_to_wav'
 class ConvertToWavToolTest < BotTest
   CHAT = -1234567893
 
+  def test_native_score_cover_uses_provider_source
+    song = make_song(external_id: 'native-cover', title: 'Луна')
+    song.update!(params: { score_cover: true,
+      delivery_receipt: [{ message_id: 501 }, { message_id: 502 }],
+      delivery_result: [{ audio_id: 'first' }, { audio_id: 'second' }] }.to_json)
+    Message.create!(role: 'bot', chat_id: CHAT, message_id: 502,
+                    body: '[песня: Луна (2/2)]', bg_task_external_id: song.external_id)
+    call_tool({}, reply_to_message_id: 502)
+    assert_equal 2, BackgroundTask.count
+    assert_equal ['native-cover', 2, 'second'], BackgroundTask.last.params_hash.values_at('source_task_id', 'clip_index', 'audio_id')
+  end
+
   def test_local_mix_cannot_silently_select_unmixed_provider_source
     song = make_song(external_id: 'cover-local', title: 'Луна')
     song.update!(params: { midi_mix: true }.to_json)
@@ -83,6 +95,11 @@ class ConvertToWavToolTest < BotTest
     assert_equal 'old-task-id', wav.params_hash['source_task_id']
     assert_equal 'Old Song',    wav.params_hash['source_title']
     assert_equal 'lex',         wav.params_hash['source_performer']
+    make_bot_audio_msg(message_id: msg_id + 1, body: '[песня: Old Song (2/2)]', bg_task_external_id: older.external_id)
+    call_tool({}, reply_to_message_id: msg_id + 1)
+    assert_equal 2, BackgroundTask.last.params_hash['clip_index']
+    call_tool({ 'clip_index' => 1 }, reply_to_message_id: msg_id + 1)
+    assert_equal 1, BackgroundTask.last.params_hash['clip_index']
   end
 
   def test_no_reply_uses_most_recent_done_song
@@ -117,9 +134,7 @@ class ConvertToWavToolTest < BotTest
     end
   end
 
-  # Audio_id is resolved later (in the handler via fetch_audio_ids), not at
-  # tool-call time. Locks the contract: tool persists clip_index, handler
-  # turns it into audio_id.
+  # A legacy source without persisted IDs still uses the handler lookup.
   def test_tool_does_not_resolve_audio_id_at_dispatch_time
     make_song(external_id: 'task-z', title: 'Z')
     call_tool({})

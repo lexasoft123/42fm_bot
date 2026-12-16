@@ -256,19 +256,19 @@ class ComposeSongToolTest < BotTest
   end
 
   def test_only_declared_timing_can_enable_scoring_and_exclusions_win
-    args = { 'midi_mix' => true, 'midi_bpm' => 120, 'midi_bars' => ['3/4 3 C3,E3,G3'] * 4,
+    args = { 'midi_mix' => true, 'score_cover' => true, 'midi_bpm' => 120, 'midi_bars' => ['3/4 3 C3,E3,G3'] * 4,
              'midi_cues' => ['1 Море', '3 Парус'], 'lyrics' => "Море тихое\nПарус белый" }
     call_tool(args.merge('vocal_timing' => 'standard'), context: { request_text: 'Спой песню' })
-    refute last_song_params.key?('midi_mix')
+    refute last_song_params.key?('score_cover')
     refute last_song_params.key?('midi')
     ['без MIDI', 'MIDI не используй', 'Миди не надо', 'MIDI off'].each do |request|
       call_tool(args.merge('vocal_timing' => 'tempo_change'), context: { request_text: request })
-      refute last_song_params.key?('midi_mix')
+      refute last_song_params.key?('score_cover')
       refute last_song_params.key?('midi')
     end
     score = args.slice('midi_bpm', 'midi_bars')
     [['1 Лес'], ['3 Море', '2 Парус'], ['5 Парус']].each do |invalid|
-      assert_raises(ArgumentError) { SunoMidiMix.cues(score.merge('midi_cues' => invalid), args['lyrics']) }
+      assert_raises(ArgumentError) { SunoGuide.cues(score.merge('midi_cues' => invalid), args['lyrics']) }
     end
     assert_raises(ArgumentError) { SunoMidi.performance(score.merge('midi_bpm' => 240)) }
   end
@@ -283,9 +283,9 @@ class ComposeSongToolTest < BotTest
     request = 'Спой женским голосом. После четырёх тактов 3/4 перейди на 4/4 и замедлись до 80.'
     args = { 'vocal_timing' => 'meter_change', 'lyrics' => "Море тихое\nПарус белый" }
     receipt = call_tool(args, context: { request_text: request })
-    assert_includes receipt.user_text, 'Сохраню аранжировку Suno'
+    assert_includes receipt.user_text, 'оба дубля без обработки'
     params = last_song_params
-    assert params['midi_mix']
+    assert params['score_cover']
     assert_equal 'V6_1', params['model']
     assert_equal 'f', params.dig('controls', 'vocal_gender')
     assert_equal args['lyrics'], params['lyrics']
@@ -293,31 +293,31 @@ class ComposeSongToolTest < BotTest
 
     call_tool({ 'vocal_timing' => 'tempo_change', 'midi_bars' => ['4/4 4 C3'], 'midi_bpm' => 80 },
               context: { request_text: 'Сочини песню с ритенуто' })
-    assert last_song_params['midi_mix']
+    assert last_song_params['score_cover']
     assert_nil last_song_params['lyrics']
     refute last_song_params.key?('midi'), 'a short sketch cannot stand in for the whole song'
 
     call_tool(args, context: { request_text: request, original_request_text: 'Теперь без MIDI' })
-    refute last_song_params.key?('midi_mix')
+    refute last_song_params.key?('score_cover')
     call_tool(args.merge('vocal_timing' => 'standard'), context: { request_text: 'Спой в 3/4 при 96 BPM' })
-    refute last_song_params.key?('midi_mix')
+    refute last_song_params.key?('score_cover')
     call_tool(args.merge('instrumental' => true), context: { request_text: 'Инструментал в 3/4' })
-    refute last_song_params.key?('midi_mix')
+    refute last_song_params.key?('score_cover')
   end
 
   def test_dynamics_selects_scoring_without_an_explicit_midi_request
     call_tool({ 'vocal_timing' => 'dynamics' }, context: { request_text: 'Спой нарастающим крещендо' })
-    assert last_song_params['midi_mix']
+    assert last_song_params['score_cover']
     assert_equal 'dynamics', last_song_params['vocal_timing']
   end
 
   def test_mix_respects_reference_only_and_keep_backing_requests
-    args = { 'midi_mix' => true, 'midi_bpm' => 120, 'midi_bars' => ['4/4 4 C3'] * 4,
+    args = { 'midi_mix' => true, 'score_cover' => true, 'midi_bpm' => 120, 'midi_bars' => ['4/4 4 C3'] * 4,
              'midi_cues' => ['1 Море'], 'lyrics' => 'Море тихое' }
     call_tool(args.merge('vocal_timing' => 'fixed_backing'), context: { request_text: 'Сохрани MIDI-фонограмму, спой песню' })
-    assert last_song_params['midi_mix']
+    assert last_song_params['score_cover']
     call_tool(args.merge('vocal_timing' => 'phrase_sync'), context: { request_text: 'Спой с MIDI-референсом' })
-    refute last_song_params.key?('midi_mix')
+    refute last_song_params.key?('score_cover')
     refute last_song_params['midi'].key?('midi_cues')
   end
 
@@ -532,6 +532,7 @@ class ComposeSongToolTest < BotTest
         definitions.find { |item| item.dig(:function, :name) == 'compose_song' }.dig(:function, :parameters)
       end
       assert_includes schema[:required], 'vocal_timing'
+      refute schema[:properties].key?('score_cover')
       refute schema[:properties].key?('midi_mix')
       %w[lyrics chorus instrumental music_requirements short_form style_weight variety weirdness_constraint vocal_gender midi_bars midi_bpm].each do |key|
         assert schema[:properties].key?(key)
