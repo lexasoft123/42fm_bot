@@ -6,6 +6,12 @@ class SunoMidi
   NOTES = { 'C' => 0, 'D' => 2, 'E' => 4, 'F' => 5, 'G' => 7, 'A' => 9, 'B' => 11 }.freeze
   FORMAT = 'MIDI: укажи размер, группировку, аккорд и мелодию на полный такт, например 4/4 2+2 - | C4:3/8 D4:1/8 -:1/2'.freeze
 
+  # Constrain spelling at generation time. The parser still checks the
+  # actual meter, timing, note range and duration before rendering.
+  PITCH = '[A-G][#b]?[0-8]'.freeze
+  STEP = "(#{PITCH}|-)(:[1-9][0-9]*/[1-9][0-9]*)?".freeze
+  BAR_PATTERN = "^(@[0-9]+ )?[1-9][0-9]?/(2|4|8|16) [0-9]+([+][0-9]+)* (#{PITCH}(,#{PITCH})*( [|] #{STEP}( #{STEP})*)?|- [|] #{STEP}( #{STEP})*)$".freeze
+
   def self.render(score)
     new(score).render
   end

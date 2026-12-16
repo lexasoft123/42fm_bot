@@ -111,7 +111,7 @@ module SunoArrangement
     if args['midi_mix'] == true
       raise ArgumentError, 'Для сведения с MIDI нужен вокал без variety.' if instrumental || controls.key?('variety')
       score = args.slice('midi_bars', 'midi_bpm', 'midi_cues')
-      SunoMidi.performance(score)
+      SunoMidi.performance(score) unless score.empty?
     elsif args.slice('midi_bars', 'midi_bpm').compact.any?
       if args['max_mode'] == true || controls.any?
         raise ArgumentError, 'MIDI несовместим с Max Mode, vocal_gender, style_weight, weirdness_constraint и variety.'
@@ -134,7 +134,7 @@ module SunoArrangement
     if controls.key?('vocal_gender') && !%w[m f].include?(controls['vocal_gender'])
       raise ArgumentError, 'vocal_gender: m или f.'
     end
-    return { 'midi_mix' => true, 'midi' => score, 'controls' => controls } if score
+    return { 'midi_mix' => true, 'midi' => score.presence, 'controls' => controls }.compact if score
 
     requirements = args['music_requirements'].to_s
     controls = PRESET.merge(controls) unless requirements.strip.empty?

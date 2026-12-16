@@ -122,6 +122,11 @@ class SunoHandlerChainTest < BotTest
     assert_equal [[0, 0], [8, 3]], SunoMidiMix.cues(score.except('midi_cues'), lyrics)
   end
 
+  def test_adjacent_phrases_do_not_reuse_the_same_syllable
+    score = { 'midi_bars' => %w[a b], 'midi_cues' => ['1 Ла ла', '2 Ла ла'] }
+    assert_equal [[0, 0], [4, 1]], SunoMidiMix.cues(score, "Ла ла\nЛа ла")
+  end
+
   def test_midi_mix_cue_starts_at_a_whole_word
     score = { 'midi_bars' => %w[a b c], 'midi_cues' => ['3 На'] }
     assert_equal [[0, 0], [6, 2]], SunoMidiMix.cues(score, "Страна\nНа реке")
@@ -149,6 +154,38 @@ class SunoHandlerChainTest < BotTest
     2.times { assert_equal %w[a b], SunoMidiMix.poll(key) { flunk 'repeated separation' } }
   ensure
     SunoMidiMix.release(key.first)
+  end
+
+  def test_composer_scores_finished_phrases_and_checkpoints_once_before_cover
+    params = { 'title' => 'Снег', 'model' => 'V6_1', 'lyrics' => "[Verse]\nСнег идёт\n[Chorus]\nТихий снег\nТихий снег",
+               'tags' => 'pop', 'midi_mix' => true, 'vocal_timing' => 'meter_change' }
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, params: params.to_json)
+    calls = []
+    response = { midi_bpm: 120, intro: ['4/4 4 A3'] * 4, phrases: [['3/4 3 C3'] * 4, ['@80 4/4 4 D3'] * 4, ['@120 4/4 4 E3'] * 4] }
+    composer = lambda do |prompt, **opts|
+      calls << opts[:purpose]
+      assert_includes prompt, 'Тихий снег'
+      assert_equal 3, opts.dig(:json_schema, :schema, :properties, 'phrases', :minItems)
+      response.to_json
+    end
+    prepare = lambda do
+      current = BackgroundTask.find(task.id)
+      @handler.send(:prepare_song, current, current.params_hash, genre: 'pop', artist: '', title: 'Снег', instrumental: false)
+    end
+    @handler.stub(:song_composer_response, composer) do
+      2.times { prepare.call }
+    end
+    assert_equal ['suno_score'], calls
+    score = BackgroundTask.find(task.id).params_hash.fetch('midi')
+    performance = SunoMidi.performance(score)
+    assert_equal 34, performance[:duration]
+    points = SunoMidiMix.cues(score, params['lyrics'])
+    assert_equal [8, 14, 26], points.map { |_, index| performance[:bars][index] }
+
+    BackgroundTask.find(task.id).update!(params: params.to_json)
+    response[:phrases].pop
+    @handler.stub(:song_composer_response, composer) { assert_raises(RuntimeError) { prepare.call } }
+    refute BackgroundTask.find(task.id).params_hash['song_prepared']
   end
 
   def test_midi_mix_waits_for_both_mixes_and_never_resends_from_receipt

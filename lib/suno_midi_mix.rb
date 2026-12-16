@@ -75,7 +75,7 @@ module SunoMidiMix
         raise ArgumentError, 'Проверь midi_cues. Нужны номера тактов по возрастанию и точные фразы из текста по порядку.'
       end
       points << [words.take(index).sum(&:size), bar]
-      cursor = index + 1
+      cursor = index + phrase.size
     end
     if points.first.first.positive?
       raise ArgumentError, 'Первый такт уже занят. Укажи начало текста.' if points.first.last.zero?
