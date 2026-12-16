@@ -28,12 +28,15 @@ class SunoMidi
     @rest_lengths = []
     @notes = []
     @starts = []
+    @grid = []
+    @written = []
+    @rests = []
     @seconds = 0.0
     render
     raise ArgumentError, 'Длина MIDI для сведения — от 6 до 480 секунд.' unless @seconds.between?(5.999, 480.001)
     check_requirements(brief) if brief
 
-    { notes: @notes, bars: @starts, duration: @seconds }
+    { notes: @notes, bars: @starts, grid: @grid, written: @written, rests: @rests, duration: @seconds }
   end
 
   def initialize(score, mix: false)
@@ -191,6 +194,7 @@ class SunoMidi
     end
     @pitched ||= events.any?
 
+    @grid << [@tempo, unit, groups.dup] if @notes
     accent = 0
     count.times do |i|
       strength = i == accent ? 92 : 36
@@ -208,6 +212,10 @@ class SunoMidi
       events[time].each { |bytes| event(@tick + time, *bytes) }
     end
     if @notes
+      @written << @starts.size if melody.any?
+      if chord.empty?
+        rests.each { |r| @rests << [@starts.size, r.begin * @tick_seconds, r.end * @tick_seconds] }
+      end
       @starts << @seconds
       active = {}
       events.keys.sort.each do |time|

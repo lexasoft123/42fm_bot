@@ -102,7 +102,27 @@ module SunoMidiMix
     points
   end
 
-  def timing(words, lyrics, points, bars)
+  LEVELS = %w[pp p mp mf f ff].freeze
+
+  # Use text offsets, so dynamics survive shared bars and repeated refrains.
+  def dynamics(spans, phrases)
+    raise ArgumentError unless spans.is_a?(Array) && spans.size <= 64
+    ends = [0]
+    phrases.each { |phrase| ends << ends.last + letters(phrase).size }
+    previous = 0
+    spans.map do |span|
+      raise ArgumentError unless span.is_a?(Hash)
+      first, last, from, to = span.values_at('first', 'last', 'from', 'to')
+      unless first.is_a?(Integer) && last.is_a?(Integer) && previous < first && first <= last &&
+             last <= phrases.size && LEVELS.include?(from) && LEVELS.include?(to)
+        raise ArgumentError, 'Invalid dynamics'
+      end
+      previous = last
+      [ends[first - 1], ends[last], from, to]
+    end
+  end
+
+  def timing(words, lyrics, points, bars, dynamics: [], levels: [])
     text = +''
     spans = {}
     ends = {}
@@ -123,6 +143,12 @@ module SunoMidiMix
       ends[text.length] = finish
     end
     raise 'Cover lyrics differ from the score' unless text == letters(sung_text(lyrics))
+
+    dynamics.each do |first, last, from, to|
+      finish = ends.fetch(last)
+      finish = [finish, spans[last]].min if spans[last]
+      levels << [spans.fetch(first), finish, from, to]
+    end
 
     points.each_with_index.map do |(offset, bar), i|
       left = spans.fetch(offset)
@@ -146,7 +172,10 @@ module SunoMidiMix
       raise 'Audio processing failed' unless waiter.value.success?
 
       return File.binread(File.join(dir, 'backing.mp3')) if sources.empty?
-      sources.each_index.map { |i| File.binread(File.join(dir, "mix#{i}.mp3")) }
+      durations = JSON.parse(File.read(File.join(dir, 'lengths.json')))
+      sources.each_index.map do |i|
+        { audio: File.binread(File.join(dir, "mix#{i}.mp3")), duration: durations.fetch(i) }
+      end
     end
   end
 
@@ -165,9 +194,12 @@ module SunoMidiMix
     raise 'Expected two Cover takes' unless takes.size == 2
 
     client = SunoClient.new
+    levels = []
     timing_maps = takes.map do |clip|
       words = fetch { client.aligned_words(task_id, clip.fetch('audio_id')) }
-      timing(words, lyrics, points, performance.fetch(:bars))
+      levels << []
+      timing(words, lyrics, points, performance.fetch(:bars),
+             dynamics: score.fetch('midi_dynamics', []), levels: levels.last)
     end
     sources = takes.map do |clip|
       url = clip.fetch('audio_url')
@@ -176,6 +208,7 @@ module SunoMidiMix
       raise FetchError, 'Cover download failed' unless response.code == 200 && response.body.bytesize.between?(1, 25_000_000)
       response.body
     end
-    run(performance.merge(takes: timing_maps), sources: sources)
+    run(performance.merge(takes: timing_maps, levels: levels,
+                          dynamics_primary: params['vocal_timing'] == 'dynamics'), sources: sources)
   end
 end

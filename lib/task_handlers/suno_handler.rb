@@ -721,7 +721,12 @@ class SunoTaskHandler
 
     phrases = lines.each_slice((lines.size / 128.0).ceil).map { |group| group.join(' ') }
     bar = { type: 'string', pattern: SunoMidi::BAR_PATTERN }
-    fields = { 'midi_bpm' => { type: 'number', minimum: 20, maximum: 400 },
+    index = { type: 'integer', minimum: 1, maximum: phrases.size }
+    level = { type: 'string', enum: SunoMidiMix::LEVELS }
+    span = { 'first' => index, 'last' => index, 'from' => level, 'to' => level }
+    fields = { 'dynamics' => { type: 'array', maxItems: 64, items: { type: 'object', properties: span,
+                               required: span.keys, additionalProperties: false } },
+               'midi_bpm' => { type: 'number', minimum: 20, maximum: 400 },
                'intro' => { type: 'array', maxItems: 255, items: bar },
                'phrases' => { type: 'array', minItems: phrases.size, maxItems: phrases.size,
                               items: { type: 'array', maxItems: 256, items: bar } } }
@@ -736,6 +741,11 @@ class SunoTaskHandler
       В intro запиши только такты запрошенного инструментального вступления, иначе пустой массив.
       В phrases запиши ровно #{phrases.size} массивов тактов, по одному для каждой фразы в таком порядке:
       #{JSON.generate(phrases.map { |words| [words, SunoMidiMix.syllables(words)] })} (текст и число слогов)
+      В dynamics передай все заданные изменения громкости. Без указаний — []. first и last — номера
+      фраз в списке выше с 1 включительно, не номера тактов. Задай from и to одинаковыми для постоянного
+      уровня, от pp до ff для crescendo и наоборот для diminuendo. Отдельно укажи тихие и громкие фразы.
+      Не перекрывай диапазоны, перечисли их по порядку. Не назначай динамику по одному упоминанию
+      термина в тексте, если не просили его исполнить.
       Рассчитывай длину по слогам, примерно 3–5 слогов в секунду, без пустых тактов между короткими
       словами. Если две или несколько строк поются в одном такте, запиши такт у первой, у остальных [].
       Для meter_change обязательна реальная смена размера, tempo_change — темпа, note_lengths — ноты
@@ -771,6 +781,9 @@ class SunoTaskHandler
       end
     end
     score = { 'midi_bpm' => data.fetch('midi_bpm'), 'midi_bars' => bars, 'midi_cues' => cues }
+    dynamics = SunoMidiMix.dynamics(data.fetch('dynamics', []), phrases)
+    raise InvalidScore, 'Missing dynamics' if brief['vocal_timing'] == 'dynamics' && dynamics.empty?
+    score['midi_dynamics'] = dynamics unless dynamics.empty?
     SunoMidi.performance(score, brief)
     SunoMidiMix.cues(score, brief.fetch('lyrics'))
     score
@@ -975,7 +988,7 @@ class SunoTaskHandler
       filename = build_filename(performer, clip_title, i + 1, clips.size)
       if mixes
         tmp = Tempfile.new(['suno-mix', '.mp3'], binmode: true)
-        tmp.write(mixes.fetch(i))
+        tmp.write(mixes.fetch(i).fetch(:audio))
         tmp.rewind
       else
         tmp = download_to_tempfile(clip['audio_url'], filename, chat_id: chat_id)
@@ -1019,7 +1032,11 @@ class SunoTaskHandler
       notify_delivery_failed(task, api, title)
       return :failed
     end
-    clips.each { |clip| clip['midi_mix'] = true } if mixes
+    if mixes
+      clips.each_with_index do |clip, i|
+        clip.merge!('midi_mix' => true, 'duration' => mixes.fetch(i).fetch(:duration))
+      end
+    end
     cache_suno_delivery_receipt(task, messages) ? :pending : :failed
   rescue => e
     cleanup_audio_tempfiles(temp_files || [])

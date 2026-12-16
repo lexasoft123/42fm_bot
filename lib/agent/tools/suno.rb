@@ -111,8 +111,8 @@ Agent::ToolRegistry.register(
   evidence_arguments: %w[theme lyrics chorus music_requirements revision_feedback title artist genre instrumental negative_tags midi_bars midi_bpm vocal_timing score_bars vocal_gender],
   description: 'Генерирует новый трек через Suno AI. Просьба спеть готовые слова под заданный аккомпанемент без исходного аудио — это compose_song с lyrics. Для вокала поверх существующей записи используй add_vocals. Заполни тему и передай точные музыкальные требования отдельным полем. Для точных требований автоматически выбирается V6_1. Не обещай точное воспроизведение партитуры. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. Для исполнения приёмов из текста перечисли в music_requirements также конкретные размеры, длительности и смены темпа. Если меняется только исполнение или произношение, обязательно передай performance_only=true. При правке песни передай revision_source_message_id и revision_feedback, не копируй старый текст в lyrics. Не сочиняй lyrics или chorus за композитора. Когда просят применить приёмы из исходной песни, извлеки их из текста и передай в music_requirements. Если надо исполнить смены размера, заданные длительности или смены темпа (включая ritenuto), задай соответствующий vocal_timing. Партитуру построит композитор по готовому тексту. Это относится и к правке песни. Не жди упоминания MIDI и не проси расписать такты. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
-    'vocal_timing' => { type: 'string', enum: %w[standard meter_change tempo_change note_lengths phrase_sync fixed_backing],
-      description: 'Какое требование к ритму нужно исполнить? standard по умолчанию, в том числе для одного размера с любым BPM, стиля, аккордов, инструментала, упоминания ритма только как темы, запрета MIDI, чистого референса или variety. Для вокальной песни выбери meter_change при смене размера, tempo_change при смене темпа или ritenuto, note_lengths для точных длительностей и пауз, phrase_sync для привязки слов к тактам, fixed_backing для неизменной фонограммы. При правке учитывай приёмы из текста, если просят их исполнить. Выбери одно главное, перечисли все в music_requirements. Композитор построит партию сам.' },
+    'vocal_timing' => { type: 'string', enum: %w[standard meter_change tempo_change note_lengths dynamics phrase_sync fixed_backing],
+      description: 'Какое требование к ритму нужно исполнить? standard по умолчанию, в том числе для одного размера с любым BPM, стиля, аккордов, инструментала, упоминания ритма только как темы, запрета MIDI, чистого референса или variety. Для вокальной песни выбери meter_change при смене размера, tempo_change при смене темпа или ritenuto, note_lengths для точных длительностей и пауз, dynamics для исполнительских указаний громкости (pp, ff, crescendo, diminuendo), phrase_sync для привязки слов к тактам, fixed_backing для неизменной фонограммы. При правке учитывай приёмы из текста, если просят их исполнить. Выбери одно главное, перечисли все в music_requirements. Композитор построит партию сам.' },
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Не добавляй повторы и разметку. Отдельный припев передавай через chorus.' },
     'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
@@ -150,7 +150,7 @@ Agent::ToolRegistry.register(
     args = args.except('midi_mix', 'midi_cues')
     timing = args['vocal_timing']
     if !instrumental && intent != :excluded && (intent != :reference || timing == 'fixed_backing') && args['variety'].nil? &&
-       %w[meter_change tempo_change note_lengths phrase_sync fixed_backing].include?(timing)
+       %w[meter_change tempo_change note_lengths dynamics phrase_sync fixed_backing].include?(timing)
       # A sketch from the router cannot size a song whose words are still being composed.
       args = args.except('midi_bars', 'midi_bpm').merge('midi_mix' => true)
     elsif !instrumental && intent != :reference
@@ -272,7 +272,7 @@ Agent::ToolRegistry.register(
     label = title ? "Песня «#{title}»" : 'Песня'
     suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
     if brief[:midi_mix]
-      suffix += ' Сохраню аранжировку Suno и подстрою ритм по партитуре. Возможны отклонения.'
+      suffix += ' Сохраню аранжировку Suno и подстрою исполнение по партитуре. Вокал и отдельные партии могут отклоняться.'
     elsif brief[:midi] && !instrumental
       suffix += ' Suno при работе с MIDI может изменить слова и ритм.'
     end

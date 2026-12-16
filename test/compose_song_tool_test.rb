@@ -305,6 +305,12 @@ class ComposeSongToolTest < BotTest
     refute last_song_params.key?('midi_mix')
   end
 
+  def test_dynamics_selects_scoring_without_an_explicit_midi_request
+    call_tool({ 'vocal_timing' => 'dynamics' }, context: { request_text: 'Спой нарастающим крещендо' })
+    assert last_song_params['midi_mix']
+    assert_equal 'dynamics', last_song_params['vocal_timing']
+  end
+
   def test_mix_respects_reference_only_and_keep_backing_requests
     args = { 'midi_mix' => true, 'midi_bpm' => 120, 'midi_bars' => ['4/4 4 C3'] * 4,
              'midi_cues' => ['1 Море'], 'lyrics' => 'Море тихое' }

@@ -161,6 +161,20 @@ class SunoHandlerChainTest < BotTest
     assert_raises(RuntimeError) { @handler.send(:validate_revision!, brief, 'Снег', "Эй\n[Chorus]\nСнег", 'Снег') }
   end
 
+  def test_dynamics_follow_sung_words_even_in_shared_bars
+    phrases = ['До́', 'Ре', 'До']
+    span = { 'first' => 2, 'last' => 3, 'from' => 'pp', 'to' => 'ff' }
+    spans = SunoMidiMix.dynamics([span], phrases)
+    levels = []
+    words = phrases.each_with_index.map { |w,i| { 'word' => w, 'startS' => i, 'endS' => i+1, 'success' => true } }
+    SunoMidiMix.timing(words, phrases.join("\n"), [[0,0]], [0], dynamics: spans, levels: levels)
+    assert_equal [[1,3,'pp','ff']], levels
+    [span.merge('from' => '120'), span.merge('last' => 4), span.merge('first' => 0)].each do |bad|
+      assert_raises(ArgumentError) { SunoMidiMix.dynamics([bad], phrases) }
+    end
+    assert_raises(ArgumentError) { SunoMidiMix.dynamics([span,span], phrases) }
+  end
+
   def test_score_retry_reuses_draft_and_can_group_short_lines
     task = make_song_task(with_cover_art: false, external_id: nil)
     style = "soul\nwith hidden affection"
@@ -231,7 +245,7 @@ class SunoHandlerChainTest < BotTest
                'tags' => 'pop', 'midi_mix' => true, 'vocal_timing' => 'meter_change' }
     task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, params: params.to_json)
     calls = []
-    response = { midi_bpm: 120, intro: ['4/4 4 A3'] * 4, phrases: [['3/4 3 C3'] * 4, ['@80 4/4 4 D3'] * 4, ['@120 4/4 4 E3'] * 4] }
+    response = { midi_bpm: 120, dynamics: [{ first: 1, last: 1, from: 'p', to: 'ff' }], intro: ['4/4 4 A3'] * 4, phrases: [['3/4 3 C3'] * 4, ['@80 4/4 4 D3'] * 4, ['@120 4/4 4 E3'] * 4] }
     composer = lambda do |prompt, **opts|
       calls << opts[:purpose]
       assert_includes prompt, 'Тихий снег'
@@ -248,6 +262,8 @@ class SunoHandlerChainTest < BotTest
     assert_equal ['suno_score'], calls
     score = BackgroundTask.find(task.id).params_hash.fetch('midi')
     performance = SunoMidi.performance(score)
+    assert_equal [[0, 8, 'p', 'ff']], score['midi_dynamics']
+    assert_equal [80, 4, [4]], performance[:grid][8]
     assert_equal 34, performance[:duration]
     points = SunoMidiMix.cues(score, params['lyrics'])
     assert_equal [8, 14, 26], points.map { |_, index| performance[:bars][index] }
@@ -274,7 +290,7 @@ class SunoHandlerChainTest < BotTest
       super(**kwargs)
     end
     run = -> { @handler.call(BackgroundTask.find(task.id), api) }
-    responses = [nil, 'score', nil, %w[mixed1 mixed2]]
+    responses = [nil, 'score', nil, [{ audio: 'mixed1', duration: 15.5 }, { audio: 'mixed2', duration: 17.5 }]]
     SunoClient.stub(:new, client) do
       SunoMidiMix.stub(:poll, ->(_) { responses.shift }) do
         4.times { assert_equal :pending, run.call }
@@ -290,7 +306,7 @@ class SunoHandlerChainTest < BotTest
     assert_equal ['Волна', 'm', true], calls.last.values_at(:prompt, :vocal_gender, :custom_mode)
     assert_equal %w[mixed1 mixed2], uploads
     assert_equal 75, api.groups.first[:message_thread_id]
-    assert_equal 13, BackgroundTask.find(task.id).params_hash.dig('delivery_result', 0, 'duration')
+    assert_equal 15.5, BackgroundTask.find(task.id).params_hash.dig('delivery_result', 0, 'duration')
     refute_includes BackgroundTask.find(task.id).params, 'https://'
   end
 
