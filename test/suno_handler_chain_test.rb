@@ -171,6 +171,7 @@ class SunoHandlerChainTest < BotTest
     SunoClient.stub(:new, client) do
       SunoMidiMix.stub(:poll, ->(_) { responses.shift }) do
         4.times { assert_equal :pending, run.call }
+        assert_operator BackgroundTask.find(task.id).max_attempts * TaskRunner::POLL_INTERVAL, :>, SunoMidiMix::MIX_TIMEOUT
         assert_empty api.groups
         assert_equal :pending, run.call
         assert_equal :pending, run.call

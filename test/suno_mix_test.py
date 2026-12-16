@@ -53,6 +53,15 @@ class ScoreMixTest(unittest.TestCase):
         self.assertFalse(placed[r:4*r].any())
         self.assertLess(placed[4*r+r//2], -.1)
 
+    def test_short_breath_before_late_timestamp(self):
+        r = audio.RATE
+        voice = np.full(3*r, .25)
+        voice[round(1.08*r):round(1.14*r)] = 0
+        voice[round(1.14*r):] = -.25
+        first, second = audio.boundaries(voice, [[0, 1.2, 0], [1.29, 3, 2]])
+        self.assertLessEqual(first[1], 1.14)
+        self.assertLessEqual(second[0], 1.14)
+
     def test_broken_timing_or_silent_stem_fails_closed(self):
         voice = np.zeros(44100)
         with self.assertRaises(ValueError):

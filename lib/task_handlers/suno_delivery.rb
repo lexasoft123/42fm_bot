@@ -26,6 +26,9 @@ module SunoDelivery
       # Provider polling and delivery have independent budgets. TaskRunner
       # increments attempts after this :pending return, so reset here to give
       # the bounded delivery/persistence phases their full max_attempts window.
+      if params['midi_mix']
+        task.max_attempts = (SunoMidiMix::MIX_TIMEOUT + 600) / TaskRunner::POLL_INTERVAL
+      end
       task.update_lifecycle!('delivering', params: params.to_json,
                              delivery_status: 'pending', attempts: 0)
     end

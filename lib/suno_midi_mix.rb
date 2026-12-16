@@ -10,6 +10,9 @@ module SunoMidiMix
 
   SCRIPT = File.expand_path('../bin/suno_mix.py', __dir__)
   class FetchError < StandardError; end
+  # CPU-only separation of two eight-minute takes can exceed the
+  # ordinary provider poll window on a VM without AVX.
+  MIX_TIMEOUT = 2400
   LOCK = Mutex.new
   JOBS = {}
 
@@ -17,7 +20,7 @@ module SunoMidiMix
   # retries. After a restart the cached Cover clips are enough to rebuild.
   def poll(key, &work)
     LOCK.synchronize do
-      JOBS.delete_if { |_, (job, started)| job.complete? && started < Time.now - 1200 }
+      JOBS.delete_if { |_, (job, started)| job.complete? && started < Time.now - MIX_TIMEOUT - 600 }
       if (job = JOBS[key]&.first)
         return unless job.complete?
         JOBS.delete(key) if key.last == :render || job.rejected?
@@ -114,7 +117,7 @@ module SunoMidiMix
       env = { 'OMP_NUM_THREADS' => '3', 'OPENBLAS_NUM_THREADS' => '1', 'HF_HUB_OFFLINE' => '1' }
       pid = Process.spawn(env, 'python3', SCRIPT, chdir: dir, pgroup: true, out: File::NULL, err: File::NULL)
       waiter = Process.detach(pid)
-      unless waiter.join(sources.empty? ? 60 : 600)
+      unless waiter.join(sources.empty? ? 60 : MIX_TIMEOUT)
         Process.kill('KILL', -pid) rescue nil
         raise 'Audio processing timed out'
       end

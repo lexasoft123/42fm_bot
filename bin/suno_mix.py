@@ -84,7 +84,8 @@ def boundaries(voice, cues):
         quiet = power[first:last] < .000025
         runs = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
         gaps = [(a+b)//2 for a, b in runs if b-a >= 12]
-        cut = gaps[-1] if gaps else np.argmin(power[max(first,last-8):last]) + max(0, last-first-8)
+        near = max(first, last-28)
+        cut = gaps[-1] if gaps else np.argmin(power[near:last]) + near-first
         cuts.append((first + cut) / 100)
     cuts.append(min(len(voice) / RATE, cues[-1][1] + .55))
     for i, (start, _, target) in enumerate(cues):
@@ -155,8 +156,16 @@ def main():
     if "takes" not in job:
         encode(music, "backing.mp3")
         return
+    import torch
     from demucs.api import Separator
-    separator = Separator(model="hf://htdemucs", device="cpu", shifts=0)
+    # The production KVM guest hides AVX. oneDNN loads successfully but
+    # cannot create its first convolution there. Parallelize chunks instead.
+    portable = torch.backends.cpu.get_cpu_capability() in ("NO AVX", "DEFAULT")
+    if portable:
+        torch.backends.mkldnn.enabled = False
+        torch.backends.nnpack.set_flags(False)
+        torch.set_num_threads(1)
+    separator = Separator(model="hf://htdemucs", device="cpu", shifts=0, jobs=4 if portable else 0)
     for index, cues in enumerate(job["takes"]):
         voice = isolate(separator, f"source{index}.mp3")
         aligned = align(voice, cues, len(music))
