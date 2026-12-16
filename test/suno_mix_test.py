@@ -135,6 +135,11 @@ class ScoreMixTest(unittest.TestCase):
         audio.accents({"grid":grid}, [0,2,3.5], rendered, .1)
         accents = np.flatnonzero((rendered-source).reshape(12,-1).std(axis=1)>.01)
         np.testing.assert_array_equal(accents, [0,2,4,7,11])
+        # Last word at 3 s maps to 4.5 s. Preserve the sustained outro.
+        mix = source.copy()
+        audio.finish({"grid":grid, "notes":[]}, [0,2,3.5], mix, [(0,0),(4*r,6*r)], [[0,3,0]], [])
+        self.assertFalse(np.array_equal(mix[7*r//2:4*r],source[7*r//2:4*r]))
+        np.testing.assert_array_equal(mix[9*r//2:],source[9*r//2:])
         silent_bar = source.copy()
         audio.accents({"grid":grid, "rests":[[1,0,1.5]]}, [0,2,3.5], silent_bar, .1)
         np.testing.assert_array_equal(silent_bar[2*r:7*r//2],source[2*r:7*r//2])

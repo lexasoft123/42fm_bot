@@ -299,10 +299,12 @@ def dynamics(audio, levels, points):
 def finish(job, starts, audio, points, cues, levels):
     if starts is not None:
         level = audio.std()
-        intro_end = np.interp(frame(cues[0][0]), *np.array(points).T)
+        intro_end, last_word = np.interp([frame(cues[0][0]), frame(cues[-1][1])], *np.array(points).T)
         sample = sampler(audio[:min(RATE*16, max(0, int(intro_end)-frame(.5)))])
         score_notes(job, starts, sample, audio, level)
-        accents(job, starts, audio, level)
+        # Do not keep playing sampled percussion over the band's final decay.
+        if last_word >= 4096:
+            accents(job, starts, audio[:int(last_word)], level)
     dynamics(audio, levels, points)
     audio *= .96 / max(.96, np.max(np.abs(audio)))
 
