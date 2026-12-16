@@ -64,6 +64,39 @@ class SunoClientTest < Minitest::Test
     end
   end
 
+  def test_midi_timed_notes_rests_and_tempo_changes
+    bars = ['4/4 2+2 - | C4:3/8 D4:1/8 -:1/2', '@80 3/4 3 - | -:3/4',
+            '3/4 3 D3,F3,A3', '@120 4/4 4 C3']
+    bytes = SunoMidi.render('midi_bpm' => 120, 'midi_bars' => bars)
+    assert_equal bytes, SunoMidi.render('midi_bpm' => 120, 'midi_bars' => bars.map { |bar| bar.delete_prefix('@') })
+    # 720 ticks to C off (480 then 240), 240 to D off, 960 silent ticks.
+    assert_includes bytes, [0x81, 0x70, 129, 60, 0, 0, 145, 62, 86,
+                            0x81, 0x70, 129, 62, 0, 0, 137, 37, 0, 0x87, 0x40, 255, 81].pack('C*')
+    assert_equal [500_000, 750_000, 500_000], bytes.scan(/\xff\x51\x03(...)/mn).map { |v| ("\0" + v.first).unpack1('N') }
+    assert_includes bytes, [255, 88, 4, 3, 2, 24, 8, 0x8b, 0x20, 255, 88].pack('C*')
+    ['@10 4/4 4 D4', '@401 4/4 4 D4', '4/4 4 - | E4:1/7', '4/4 4 - | C4:1/0',
+     '3/4 3 D3 | E4:1/1', '4/4 4 - | C4:1/2 -:1/4', '4/4 4 - | -:1/1'].each do |bar|
+      assert_raises(ArgumentError, bar) { SunoMidi.render('midi_bpm' => 120, 'midi_bars' => [bar]) }
+    end
+  end
+
+  def test_midi_errors_identify_the_bar_and_invalid_duration_or_chord
+    score = { 'midi_bpm' => 120, 'midi_bars' => ['4/4 4 C3', '3/4 3 - | C4:3/4 D4:1/4'] }
+    error = assert_raises(ArgumentError) { SunoMidi.render(score) }
+    assert_match(%r{Такт 2.*1/1 вместо 3/4}, error.message)
+    score['midi_bars'][1] = '3/4 3 Dm'
+    error = assert_raises(ArgumentError) { SunoMidi.render(score) }
+    assert_match(/Такт 2.*ноты с октавами/, error.message)
+    score['midi_bars'][1] = '3/4 1 D3,F3,A3'
+    error = assert_raises(ArgumentError) { SunoMidi.render(score) }
+    assert_match(%r{Такт 2.*3/4 3}, error.message)
+  end
+
+  def test_subbeat_rest_stops_click_and_melody_together
+    bytes = SunoMidi.render('midi_bpm' => 120, 'midi_bars' => ['1/4 1 - | C4:1/8 -:1/8'])
+    assert bytes.end_with?([0x81, 0x70, 129, 60, 0, 0, 137, 37, 0, 0x81, 0x70, 255, 47, 0].pack('C*'))
+  end
+
   def test_midi_upload_then_non_custom_generation_omits_custom_options
     captured = []
     url = 'https://tempfile.redpandaai.co/midi/ex.mid'
@@ -90,6 +123,7 @@ class SunoClientTest < Minitest::Test
           assert_empty body.keys & %w[negativeTags title styleWeight vocalGender variety maxMode weirdnessConstraint]
           assert_includes body['prompt'], 'choir'
           assert_equal !instrumental, body.key?('lyrics')
+          assert_equal 'Original lyrics', body['lyrics'] unless instrumental
         end
         assert_raises(ArgumentError) do
           client.submit(title: 't', lyrics: '', tags: 's', model: 'V6_1', midi_url: url, max_mode: true)

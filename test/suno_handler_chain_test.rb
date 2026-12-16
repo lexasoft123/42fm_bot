@@ -109,6 +109,28 @@ class SunoHandlerChainTest < BotTest
       artist: 'M83', instrumental: false, limit: 1000)
   end
 
+  def test_midi_vocal_submission_keeps_exact_lyrics_and_validates_chorus_before_upload
+    lyrics = "[Verse]\nБа́совый ключ\n[Chorus]\nС го́лоса в но́ту"
+    score = { 'midi_bpm' => 120, 'midi_bars' => ['4/4 4 C3', '@80 4/4 4 G3'] }
+    params = { model: 'V6_1', title: 'Ноты', tags: 'pop', lyrics: lyrics, midi: score, chorus: 'С го́лоса в но́ту' }
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, params: params.to_json)
+    client = Object.new
+    uploads = []
+    submits = []
+    client.define_singleton_method(:upload_midi) { |s| uploads << s; 'https://tempfile.redpandaai.co/midi/a.mid' }
+    client.define_singleton_method(:submit) { |**kwargs| submits << kwargs; 'job1' }
+    SunoClient.stub(:new, client) do
+      assert_equal :pending, @handler.call(task, silent_api)
+      invalid = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, params: params.merge(chorus: 'Пропущен').to_json)
+      error = assert_raises(RuntimeError) { @handler.call(invalid, silent_api) }
+      assert_match(/omitted requested chorus/, error.message)
+    end
+    assert_equal [score], uploads
+    assert_equal 1, submits.size
+    assert_equal lyrics, submits.first[:lyrics]
+    assert submits.first[:midi_url]
+  end
+
   def test_midi_upload_failure_precedes_paid_submit_and_reuses_prepared_score
     score = { 'midi_bpm' => 96, 'midi_bars' => ['5/4 3+2 D3,F3,A3,C4'] }
     task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, max_attempts: 60,

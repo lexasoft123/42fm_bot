@@ -241,7 +241,7 @@ class ComposeSongToolTest < BotTest
     score = { 'midi_bpm' => 96, 'midi_bars' => ['5/4 3+2 D3,F3,A3,C4', '7/8 2+2+3 G2,B2,D3'] }
     invalid = [{ 'style_weight' => 1.01 }, { 'weirdness_constraint' => 0.015 }, { 'variety' => 1.5 },
                { 'vocal_gender' => 'other' }, score.except('midi_bpm'), score.merge('max_mode' => true),
-               score.merge('lyrics' => 'Exact'), score.merge('chorus' => 'Exact'),
+               score.merge('lyrics' => 'Exact', 'vocal_gender' => 'm'), score.merge('chorus' => 'Exact', 'style_weight' => 0.8),
                score.merge('variety' => 0), score.merge('midi_bars' => ['7/8 3+2 C4'])]
     invalid << { 'instrumental' => true, 'music_requirements' => 'a' * 987 }
     invalid << { 'negative_tags' => 'a' * 1001 }
@@ -253,6 +253,36 @@ class ComposeSongToolTest < BotTest
     refute last_song_params.key?('controls')
     call_tool(score.merge('model' => 'V6'), context: { request_text: 'Песня с миди' })
     assert_equal 'V6_WILD', last_song_params['model']
+  end
+
+  def test_explicit_midi_keeps_supplied_words_and_chorus
+    score = { 'midi_bpm' => 120, 'midi_bars' => ['4/4 2+2 - | C4:3/8 D4:1/8 -:1/2', '@80 3/4 3 D3,F3,A3'] }
+    %w[lyrics chorus].each do |field|
+      text = "С го́лоса в но́ту\nИ сно́ва домой."
+      receipt = call_tool(score.merge(field => text), context: { request_text: "Спой с MIDI\n#{text}" })
+      assert_includes receipt.user_text, 'может изменить слова'
+      assert_equal text, last_song_params[field]
+      assert_equal score, last_song_params['midi']
+      assert_equal 'V6_1', last_song_params['model']
+      refute last_song_params.key?('controls')
+    end
+    call_tool(score, context: { song_revision: { request: 'Сохрани слова и добавь миди', lyrics: 'Всё как было' } })
+    assert_equal score, last_song_params['midi']
+    assert_equal 'Всё как было', last_song_params['lyrics']
+  end
+
+  def test_lyrics_and_opt_out_do_not_request_midi
+    args = { 'midi_bpm' => 96, 'midi_bars' => ['3/4 3 G3'], 'lyrics' => 'Я играю MIDI' }
+    call_tool(args, context: { request_text: "Спой дословно:\nЯ играю MIDI" })
+    refute last_song_params.key?('midi')
+    ['Спой, не используй MIDI', 'Спой про MIDI и гитары', 'Do not use MIDI', 'Песня «С MIDI»'].each do |request|
+      call_tool(args, context: { request_text: request })
+      refute last_song_params.key?('midi'), request
+    end
+    call_tool(args.merge('title' => 'MIDI'), context: { request_text: 'Спой с MIDI. Назови MIDI' })
+    assert_equal 96, last_song_params.dig('midi', 'midi_bpm')
+    call_tool(args, context: { request_text: 'Сделай с MIDI', original_request_text: 'Теперь без MIDI' })
+    refute last_song_params.key?('midi')
   end
 
   def test_vocal_chords_alone_do_not_opt_into_non_custom_lyrics

@@ -1,10 +1,10 @@
-# A compact score for Suno's MIDI reference input. The denominator defines
-# one step, while tempo is always in quarter notes per minute (MIDI convention).
+# Tempo is always in quarter notes per minute. Unmarked notes use the
+# denominator of the bar, explicit durations are fractions of a whole note.
 class SunoMidi
   MODELS = %w[V6_1 V6_1_WILD V6_WILD].freeze
   PPQ = 480
   NOTES = { 'C' => 0, 'D' => 2, 'E' => 4, 'F' => 5, 'G' => 7, 'A' => 9, 'B' => 11 }.freeze
-  FORMAT = 'MIDI: укажи размер, группировку, аккорд и при желании мелодию по долям, например 5/4 3+2 D3,F3,A3,C4 | D4 E4 F4 A4 C5'.freeze
+  FORMAT = 'MIDI: укажи размер, группировку, аккорд и мелодию на полный такт, например 4/4 2+2 - | C4:3/8 D4:1/8 -:1/2'.freeze
 
   def self.render(score)
     new(score).render
@@ -14,61 +14,120 @@ class SunoMidi
     @bars = score['midi_bars']
     @bpm = score['midi_bpm']
     raise ArgumentError, 'MIDI: укажи от 1 до 64 тактов.' unless @bars.is_a?(Array) && @bars.size.between?(1, 64)
-    unless @bpm.is_a?(Numeric) && @bpm.between?(20, 400)
-      raise ArgumentError, 'MIDI: темп в четвертях в минуту должен быть от 20 до 400.'
-    end
     @track = ''.b
+    @tick = @last = 0
   end
 
   def render
-    tempo = (60_000_000.0 / @bpm).round
-    @track << "\x00\xff\x51\x03".b << [tempo].pack('N').byteslice(1, 3)
-    @bars.each { |bar| write_bar(bar) }
-    @track << "\x00\xff\x2f\x00".b
+    tempo(@bpm)
+    @bars.each_with_index do |bar, index|
+      write_bar(bar)
+    rescue ArgumentError => error
+      raise ArgumentError, "Такт #{index + 1}. #{error.message}"
+    end
+    raise ArgumentError, 'MIDI: нужна хотя бы одна нота.' unless @pitched
+
+    event(@tick, 255, 47, 0)
     'MThd'.b + [6, 0, 1, PPQ].pack('Nnnn') + 'MTrk'.b + [@track.bytesize].pack('N') + @track
   end
 
   private
 
+  def event(tick, *bytes)
+    # A time signature starts every bar, so no delta exceeds 16 half notes.
+    delta = tick - @last
+    @track << (128 | (delta >> 7)) if delta >= 128
+    @track << (delta & 127) << bytes.pack('C*')
+    @last = tick
+  end
+
+  def tempo(bpm)
+    unless bpm.is_a?(Numeric) && bpm.between?(20, 400)
+      raise ArgumentError, 'MIDI: темп в четвертях в минуту должен быть от 20 до 400.'
+    end
+    micros = (60_000_000.0 / bpm).round
+    event(@tick, 255, 81, 3, micros >> 16, (micros >> 8) & 255, micros & 255)
+  end
+
   def note(token)
     match = /\A([A-G])([#b♯♭]?)([0-8])\z/.match(token)
-    raise ArgumentError, FORMAT unless match
+    raise ArgumentError, 'MIDI: нужны ноты с октавами. Распиши аккорд по нотам (Am → A3,C4,E4).' unless match
     accidental = { '#' => 1, '♯' => 1, 'b' => -1, '♭' => -1 }.fetch(match[2], 0)
     12 * (1 + match[3].to_i) + NOTES.fetch(match[1]) + accidental
   end
 
+  def duration(token, step)
+    return step unless token
+
+    fraction = %r{\A([1-9]\d{0,3})/([1-9]\d{0,3})\z}.match(token)
+    raise ArgumentError, FORMAT unless fraction
+    ticks, remainder = (4 * PPQ * fraction[1].to_i).divmod(fraction[2].to_i)
+    raise ArgumentError, FORMAT unless remainder.zero?
+    ticks
+  end
+
   def write_bar(bar)
     raise ArgumentError, FORMAT unless bar.is_a?(String) && bar.bytesize <= 240
-    match = %r{\A([1-9]\d?)/(2|4|8|16)\s+([1-9]\d?(?:\+[1-9]\d?)*)\s+([^\s|]+)(?:\s*\|\s*(.+))?\z}.match(bar.strip)
+    bar = bar.strip.sub(/\A@?(\d{1,3}(?:\.\d+)?)\s+/) do
+      tempo(Regexp.last_match(1).to_f)
+      ''
+    end
+    match = %r{\A([1-9]\d?)/(2|4|8|16)\s+([1-9]\d?(?:\+[1-9]\d?)*)\s+([^\s|]+)(?:\s*\|\s*(.+))?\z}.match(bar)
     raise ArgumentError, FORMAT unless match
     count, unit = match[1].to_i, match[2].to_i
     groups = match[3].split('+').map(&:to_i)
     chord = match[4] == '-' ? [] : match[4].split(',', -1).map { |token| note(token) }
     melody = match[5].to_s.split
-    raise ArgumentError, FORMAT unless count <= 16 && groups.sum == count && chord.size <= 8 && chord.uniq == chord
-    raise ArgumentError, FORMAT unless melody.empty? || melody.size == count
-    raise ArgumentError, FORMAT if chord.empty? && melody.all? { |token| token == '-' }
-
-    @track << [0, 255, 88, 4, count, unit.bit_length - 1, 24, 8].pack('C*')
-    ticks = PPQ * 4 / unit
-    accents = [0]
-    groups.each { |group| accents << accents.last + group }
-    count.times do |step|
-      # An unpitched click marks subdivision groups even without a melody.
-      events = [[9, 37, accents.include?(step) ? 92 : 36]]
-      if melody[step] && melody[step] != '-'
-        events << [1, note(melody[step]), 86]
-      end
-      chord.each { |pitch| @track << [0, 144, pitch, 72].pack('C*') } if step.zero?
-      events.each { |channel, pitch, volume| @track << [0, 144 + channel, pitch, volume].pack('C*') }
-      # All step lengths are below 16384 ticks, so at most two VLQ bytes.
-      @track << (128 | (ticks >> 7)) if ticks >= 128
-      @track << (ticks & 127)
-      events.each_with_index do |(channel, pitch, _), index|
-        @track << 0 unless index.zero?
-        @track << [128 + channel, pitch, 0].pack('C*')
-      end
+    raise ArgumentError, FORMAT unless count <= 16 && chord.size <= 8 && chord.uniq == chord
+    unless groups.sum == count
+      raise ArgumentError, "MIDI: сумма групп должна быть #{count}. Если группировка не задана, напиши #{count}/#{unit} #{count} перед аккордом."
     end
-    chord.each { |pitch| @track << [0, 128, pitch, 0].pack('C*') }
+    raise ArgumentError, FORMAT if chord.empty? && melody.empty?
+
+    event(@tick, 255, 88, 4, count, unit.bit_length - 1, 24, 8)
+    step = PPQ * 4 / unit
+    length = count * step
+    events = Hash.new { |hash, time| hash[time] = [] }
+    chord.each do |pitch|
+      events[0] << [144, pitch, 72]
+      events[length] << [128, pitch, 0]
+    end
+    offset = 0
+    rests = []
+    melody.each do |token|
+      name, value = token.split(':', 2)
+      finish = offset + duration(value, step)
+      if name == '-'
+        rests << (offset...finish)
+      else
+        pitch = note(name)
+        events[offset] << [145, pitch, 86]
+        events[finish] << [129, pitch, 0]
+      end
+      offset = finish
+    end
+    unless melody.empty? || offset == length
+      raise ArgumentError, "MIDI: сумма длительностей #{Rational(offset, 4 * PPQ)} вместо #{count}/#{unit}. " \
+                           'Четверть с точкой = 3/8, половинная с точкой = 3/4.'
+    end
+    @pitched ||= events.any?
+
+    accent = 0
+    count.times do |i|
+      strength = i == accent ? 92 : 36
+      accent += groups.shift if i == accent
+      start = i * step
+      rest = rests.find { |span| span.end > start } if chord.empty?
+      next if rest && rest.begin <= start
+
+      finish = start + step
+      finish = rest.begin if rest && rest.begin < finish
+      events[start] << [153, 37, strength]
+      events[finish] << [137, 37, 0]
+    end
+    events.keys.sort.each do |time|
+      events[time].each { |bytes| event(@tick + time, *bytes) }
+    end
+    @tick += length
   end
 end

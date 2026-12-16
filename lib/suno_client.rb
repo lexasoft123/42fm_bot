@@ -204,7 +204,7 @@ class SunoClient
         raise UnsupportedOptions, 'Incompatible Suno MIDI options'
       end
       body[:midiUrls] = [midi_url]
-      prompt = instrumental ? 'Instrumental. No vocals or lyrics.' : 'Sing the attached lyrics.'
+      prompt = instrumental ? 'Instrumental. No vocals or lyrics.' : 'Sing the attached lyrics in order, preserving every word and section without extra repeats.'
       body[:prompt] = "#{prompt} Follow the MIDI harmony and rhythm. #{tags}"
       body[:prompt] << " Avoid: #{negative_tags}." unless negative_tags.to_s.empty?
       body[:lyrics] = lyrics unless instrumental

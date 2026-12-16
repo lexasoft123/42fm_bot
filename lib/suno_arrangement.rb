@@ -104,12 +104,12 @@ module SunoArrangement
     end
   end
 
-  def options(args, instrumental:, locked:)
+  def options(args, instrumental:)
     controls = args.slice(*CONTROLS).compact
     controls.delete('vocal_gender') if instrumental || controls['vocal_gender'] == ''
     if args.slice('midi_bars', 'midi_bpm').compact.any?
-      if locked || args['max_mode'] == true || controls.any?
-        raise ArgumentError, 'MIDI несовместим с дословным текстом, фиксированным припевом, Max Mode и настройками custom mode.'
+      if args['max_mode'] == true || controls.any?
+        raise ArgumentError, 'MIDI несовместим с Max Mode, vocal_gender, style_weight, weirdness_constraint и variety.'
       end
       score = args.slice('midi_bars', 'midi_bpm')
       SunoMidi.render(score)
