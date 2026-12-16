@@ -178,6 +178,9 @@ class TaskRunner
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}: handler #{task.task_type}[#{task.id}] took=#{took_ms}ms result=#{result.is_a?(Hash) ? :hash : result.inspect}"
 
     case result
+    when :waiting
+      # A queued local audio job has not consumed a provider poll.
+      return
     when :pending
       task.increment_attempts!
       if task.reload.timed_out?
@@ -262,7 +265,10 @@ class TaskRunner
   def fail_task(task, reason, notice:, source:)
     # Re-read delivery checkpoints instead of trusting the handler's memoized
     # params, which may have changed immediately before an unsuccessful write.
-    task = BackgroundTask.find(task.id) if task.task_type == 'web_search'
+    task = BackgroundTask.find(task.id) if %w[web_search suno_generate].include?(task.task_type)
+    if task.task_type == 'suno_generate' && task.params_hash['delivery_result'] && !task.params_hash['delivery_receipt']
+      task.params = task.params_hash.except('delivery_result').to_json
+    end
     if task.task_type == 'web_search' && task.params_hash['reply_started']
       if task.params_hash['reply_receipt']
         task.mark_failed!('search_reply_persistence_failed', delivery_status: 'delivered')

@@ -255,27 +255,35 @@ class ComposeSongToolTest < BotTest
     assert_equal 'V6_WILD', last_song_params['model']
   end
 
-  def test_midi_mix_requires_a_valid_vocal_score_and_respects_exclusions
+  def test_only_declared_timing_can_enable_scoring_and_exclusions_win
     args = { 'midi_mix' => true, 'midi_bpm' => 120, 'midi_bars' => ['3/4 3 C3,E3,G3'] * 4,
              'midi_cues' => ['1 Море', '3 Парус'], 'lyrics' => "Море тихое\nПарус белый" }
-    ctx = { request_text: 'Спой женским голосом точно по MIDI' }
-    [args.merge('instrumental' => true), args.except('midi_bars'), args.merge('midi_cues' => ['1 Лес']),
-     args.merge('midi_cues' => ['3 Море', '2 Парус']), args.merge('midi_cues' => ['5 Парус']),
-     args.merge('midi_bpm' => 240)].each { |bad| assert_kind_of String, call_tool(bad, context: ctx) }
-    assert_kind_of String, call_tool(args, context: ctx.merge(original_request_text: 'Теперь без MIDI'))
-    assert_equal 0, BackgroundTask.count
-    result = call_tool(args, context: ctx)
-    assert_includes result.user_text, 'Сведу вокал'
-    assert_equal true, last_song_params['midi_mix']
-    assert_equal 'f', last_song_params.dig('controls', 'vocal_gender')
-    assert_equal %w[midi_bars midi_bpm midi_cues], last_song_params['midi'].keys.sort
+    call_tool(args.merge('vocal_timing' => 'standard'), context: { request_text: 'Спой песню' })
+    refute last_song_params.key?('midi_mix')
+    refute last_song_params.key?('midi')
+    ['без MIDI', 'MIDI не используй', 'Миди не надо', 'MIDI off'].each do |request|
+      call_tool(args.merge('vocal_timing' => 'tempo_change'), context: { request_text: request })
+      refute last_song_params.key?('midi_mix')
+      refute last_song_params.key?('midi')
+    end
+    score = args.slice('midi_bpm', 'midi_bars')
+    [['1 Лес'], ['3 Море', '2 Парус'], ['5 Парус']].each do |invalid|
+      assert_raises(ArgumentError) { SunoMidiMix.cues(score.merge('midi_cues' => invalid), args['lyrics']) }
+    end
+    assert_raises(ArgumentError) { SunoMidi.performance(score.merge('midi_bpm' => 240)) }
+  end
+
+  def test_artist_list_is_removed_from_both_style_sources
+    style = SunoArrangement.style('like Alpha, Gamma, reverb', 'Beta, jazz', artist: 'Alpha, Beta; Gamma',
+                                  instrumental: false, limit: 1000)
+    assert_equal 'jazz, reverb', style
   end
 
   def test_agent_selects_timing_by_musical_need_without_a_midi_keyword
     request = 'Спой женским голосом. После четырёх тактов 3/4 перейди на 4/4 и замедлись до 80.'
     args = { 'vocal_timing' => 'meter_change', 'lyrics' => "Море тихое\nПарус белый" }
     receipt = call_tool(args, context: { request_text: request })
-    assert_includes receipt.user_text, 'Сведу вокал'
+    assert_includes receipt.user_text, 'Сохраню аранжировку Suno'
     params = last_song_params
     assert params['midi_mix']
     assert_equal 'V6_1', params['model']
@@ -300,9 +308,9 @@ class ComposeSongToolTest < BotTest
   def test_mix_respects_reference_only_and_keep_backing_requests
     args = { 'midi_mix' => true, 'midi_bpm' => 120, 'midi_bars' => ['4/4 4 C3'] * 4,
              'midi_cues' => ['1 Море'], 'lyrics' => 'Море тихое' }
-    call_tool(args, context: { request_text: 'Сохрани MIDI-фонограмму, спой песню' })
+    call_tool(args.merge('vocal_timing' => 'fixed_backing'), context: { request_text: 'Сохрани MIDI-фонограмму, спой песню' })
     assert last_song_params['midi_mix']
-    call_tool(args.merge('midi_mix' => false), context: { request_text: 'Спой с MIDI-референсом' })
+    call_tool(args.merge('vocal_timing' => 'phrase_sync'), context: { request_text: 'Спой с MIDI-референсом' })
     refute last_song_params.key?('midi_mix')
     refute last_song_params['midi'].key?('midi_cues')
   end
@@ -568,10 +576,14 @@ class ComposeSongToolTest < BotTest
     assert_nil last_song_params['lyrics']
     assert_nil last_song_params['chorus']
 
+    call_tool({ 'performance_only' => true, 'revision_feedback' => 'Выдуманное ударение' },
+      forum_thread_id: 41, context: { reply_to_message_id: 11, request_text: 'Проверь ударения' })
+    assert_equal 'Проверь ударения', last_song_params['revision_feedback']
+    assert last_song_params['performance_only']
     result = call_tool({ 'revision_feedback' => 'Исправь рифму', 'revision_source_message_id' => 11 },
       forum_thread_id: 42)
     assert_equal 'failed', result.action_status
-    assert_equal 2, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
+    assert_equal 3, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
     call_tool({ 'revision_feedback' => 'Сократи и переведи', 'short_form' => true, 'revision_language_change' => true },
       forum_thread_id: 41, context: { reply_to_message_id: 11 })
     assert_equal [true, true], last_song_params.values_at('short_form', 'revision_language_change')

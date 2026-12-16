@@ -1,4 +1,4 @@
-"""Deterministic backing and phrase edits. Inputs live in a private job directory."""
+"""Score reference and continuous stereo timing adjustment. Inputs live in a private job directory."""
 import json
 import subprocess
 import wave
@@ -40,136 +40,58 @@ def encode(samples, path):
                    input=samples.astype("<f4").tobytes(), check=True, timeout=40)
 
 
-def isolate(separator, path):
-    raw = subprocess.check_output(["ffmpeg", "-v", "error", "-nostdin", "-f", "mp3", "-i", path,
-                                   "-t", "481", "-ar", str(RATE), "-ac", "2", "-f", "f32le", "-"],
-                                  timeout=45)
-    import torch
-    data = torch.from_numpy(np.frombuffer(raw, "<f4").reshape(-1, 2).T.copy())
-    if not 0 < data.shape[1] <= frame(480.5):
-        raise ValueError("invalid recording length")
-    _, tracks = separator.separate_tensor(data, RATE)
-    return tracks["vocals"].mean(0).numpy()
+def time_map(cues, length):
+    # Constrain both the next phrase and the remaining music. Keep the
+    # original intro, outro and total length even when a cue is far off.
+    points = [(0, 0)]
+    previous_end = previous_target = -1
+    for start, end, target in cues:
+        if not (0 <= start < end <= length / RATE + .1 and start >= previous_end
+                and 0 <= target <= 480.001 and target > previous_target):
+            raise ValueError("invalid lyric timing")
+        previous_end, previous_target = end, target
+        source = frame(start)
+        x, y = points[-1]
+        if min(source - x, length - source) < frame(.25):
+            continue
+        low = max(y + .88 * (source - x), length - 1.14 * (length - source))
+        high = min(y + 1.14 * (source - x), length - .88 * (length - source))
+        points.append((source, round(np.clip(frame(target), low, high))))
+    return points + [(length, length)]
 
 
-def stretch(phrase, ratio):
-    if abs(ratio - 1) < .02:
-        return phrase
-    if not .65 <= ratio <= 1.36:
-        raise ValueError("phrase cannot fit the requested bars")
-    with wave.open("in.wav", "wb") as stream:
-        stream.setparams((1, 2, RATE, 0, "NONE", ""))
-        stream.writeframes((phrase.clip(-1, 1) * 32767).astype("<i2").tobytes())
+def adjust(source, output, cues):
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "mp3", "-i", source,
+                    "-t", "481", "-ar", str(RATE), "-ac", "2", "in.wav"], check=True, timeout=45)
+    with wave.open("in.wav") as stream:
+        length = stream.getnframes()
+        if not 0 < length <= frame(480.5):
+            raise ValueError("invalid recording length")
+        if not any(np.max(np.abs(np.frombuffer(chunk, "<i2"))) > 8
+                   for chunk in iter(lambda: stream.readframes(RATE), b"")):
+            raise ValueError("silent recording")
+    points = time_map(cues, length)
+    if all(abs(x-y) < frame(.02) for x, y in points):
+        Path(output).write_bytes(Path(source).read_bytes())
+        return
+    Path("map.txt").write_text("".join(f"{x} {y}\n" for x, y in points[1:-1]))
     Path("out.wav").unlink(missing_ok=True)
-    subprocess.run(["rubberband", "-q", "-3", "-t", str(ratio), "in.wav", "out.wav"],
-                   check=True, timeout=45)
+    subprocess.run(["rubberband", "-q", "-3", "--centre-focus", "-t", "1",
+                    "-M", "map.txt", "in.wav", "out.wav"], check=True, timeout=240)
     with wave.open("out.wav") as stream:
-        return np.frombuffer(stream.readframes(stream.getnframes()), "<i2").astype(np.float32) / 32768
-
-
-def boundaries(voice, cues):
-    # Suno often extends the last syllable into a rest, and the next
-    # timestamp can land on the vowel. Cut in the quiet preceding gap.
-    hop = RATE // 100
-    blocks = voice[:len(voice)//hop*hop].reshape(-1, hop)
-    power = np.mean(blocks**2, axis=1)
-    cuts = []
-    for i, (start, end, target) in enumerate(cues):
-        if not 0 <= start < end <= len(voice) / RATE + .1 or (i and start < cues[i-1][1]):
-            raise ValueError("invalid lyric timing")
-        first = max(0, round(100*start)-125, round(50*(start+cues[i-1][0])) if i else 0)
-        last = min(len(power), round(100*start)+3)
-        if last <= first:
-            raise ValueError("empty lyric interval")
-        quiet = power[first:last] < .000025
-        runs = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
-        gaps = [(a+b)//2 for a, b in runs if b-a >= 12]
-        near = max(first, last-28)
-        cut = gaps[-1] if gaps else np.argmin(power[near:last]) + near-first
-        cuts.append((first + cut) / 100)
-    cuts.append(min(len(voice) / RATE, cues[-1][1] + .55))
-    for i, (start, _, target) in enumerate(cues):
-        a, b = cuts[i:i+2]
-        active = np.flatnonzero(power[round(a*100):round(b*100)] > .00018)
-        if not len(active):
-            raise ValueError("no singing at lyric cue")
-        yield max(a, a+active[0]/100-.03), min(b, a+active[-1]/100+.12), target
-
-
-def align(voice, cues, length):
-    result = np.zeros(length, dtype=np.float32)
-    cues = list(boundaries(voice, cues))
-    # Each cue is [first sung syllable, last syllable end, score downbeat].
-    for i, (start, end, target) in enumerate(cues):
-        following = cues[i+1] if i+1 < len(cues) else None
-        slot = (following[2] if following else length / RATE) - target
-        if not 0 <= start < end <= len(voice) / RATE + .1 or slot <= 0:
-            raise ValueError("invalid lyric timing")
-        gap = max(0, following[0] - end) if following else 1
-        tail = min(.04, gap / 2)
-        lead = min(.04, start, target, max(0, start - cues[i-1][1]) / 2 if i else .1)
-        # Keep short phrases natural. Fill silence with the score, reserving
-        # larger tempo adjustments for legato phrases and tightly spaced cues.
-        segment = voice[frame(start-lead):frame(end+tail)]
-        if len(segment) > frame(slot + lead):
-            # Shorten internal silence before compressing singing. A short
-            # sound on either side of a rest can be an entire word.
-            hop = RATE // 100
-            blocks = segment[:len(segment)//hop*hop].reshape(-1, hop)
-            silent = np.mean(blocks**2, axis=1) < .000008
-            gaps = np.flatnonzero(np.diff(np.r_[False, silent, False])).reshape(-1, 2)
-            for a, b in reversed(gaps):
-                trim = min((b-a-24)*hop, len(segment)-frame(slot+lead))
-                if trim > 0:
-                    cut = (a+12)*hop
-                    segment = np.concatenate((segment[:cut], segment[cut+trim:]))
-        ratio = min(1.14, frame(slot + lead) / len(segment))
-        if ratio > 1 and end - start < slot * .70:
-            ratio = 1
-        part = stretch(segment, ratio).copy()
-        fade = min(frame(.009), len(part)//2)
-        if not fade:
-            raise ValueError("empty phrase")
-        ramp = np.linspace(0, 1, fade)
-        part[:fade] *= ramp
-        part[-fade:] *= ramp[::-1]
-        pos = max(0, frame(target - lead * ratio))
-        size = min(len(part), length-pos)
-        result[pos:pos+size] += part[:size]
-    return result
-
-
-def mix(music, vocal):
-    def level(signal):
-        return float(np.sqrt(np.mean(signal**2)))
-    if not level(vocal) > .0001:
-        raise ValueError("silent vocal")
-    combined = vocal + music * (.67 * level(vocal) / level(music))
-    if not np.isfinite(combined).all():
-        raise ValueError("invalid mix")
-    return combined * (.93 / np.max(np.abs(combined)))
+        if stream.getnchannels() != 2 or abs(stream.getnframes() - length) > frame(.1):
+            raise ValueError(f"incomplete stereo render {stream.getnframes()} vs {length}")
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", "out.wav",
+                    "-codec:a", "libmp3lame", "-b:a", "256k", output], check=True, timeout=60)
 
 
 def main():
     job = json.loads(Path("score.json").read_text())
-    music = backing(job)
     if "takes" not in job:
-        encode(music, "backing.mp3")
+        encode(backing(job), "backing.mp3")
         return
-    import torch
-    from demucs.api import Separator
-    # The production KVM guest hides AVX. oneDNN loads successfully but
-    # cannot create its first convolution there. Parallelize chunks instead.
-    portable = torch.backends.cpu.get_cpu_capability() in ("NO AVX", "DEFAULT")
-    if portable:
-        torch.backends.mkldnn.enabled = False
-        torch.backends.nnpack.set_flags(False)
-        torch.set_num_threads(1)
-    separator = Separator(model="hf://htdemucs", device="cpu", shifts=0, jobs=4 if portable else 0)
     for index, cues in enumerate(job["takes"]):
-        voice = isolate(separator, f"source{index}.mp3")
-        aligned = align(voice, cues, len(music))
-        encode(mix(music, aligned), f"mix{index}.mp3")
+        adjust(f"source{index}.mp3", f"mix{index}.mp3", cues)
 
 
 if __name__ == "__main__":

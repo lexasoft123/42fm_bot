@@ -3,38 +3,55 @@ require 'json'
 require 'tmpdir'
 require_relative 'suno_midi'
 
-# Only the voice is stretched. Both takes use the same local score as the
-# uploaded Cover reference, even if a restart loses the temporary audio.
+# Use the score as a Cover guide. Keep the entire stereo performance.
 module SunoMidiMix
   module_function
 
   SCRIPT = File.expand_path('../bin/suno_mix.py', __dir__)
   class FetchError < StandardError; end
-  # CPU-only separation of two eight-minute takes can exceed the
-  # ordinary provider poll window on a VM without AVX.
-  MIX_TIMEOUT = 2400
+  MIX_TIMEOUT = 720
   LOCK = Mutex.new
   JOBS = {}
 
-  # Limit CPU work to one job. Retain the mixed pair across Telegram
-  # retries. After a restart the cached Cover clips are enough to rebuild.
+  # One worker per stage so a long stereo edit cannot block score uploads.
+  # Keep a completed pair until the Telegram receipt is durable.
+  WORKERS = %i[render mix].to_h { |stage| [stage, Concurrent::SingleThreadExecutor.new] }
+
   def poll(key, &work)
     LOCK.synchronize do
-      JOBS.delete_if { |_, (job, started)| job.complete? && started < Time.now - MIX_TIMEOUT - 600 }
+      now = Time.now
+      JOBS.delete_if do |_, entry|
+        # Start retention on observing completion, never while queued.
+        entry.first.complete? && (entry[1] ||= now) < now - 600
+      end
       if (job = JOBS[key]&.first)
+        return :waiting if job.pending?
         return unless job.complete?
         JOBS.delete(key) if key.last == :render || job.rejected?
         return job.value!
       end
-      return if JOBS.values.any? { |job, _| !job.complete? }
 
-      JOBS[key] = [Concurrent::Future.execute(&work), Time.now]
+      JOBS[key] = [Concurrent::Future.execute(executor: WORKERS.fetch(key.last), &work), nil]
       nil
     end
   end
 
   def release(task_id)
     LOCK.synchronize { JOBS.delete([task_id, :mix]) }
+  end
+
+  DIRECTIONS = /\[[^\]]*\]|^[ \t]*\([^()\n]*\)[ \t]*\r?$/
+
+  def sung_text(text)
+    text.gsub(DIRECTIONS, '')
+  end
+
+  def sung_lines(text)
+    sung_text(text).lines.map(&:strip).reject { |line| letters(line).empty? }
+  end
+
+  def syllables(text)
+    [text.scan(/[аеёиоуыэюя]|[aeiouy]+/i).size, 1].max
   end
 
   def letters(text)
@@ -44,7 +61,8 @@ module SunoMidiMix
   # Offsets are measured in normalized characters because Suno splits stressed
   # Russian words into multiple alignedWords with no intervening space.
   def cues(score, lyrics)
-    lines = lyrics.to_s.lines.map { |line| letters(line) }.reject(&:empty?)
+    lyrics = sung_text(lyrics.to_s)
+    lines = lyrics.lines.map { |line| letters(line) }.reject(&:empty?)
     raise ArgumentError, 'Для сведения нужен текст песни.' if lines.empty?
 
     count = score.fetch('midi_bars').length
@@ -88,8 +106,12 @@ module SunoMidiMix
     text = +''
     spans = {}
     ends = {}
+    # Suno splits multi-word section labels across timestamp entries.
+    # Mask them in the complete transcript, preserving each token boundary.
+    transcript = words.map { |word| word.fetch('word') }.join
+    transcript = transcript.gsub(DIRECTIONS) { |label| ' ' * label.size }
     words.each do |word|
-      token = letters(word.fetch('word'))
+      token = letters(transcript.slice!(0, word.fetch('word').size))
       next if token.empty?
       start, finish = word.values_at('startS', 'endS')
       unless word['success'] && start.is_a?(Numeric) && finish.is_a?(Numeric) &&
@@ -100,7 +122,7 @@ module SunoMidiMix
       text << token
       ends[text.length] = finish
     end
-    raise 'Cover lyrics differ from the score' unless text == letters(lyrics)
+    raise 'Cover lyrics differ from the score' unless text == letters(sung_text(lyrics))
 
     points.each_with_index.map do |(offset, bar), i|
       left = spans.fetch(offset)
@@ -114,7 +136,7 @@ module SunoMidiMix
     Dir.mktmpdir('suno-mix') do |dir|
       File.write(File.join(dir, 'score.json'), JSON.generate(score))
       sources.each_with_index { |bytes, i| File.binwrite(File.join(dir, "source#{i}.mp3"), bytes) }
-      env = { 'OMP_NUM_THREADS' => '3', 'OPENBLAS_NUM_THREADS' => '1', 'HF_HUB_OFFLINE' => '1' }
+      env = { 'OPENBLAS_NUM_THREADS' => '1' }
       pid = Process.spawn(env, 'python3', SCRIPT, chdir: dir, pgroup: true, out: File::NULL, err: File::NULL)
       waiter = Process.detach(pid)
       unless waiter.join(sources.empty? ? 60 : MIX_TIMEOUT)

@@ -26,7 +26,9 @@ module SunoSongBrief
       text = text.gsub(/«[^»]*»|"[^"]*"|“[^”]*”/, '')
       next unless text.match?(MIDI_TERM)
 
-      return :excluded if text.match?(MIDI_EXCLUSION)
+      return :excluded if text.match?(MIDI_EXCLUSION) ||
+        text.match?(/#{MIDI_TERM}[\s,:—-]*(?:не\s+(?:использу|применя|нуж|надо|добавля)|исключи|запрещ|отключи|off\b|disabled\b)/i)
+      return :reference if text.match?(/#{MIDI_TERM}[ -]*(?:референс|reference)|(?:только|only).{0,30}(?:ориентир|reference)/i)
       return text.match?(MIDI_REQUEST) ? :reference : nil
     end
     nil
@@ -106,15 +108,17 @@ end
 
 Agent::ToolRegistry.register(
   name: 'compose_song', effect: :paid,
-  evidence_arguments: %w[theme lyrics chorus music_requirements revision_feedback title artist genre instrumental negative_tags midi_bars midi_bpm vocal_timing vocal_gender],
-  description: 'Генерирует новый трек через Suno AI. Просьба спеть готовые слова под заданный аккомпанемент без исходного аудио — это compose_song с lyrics. Для вокала поверх существующей записи используй add_vocals. Заполни тему и передай точные музыкальные требования отдельным полем. Для точных требований автоматически выбирается V6_1. Не обещай точное воспроизведение партитуры. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. При правке песни передай revision_source_message_id и revision_feedback, не копируй старый текст в lyrics. Не сочиняй lyrics или chorus за композитора. Когда просят применить приёмы из исходной песни, извлеки их из текста и передай в music_requirements. Если надо исполнить смены размера, заданные длительности или смены темпа (включая ritenuto), задай соответствующий vocal_timing. Партитуру построит композитор по готовому тексту. Это относится и к правке песни. Не жди упоминания MIDI и не проси расписать такты. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
+  evidence_arguments: %w[theme lyrics chorus music_requirements revision_feedback title artist genre instrumental negative_tags midi_bars midi_bpm vocal_timing score_bars vocal_gender],
+  description: 'Генерирует новый трек через Suno AI. Просьба спеть готовые слова под заданный аккомпанемент без исходного аудио — это compose_song с lyrics. Для вокала поверх существующей записи используй add_vocals. Заполни тему и передай точные музыкальные требования отдельным полем. Для точных требований автоматически выбирается V6_1. Не обещай точное воспроизведение партитуры. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. Для исполнения приёмов из текста перечисли в music_requirements также конкретные размеры, длительности и смены темпа. Если меняется только исполнение или произношение, обязательно передай performance_only=true. При правке песни передай revision_source_message_id и revision_feedback, не копируй старый текст в lyrics. Не сочиняй lyrics или chorus за композитора. Когда просят применить приёмы из исходной песни, извлеки их из текста и передай в music_requirements. Если надо исполнить смены размера, заданные длительности или смены темпа (включая ritenuto), задай соответствующий vocal_timing. Партитуру построит композитор по готовому тексту. Это относится и к правке песни. Не жди упоминания MIDI и не проси расписать такты. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
     'vocal_timing' => { type: 'string', enum: %w[standard meter_change tempo_change note_lengths phrase_sync fixed_backing],
       description: 'Какое требование к ритму нужно исполнить? standard по умолчанию, в том числе для одного размера с любым BPM, стиля, аккордов, инструментала, упоминания ритма только как темы, запрета MIDI, чистого референса или variety. Для вокальной песни выбери meter_change при смене размера, tempo_change при смене темпа или ritenuto, note_lengths для точных длительностей и пауз, phrase_sync для привязки слов к тактам, fixed_backing для неизменной фонограммы. При правке учитывай приёмы из текста, если просят их исполнить. Выбери одно главное, перечисли все в music_requirements. Композитор построит партию сам.' },
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Не добавляй повторы и разметку. Отдельный припев передавай через chorus.' },
     'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
-    'music_requirements' => { type: 'string', optional: true, description: 'Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Только фактические требования пользователя, кратко на английском. Сохрани точные названия музыкальных приёмов на языке оригинала (итальянские термины — латиницей), их порядок и место исполнения. Явный блок Style: или Стиль: бот берёт из запроса дословно. Не пересказывай его. Даже одну тональность вынеси из темы в music_requirements («в си миноре» → «B minor»). Пропусти при запросе только жанра. Не придумывай голос, темп, жанр или структуру. Перепиши все аккорды дословно, включая последний повтор тоники, в исходном регистре и с точными длительностями. Без расчётов и объяснений. Такты через |. Имена исполнителей укажи только в artist, здесь опиши звук и технику исполнения. Исключения только в negative_tags.' },
+    'music_requirements' => { type: 'string', optional: true, description: 'Только музыка. Не расставляй ударения и не переписывай слова в этом поле. Явно заданные музыкальные требования: тональность, лад, точные ноты, аккорды, темп, размер, инструменты и голос. Только фактические требования пользователя, кратко на английском. Сохрани точные названия музыкальных приёмов на языке оригинала (итальянские термины — латиницей), их порядок и место исполнения. Явный блок Style: или Стиль: бот берёт из запроса дословно. Не пересказывай его. Даже одну тональность вынеси из темы в music_requirements («в си миноре» → «B minor»). Пропусти при запросе только жанра. Не придумывай голос, темп, жанр или структуру. Перепиши все аккорды дословно, включая последний повтор тоники, в исходном регистре и с точными длительностями. Без расчётов и объяснений. Такты через |. Имена исполнителей укажи только в artist, здесь опиши звук и технику исполнения. Исключения только в negative_tags.' },
+    'score_bars' => { type: 'integer', minimum: 1, maximum: 256, optional: true,
+      description: 'Только если задано точное общее число тактов для песни с вокалом.' },
     'vocal_gender' => SUNO_VOCAL_GENDER_PARAM,
     'style_weight' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Вес стиля, до 2 знаков. Только по прямому указанию.' },
     'weirdness_constraint' => { type: 'number', optional: true, minimum: 0, maximum: 1, description: 'Экспериментальность, до 2 знаков. Только по прямому указанию.' },
@@ -124,7 +128,8 @@ Agent::ToolRegistry.register(
       description: 'Вместе с midi_bpm для MIDI-референса или точной инструментальной партии. Для вокала только по явной просьбе о MIDI-референсе, при любом vocal_timing кроме standard пропусти. lyrics и chorus допустимы, передай их дословно. До 64 тактов для референса. Без Max Mode, vocal_gender, style_weight, weirdness_constraint и variety для референса. В music_requirements передай музыкальные требования обычным языком, без синтаксиса MIDI. Один элемент массива = один такт. Формат: размер, группировка (сумма равна числителю, по умолчанию сам числитель), ноты аккорда через запятую, затем при наличии мелодия через |. Раскрой каждый аккорд в ноты с октавами (Am → A3,C4,E4). Не сочиняй мелодию к аккордам. Нет аккорда — поставь дефис перед |. Нота без длительности равна доле знаменателя. После двоеточия — доля целой ноты (половинная 1/2, четверть 1/4, восьмая 1/8, шестнадцатая 1/16, четверть с точкой 3/8, половинная с точкой 3/4). Пауза — дефис с длительностью. Сумма равна такту. Начальный темп в midi_bpm. Для смены темпа ставь @BPM перед размером, он действует до следующей смены. Пример ["3/4 3 A3,C4,E4","@90 4/4 2+2 - | E4:3/8 G4:1/8 -:1/2","@120 4/4 4 C3,E3,G3"]. Для ritenuto сразу задай медленный темп, при возврате укажи исходный.' },
     'short_form' => { type: 'boolean', optional: true, description: 'Только если запрошен короткий текст, джингл, фрагмент, одна частушка или редкие вокальные фразы. При правке только по просьбе сократить текст или убрать строки или секции. По умолчанию полная песня, в том числе для быстрого панка.' },
     'instrumental' => { type: 'boolean', optional: true, description: 'true только для нового трека без вокала, не указывай lyrics или chorus.' },
-    'revision_feedback' => { type: 'string', optional: true, description: 'Что пользователь хочет поправить в прежнем тексте и какие строки или секции сохранить дословно. Передай просьбу и примеры пользователя. Не расставляй ударения за композитора. При просьбе применить приёмы исходника прочти его, передай смены метра, длительности и ritenuto в music_requirements и выбери vocal_timing.' },
+    'revision_feedback' => { type: 'string', optional: true, description: 'Что пользователь хочет поправить в прежнем тексте и какие строки или секции сохранить дословно. Передай просьбу и примеры пользователя. Точно цитируй замечания пользователя, не придумывай собственные варианты ударений. При просьбе применить приёмы исходника прочти его, передай смены метра, длительности и ritenuto в music_requirements и выбери vocal_timing.' },
+    'performance_only' => { type: 'boolean', description: 'По умолчанию false. При правке только исполнения, аранжировки, разметки или ударений укажи true. Все слова должны остаться в исходном порядке.' },
     'revision_language_change' => { type: 'boolean', optional: true, description: 'Только при явной просьбе перевести прежний текст, сменить язык или добавить иноязычные слова. Не для ударений или ремарок.' },
     'revision_source_message_id' => { type: 'integer', optional: true, description: 'ID сообщения с песней или текстом бота, если пользователь просит переработать эту песню. Для прямого ответа используется reply автоматически.' },
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
@@ -142,17 +147,12 @@ Agent::ToolRegistry.register(
     # Fixed backing keeps custom lyrics. Only non-custom reference generation
     # requires an explicit request because Suno may rewrite the attachment.
     intent = SunoSongBrief.vocal_midi_intent(args, revision, ctx[:original_request_text], request) unless instrumental
+    args = args.except('midi_mix', 'midi_cues')
     timing = args['vocal_timing']
-    if !instrumental && intent != :excluded && args['variety'].nil? &&
+    if !instrumental && intent != :excluded && (intent != :reference || timing == 'fixed_backing') && args['variety'].nil? &&
        %w[meter_change tempo_change note_lengths phrase_sync fixed_backing].include?(timing)
       # A sketch from the router cannot size a song whose words are still being composed.
-      args = args.except('midi_bars', 'midi_bpm', 'midi_cues').merge('midi_mix' => true)
-    end
-    if args['midi_mix'] == true
-      next 'Сведение с MIDI доступно для песни с вокалом.' if instrumental
-      if intent == :excluded
-        next 'Пользователь исключил MIDI. Убери midi_mix, midi_bars, midi_bpm и midi_cues.'
-      end
+      args = args.except('midi_bars', 'midi_bpm').merge('midi_mix' => true)
     elsif !instrumental && intent != :reference
       args = args.except('midi_bars', 'midi_bpm')
     end
@@ -189,6 +189,8 @@ Agent::ToolRegistry.register(
       next 'Сократи требования вместе с пометкой instrumental и исключения до 1000 символов каждое. Сохрани точные значения.'
     end
     revision_feedback = args['revision_feedback'].to_s.presence unless revision
+    # A router paraphrase can invent a pronunciation correction.
+    revision_feedback = request if !revision && request.present? && (revision_feedback || args['performance_only'] == true)
     revision_source_id = args['revision_source_message_id'] || ctx[:reply_to_message_id]
     prior_lyrics = SunoSongBrief.source_lyrics(ctx, revision_source_id) if revision_feedback && revision_source_id
     if revision_feedback && !prior_lyrics
@@ -222,10 +224,7 @@ Agent::ToolRegistry.register(
     }
     begin
       arrangement = SunoArrangement.options(args, instrumental: instrumental)
-      if arrangement['midi_mix'] && arrangement['midi']
-        next 'Для привязки фраз к тактам нужен готовый текст.' if args['midi_cues'].present? && !brief[:lyrics]
-        SunoMidiMix.cues(arrangement['midi'], brief[:lyrics]) if brief[:lyrics]
-      elsif arrangement['midi'] && !SunoMidi::MODELS.include?(model)
+      if arrangement['midi'] && !SunoMidi::MODELS.include?(model)
         # Match the provider's automatic MIDI fallback and persist what will run.
         brief[:model] = SunoClient.match_model('V6_WILD')
         next 'MIDI поддерживают только V6_1, V6_1_WILD и V6_WILD.' unless brief[:model]
@@ -234,9 +233,13 @@ Agent::ToolRegistry.register(
     rescue ArgumentError => error
       next error.message
     end
-    brief[:vocal_timing] = timing if timing && brief[:midi_mix]
+    if brief[:midi_mix]
+      brief[:vocal_timing] = timing
+      brief[:score_bars] = args['score_bars'] if args['score_bars'].is_a?(Integer) && args['score_bars'].between?(1, 256)
+    end
     brief[:explicit_style] = true if literal
     brief[:short_form] = true if args['short_form'] == true && !instrumental && !brief[:lyrics]
+    brief[:performance_only] = true if prior_lyrics && args['performance_only'] == true
     brief[:revision_language_change] = true if prior_lyrics && args['revision_language_change'] == true
     brief[:max_mode] = true if max_mode
     if ctx[:verified_sources]
@@ -269,7 +272,7 @@ Agent::ToolRegistry.register(
     label = title ? "Песня «#{title}»" : 'Песня'
     suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
     if brief[:midi_mix]
-      suffix += ' Сведу вокал с простым аккомпанементом по заданному ритму. Фразы могут немного сместиться.'
+      suffix += ' Сохраню аранжировку Suno и подстрою ритм по партитуре. Возможны отклонения.'
     elsif brief[:midi] && !instrumental
       suffix += ' Suno при работе с MIDI может изменить слова и ритм.'
     end

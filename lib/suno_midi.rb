@@ -17,16 +17,21 @@ class SunoMidi
   end
 
   # Use the same parsed events for the local audio render and the MIDI file.
-  def self.performance(score)
-    new(score, mix: true).performance
+  def self.performance(score, brief = nil)
+    new(score, mix: true).performance(brief)
   end
 
-  def performance
+  def performance(brief = nil)
+    @meters = []
+    @tempos = []
+    @lengths = []
+    @rest_lengths = []
     @notes = []
     @starts = []
     @seconds = 0.0
     render
-    raise ArgumentError, 'Длина MIDI для сведения — от 6 до 480 секунд.' unless @seconds.between?(6, 480.001)
+    raise ArgumentError, 'Длина MIDI для сведения — от 6 до 480 секунд.' unless @seconds.between?(5.999, 480.001)
+    check_requirements(brief) if brief
 
     { notes: @notes, bars: @starts, duration: @seconds }
   end
@@ -55,6 +60,47 @@ class SunoMidi
 
   private
 
+  # Check the effective changes, not repeated @tempo markers. Keep note
+  # fractions out of the list of meters unless the brief asks for meters.
+  def check_requirements(brief)
+    kind = brief['vocal_timing']
+    text = brief['music_requirements'].to_s
+    count = brief['score_bars']
+    raise ArgumentError, 'Wrong bar count' if count && @bars.size != count
+
+    # A dotted quarter and a 3/8 meter share the same notation. Prefer
+    # explicit note labels and check unambiguous fractions across all modes.
+    meters = []
+    durations = []
+    rests = []
+    text.scan(%r{\b(?:[1-9]|1[0-6])/(?:1|2|4|8|16|32)\b}) do |fraction|
+      match = Regexp.last_match
+      before = match.pre_match
+      after = match.post_match
+      if before.match?(/(?:\brest|пауза)[\s:(=]*\z/i) || after.match?(/\A[\s)]*(?:rest\b|пауз)/i)
+        rests << Rational(fraction)
+      elsif fraction.start_with?('1/') ||
+            (fraction.start_with?('3/') && ((kind == 'note_lengths' && !@meters.include?(fraction)) ||
+             before.match?(/(?:dotted\s+\w+|note(?: value)?|длительность|нота|с точкой)[\s:(=]*\z/i) ||
+             after.match?(/\A[\s)]*(?:dotted|note\b|с точкой)/i)))
+        durations << Rational(fraction)
+      else
+        meters << fraction
+      end
+    end
+    tempos = text.scan(/\b(\d{2,3}(?:\.\d+)?)\s*bpm\b/i).flatten.map(&:to_f).uniq
+    slow = text.match?(/\b(?:ritenuto|ritardando|ритенуто|ритардандо)\b/i)
+    raise ArgumentError, 'Missing meter change' if kind == 'meter_change' && @meters.size < 2
+    raise ArgumentError, 'Missing requested meter' unless (meters - @meters).empty?
+    raise ArgumentError, 'Missing tempo change' if kind == 'tempo_change' && @tempos.size < 2
+    raise ArgumentError, 'Missing requested tempo' unless (tempos - @tempos).empty?
+    raise ArgumentError, 'Missing slowdown' if slow && !@tempos.each_cons(2).any? { |a, b| b < a }
+    raise ArgumentError, 'Missing rest values' unless (rests - @rest_lengths).empty?
+    if (kind == 'note_lengths' && @lengths.empty? && rests.empty?) || !(durations - @lengths).empty?
+      raise ArgumentError, 'Missing note values'
+    end
+  end
+
   def event(tick, *bytes)
     # A time signature starts every bar, so no delta exceeds 16 half notes.
     delta = tick - @last
@@ -67,6 +113,7 @@ class SunoMidi
     unless bpm.is_a?(Numeric) && bpm.between?(20, 400)
       raise ArgumentError, 'MIDI: темп в четвертях в минуту должен быть от 20 до 400.'
     end
+    @tempo = bpm.to_f
     micros = (60_000_000.0 / bpm).round
     @tick_seconds = micros / 1_000_000.0 / PPQ
     event(@tick, 255, 81, 3, micros >> 16, (micros >> 8) & 255, micros & 255)
@@ -98,6 +145,11 @@ class SunoMidi
     match = %r{\A([1-9]\d?)/(2|4|8|16)\s+([1-9]\d?(?:\+[1-9]\d?)*)\s+([^\s|]+)(?:\s*\|\s*(.+))?\z}.match(bar)
     raise ArgumentError, FORMAT unless match
     count, unit = match[1].to_i, match[2].to_i
+    if @notes
+      meter = "#{count}/#{unit}"
+      @meters << meter if @meters.last != meter
+      @tempos << @tempo if @tempos.last != @tempo
+    end
     groups = match[3].split('+').map(&:to_i)
     chord = match[4] == '-' ? [] : match[4].split(',', -1).map { |token| note(token) }
     melody = match[5].to_s.split
@@ -120,6 +172,10 @@ class SunoMidi
     melody.each do |token|
       name, value = token.split(':', 2)
       finish = offset + duration(value, step)
+      if @notes && value
+        lengths = name == '-' ? @rest_lengths : @lengths
+        lengths << Rational(finish - offset, 4 * PPQ)
+      end
       if name == '-'
         rests << (offset...finish)
       else

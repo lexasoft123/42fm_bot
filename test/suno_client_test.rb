@@ -110,6 +110,30 @@ class SunoClientTest < Minitest::Test
     assert_equal 150, SunoMidi.performance(long)[:duration]
   end
 
+  def test_score_requires_effective_meter_tempo_and_explicit_duration_changes
+    score = { 'midi_bpm' => 120, 'midi_bars' => ['@120 4/4 4 C3'] * 4 }
+    %w[meter_change tempo_change note_lengths].each do |kind|
+      assert_raises(ArgumentError) { SunoMidi.performance(score, 'vocal_timing' => kind) }
+    end
+    brief = { 'vocal_timing' => 'meter_change', 'music_requirements' => '4/4 120 BPM then 3/4 at 80 BPM', 'score_bars' => 4 }
+    score['midi_bars'] = ['4/4 4 C3'] * 4
+    score['midi_bars'][-1] = '@80 2/4 2 C3'
+    assert_raises(ArgumentError) { SunoMidi.performance(score, brief) }
+    score['midi_bars'][-1] = '@80 3/4 3 C3 | E4:1/4 G4:1/2'
+    assert_in_delta 8.25, SunoMidi.performance(score, brief)[:duration], 0.001
+    assert_raises(ArgumentError) { SunoMidi.performance(score, brief.merge('score_bars' => 3)) }
+    assert_raises(ArgumentError) { SunoMidi.performance(score, 'vocal_timing' => 'note_lengths', 'music_requirements' => '1/8') }
+    assert_raises(ArgumentError) { SunoMidi.performance(score, brief.merge('music_requirements' => '4/4 to 3/4 with 1/8 and 1/16')) }
+    score['midi_bars'][-1] = '@180 4/4 4 C3 | E4:3/8 G4:1/8 A4:1/2'
+    assert_raises(ArgumentError) { SunoMidi.performance(score, 'music_requirements' => 'ritenuto') }
+    assert SunoMidi.performance(score, 'vocal_timing' => 'tempo_change', 'music_requirements' => '4/4, dotted quarter (3/8)')
+    rests = { 'vocal_timing' => 'note_lengths', 'music_requirements' => '4/4, 3/8 dotted quarter, 1/8 rest, 1/2 note' }
+    assert_raises(ArgumentError) { SunoMidi.performance(score, rests) }
+    score['midi_bars'][-1] = '4/4 4 C3 | E4:3/8 -:1/8 A4:1/2'
+    assert SunoMidi.performance(score, rests)
+    assert_in_delta 6, SunoMidi.performance('midi_bpm' => 180, 'midi_bars' => ['3/4 3 E3'] * 6)[:duration], 0.001
+  end
+
   def test_midi_mix_audio_upload_and_cover_preserve_lyrics_and_voice
     captured = []
     client = SunoClient.new
