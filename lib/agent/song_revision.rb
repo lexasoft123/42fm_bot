@@ -31,6 +31,11 @@ module Agent
         return unless target
       end
 
+      song = source_for(ctx, rows, target)
+      { request: request, lyrics: song['lyrics'], offer_id: offer_id, source: song } if song
+    end
+
+    def source_for(ctx, rows, target)
       songs = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_generate', status: 'done')
       source = songs.find_by(external_id: target.bg_task_external_id) if target.bg_task_external_id.present?
       if !source && target.reply_to_message_id
@@ -43,9 +48,20 @@ module Agent
           source = candidates.first if candidates.one?
         end
       end
-      return unless source && (!scoped || source.params_hash['forum_thread_id'] == ctx[:forum_thread_id])
-      lyrics = source.params_hash['lyrics'].presence
-      { request: request, lyrics: lyrics, offer_id: offer_id } if lyrics
+      return unless source
+
+      song = source.params_hash
+      return if song['lyrics'].blank?
+      return if (ctx[:forum_chat] || ctx[:forum_thread_id]) && song['forum_thread_id'] != ctx[:forum_thread_id]
+
+      # A lyric or job receipt identifies a song, but never selects one of its takes.
+      index = song['delivery_receipt']&.index { |item| item['message_id'] == target.message_id }
+      audio_id = song.dig('delivery_result', index, 'audio_id') if index
+      result = song.slice('lyrics', 'title', 'artist', 'genre', 'tags', 'model', 'submit_model', 'controls')
+      if audio_id.present? && source.external_id.present? && !song['midi_mix']
+        result['cover_source'] = { 'task_id' => source.external_id, 'audio_id' => audio_id }
+      end
+      result
     end
   end
 end

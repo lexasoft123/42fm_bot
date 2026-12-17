@@ -258,6 +258,36 @@ class SunoHandlerChainTest < BotTest
     refute BackgroundTask.find(task.id).params_hash['song_prepared']
   end
 
+  def test_voice_revision_covers_one_provider_take_and_never_rebills_a_source_rejection
+    params = { title: 'Night train', prior_lyrics: FULL_SONG, performance_only: true, model: 'V6_1',
+      controls: { vocal_gender: 'm', variety: 0 }, source_style: 'organ, snare',
+      cover_source: { task_id: 'prior', audio_id: 'second' }, forum_thread_id: 7, prompt_context: '[]' }
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, params: params.to_json)
+    calls = []
+    client = Object.new
+    client.define_singleton_method(:cover_audio) { |**kwargs| calls << kwargs; 'cover-task' }
+    client.define_singleton_method(:poll_once) { |_| { generation_failed: true, error: 'expired' } }
+    composer = lambda do |prompt, **|
+      assert_includes prompt, '"source_style":"organ, snare"'
+      "<lyrics>#{FULL_SONG}</lyrics><tags>organ, snare, deep clean male bass-baritone</tags>"
+    end
+    SunoClient.stub(:new, client) do
+      @handler.stub(:song_composer_response, composer) do
+        assert_equal :pending, @handler.call(task, DeliveryApi.new)
+        assert_equal :failed, @handler.call(task.reload, DeliveryApi.new)
+      end
+    end
+    assert_equal 1, calls.size
+    assert_equal ['prior', 'second', 'Night train', FULL_SONG, 'm', 'V6_1', true],
+      calls.first.values_at(:task_id, :audio_id, :title, :prompt, :vocal_gender, :model, :custom_mode)
+    refute calls.first.key?(:upload_url)
+    assert_includes calls.first[:style], 'deep clean male bass-baritone'
+    assert_equal 0, calls.first.dig(:guide_controls, 'variety')
+    assert_equal ['failure_notice'], BackgroundTask.where(parent_task_id: task.id).pluck(:task_type)
+    assert_equal 'cover-task', task.reload.external_id
+    assert_equal 'failed', task.status
+  end
+
   def test_score_cover_sends_original_bytes_and_never_resends_from_receipt
     params = { title: 'Тест', lyrics: 'Волна', tags: 'pop', model: 'V6_1', score_cover: true, controls: { vocal_gender: 'm' },
                midi: { midi_bpm: 120, midi_bars: ['4/4 4 C3'] * 4 }, forum_thread_id: 75 }

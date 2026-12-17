@@ -10,9 +10,16 @@ module SunoArrangement
   DIMENSIONS = [
     /\d\s*bpm\b|\b(?:bpm|tempo|quarter notes? per minute|allegro|adagio|fast|slow|midtempo|largo|presto)\b|темп|уд\/мин/i,
     %r{\b\d{1,2}\s*/\s*(?:2|4|8|16)\b|time signature|waltz|размер}i,
-    /\b(?:key|chords?|harmony|progression|major|minor|dorian|phrygian|mixolydian|lydian|ionian|aeolian|locrian|[a-g][#♯b♭]?(?:m|maj|min|dim|aug|sus)?\d*)\b|дорий|тональност|мажор|минор/i,
-    /\b(?:male|female|vocals?|voice|duet|choir|baritone|bass voice|tenor|alto|contralto|soprano|instrumental)\b|вокал|голос|баритон|тенор|сопрано/i
+    /\b(?:key|chords?|harmony|progression|major|minor|dorian|phrygian|mixolydian|lydian|ionian|aeolian|locrian|[a-g][#♯b♭]?(?:m|maj|min|dim|aug|sus)?\d*)\b|дорий|тональност|мажор|минор/i
   ].freeze
+  MALE_RANGES = [/\bbaritone\b(?![ -](?:sax|guitar))|баритон(?![ -]сакс)/i,
+                 /\btenor\b(?![ -]sax)|тенор(?![ -]сакс)/i, /\bbass (?:voice|vocals?)\b/i].freeze
+  FEMALE_RANGES = [/\b(?:contralto|alto)\b(?![ -]sax)|контральто/i,
+                   /\bsoprano\b(?![ -]sax)|сопрано/i].freeze
+  MALE = Regexp.union(/\bmale\b|мужск/i, *MALE_RANGES)
+  FEMALE = Regexp.union(/\bfemale\b|женск/i, *FEMALE_RANGES)
+  ENSEMBLE = /\b(?:duets?|choir|choral)\b|дуэт|\bхор\b/i
+  VOCALS = Regexp.union(MALE, FEMALE, ENSEMBLE, /\b(?:vocals?|voices?|singers?|instrumental)\b|вокал|голос/i)
   WEIGHTS = %w[style_weight weirdness_constraint].freeze
   CONTROLS = (WEIGHTS + %w[variety vocal_gender]).freeze
   PRESET = { 'style_weight' => 0.85, 'weirdness_constraint' => 0.25, 'variety' => 0 }.freeze
@@ -166,7 +173,17 @@ module SunoArrangement
     raise 'Musical requirements exceed Suno style length limit' if prefix.length > limit
 
     locked = DIMENSIONS.select { |pattern| prefix.match?(pattern) }
-    locked << DIMENSIONS.last if gender
+    # A gender constraint still allows compatible register, delivery and mix details.
+    if instrumental || (!gender && prefix.match?(ENSEMBLE))
+      locked << VOCALS
+    elsif gender || prefix.match?(VOCALS)
+      locked << ENSEMBLE << /\binstrumental\b/i
+      locked << MALE if gender == 'f' || (!gender && prefix.match?(FEMALE))
+      locked << FEMALE if gender == 'm' || (!gender && prefix.match?(MALE))
+      ranges = MALE_RANGES + FEMALE_RANGES
+      requested = ranges.select { |range| prefix.match?(range) }
+      locked.concat(ranges - requested) if requested.any?
+    end
     seen = prefix.downcase.split(/,\s*/).map(&:strip)
     parts = prefix.empty? ? [] : [prefix]
     tags.split(/,(?![^()]*\))/).each do |raw|

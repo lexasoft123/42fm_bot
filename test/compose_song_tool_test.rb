@@ -67,6 +67,34 @@ class ComposeSongToolTest < BotTest
     assert_equal 'Песня от 42FM', last_song_params['title']
   end
 
+  def test_record_a_named_draft_recovers_only_the_requested_title_for_its_words
+    rows = [
+      { id: 1, role: 'user', who: { uid: @user.uid }, msg: 'Изучи группу и напиши в их стиле песню «Смена караула»' },
+      { id: 2, role: 'bot', reply_to: 1, msg: "Вот текст.\n\n**Смена караула**\n\n[Куплет 1]\nВечер тих.\nГород спит." }
+    ]
+    ctx = { user_initiated: true, reply_to_message_id: 2, request_text: 'Ну так запиши её', image_prompt_context: rows.to_json }
+    args = { 'theme' => 'Песня «Смена караула»', 'lyrics' => "[Verse 1]\nВечер тих.\nГород спит." }
+    receipt = call_tool(args, context: ctx)
+    assert_equal 'Смена караула', last_song_params['title']
+    assert_includes receipt.user_text, '«Смена караула»'
+
+    call_tool(args.merge('title' => 'Ночной дозор'), context: ctx)
+    assert_equal 'Ночной дозор', last_song_params['title']
+    call_tool(args.merge('lyrics' => 'Другая песня'), context: ctx)
+    assert_nil last_song_params['title']
+    call_tool(args, context: ctx.merge(original_request_text: 'Запиши, придумай новое название'))
+    assert_nil last_song_params['title']
+    rows << { id: 3, role: 'user', who: { uid: @user.uid }, msg: 'Перепиши текст' }
+    rows << rows[1].merge(id: 4, reply_to: 3, msg: rows[1][:msg].sub('Вечер тих.', 'Поезд стих.'))
+    call_tool({ 'lyrics' => "Поезд стих.\nГород спит." },
+              context: ctx.merge(reply_to_message_id: nil, image_prompt_context: rows.to_json))
+    assert_equal 'Смена караула', last_song_params['title']
+
+    rows.first[:who][:uid] += 1
+    call_tool(args, context: ctx.merge(image_prompt_context: rows.to_json))
+    assert_nil last_song_params['title']
+  end
+
   def test_precise_music_selects_regular_61_and_keeps_user_controls
     receipt = call_tool('music_requirements' => 'D Dorian, 5/4, male baritone', 'vocal_gender' => 'm')
     job = BackgroundTask.find(receipt.task_id).params_hash
@@ -568,6 +596,45 @@ class ComposeSongToolTest < BotTest
     assert_equal ['source'], JSON.parse(params['prompt_context']).map { |row| row['msg'] }
   end
 
+  def test_voice_revision_uses_only_the_selected_take_and_preserves_its_music
+    song = { title: 'На мосту', lyrics: "[Verse]\nНа мосту", artist: 'Референс', genre: 'арт-рок',
+      tags: 'art rock, clipped drums, stylophone', submit_model: 'V6_1', max_mode: true,
+      controls: { style_weight: 0.9, weirdness_constraint: 0.2, variety: 0, vocal_gender: 'f' },
+      delivery_receipt: [{ message_id: 31 }, { message_id: 32 }],
+      delivery_result: [{ audio_id: 'first' }, { audio_id: 'second' }] }
+    source = BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_generate', status: 'done',
+      external_id: 'song', params: song.to_json)
+    [31, 32, 33].each do |id|
+      Message.create!(chat_id: CHAT, role: 'bot', body: 'song', message_id: id, bg_task_external_id: 'song')
+    end
+    ctx = { reply_to_message_id: 32, request_text: 'Сохрани музыку и текст, нужен глубокий мужской голос' }
+    args = { 'performance_only' => true, 'vocal_timing' => 'fixed_backing', 'weirdness_constraint' => 0 }
+    result = call_tool(args.merge('revision_source_message_id' => 31), context: ctx)
+    assert_equal 'queued', result.action_status
+    saved = last_song_params
+    assert_equal({ 'task_id' => 'song', 'audio_id' => 'second' }, saved['cover_source'])
+    assert_equal ['На мосту', 'Референс', 'арт-рок', 'V6_1', song[:tags], song[:lyrics], true],
+      saved.values_at('title', 'artist', 'genre', 'model', 'source_style', 'prior_lyrics', 'performance_only')
+    assert_equal [0.9, 0, 0, 'm'], saved['controls'].values_at('style_weight', 'weirdness_constraint', 'variety', 'vocal_gender')
+    refute saved['max_mode']
+    refute saved['score_cover']
+    refute saved['midi']
+    refute saved['lyrics']
+
+    call_tool(args.merge('vocal_timing' => 'standard'), context: ctx.merge(request_text: 'Измени аранжировку'))
+    refute last_song_params['cover_source']
+    assert_equal 'На мосту', last_song_params['title']
+    call_tool(args.merge('performance_only' => false), context: ctx.merge(
+      request_text: 'Сохрани музыку, измени первую строку и придумай новое название'))
+    assert_equal 'second', last_song_params.dig('cover_source', 'audio_id')
+    refute last_song_params['performance_only']
+    assert_nil last_song_params['title']
+    assert_equal 'failed', call_tool(args, context: ctx.merge(reply_to_message_id: 33)).action_status
+    source.update!(params: song.merge(midi_mix: true).to_json)
+    assert_equal 'failed', call_tool(args, context: ctx).action_status
+    assert_equal 4, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
+  end
+
   def test_revision_loads_the_replied_song_lyrics_in_the_same_topic
     source = BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_generate', status: 'done',
       external_id: 'prior-song', params: { lyrics: '[Verse] Original', forum_thread_id: 41 }.to_json)
@@ -608,9 +675,9 @@ class ComposeSongToolTest < BotTest
       Message.create!(chat_id: CHAT, role: 'bot', body: 'audio', message_id: index + 10,
         bg_task_external_id: task.external_id, message_thread_id: topic)
     end
-    assert_equal 'Lyrics 0', SunoSongBrief.source_lyrics(ctx, 10)
-    assert_nil SunoSongBrief.source_lyrics(ctx, 11)
-    assert_equal 'Lyrics 1', SunoSongBrief.source_lyrics(ctx.merge(forum_chat: false), 11)
+    assert_equal 'Lyrics 0', SunoSongBrief.source_song(ctx, 10)['lyrics']
+    assert_nil SunoSongBrief.source_song(ctx, 11)
+    assert_equal 'Lyrics 1', SunoSongBrief.source_song(ctx.merge(forum_chat: false), 11)['lyrics']
     rows = [{ id: 10, msg: 'general' }, { id: 11, thread: 41, msg: 'other' }]
     assert_equal [10], JSON.parse(SunoSongBrief.context_snapshot(ctx.merge(image_prompt_context: rows.to_json))).map { |r| r['id'] }
   end

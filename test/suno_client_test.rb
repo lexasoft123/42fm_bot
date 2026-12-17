@@ -282,6 +282,42 @@ class SunoClientTest < Minitest::Test
     assert_equal req[:body]['prompt'], req[:body]['lyrics']
   end
 
+  def test_cover_audio_uses_selected_take_and_preserves_controls
+    captured = []
+    controls = { 'style_weight' => 0.85, 'weirdness_constraint' => 0.25, 'variety' => 0 }
+    config = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__))['suno']
+    with_suno_settings(config) do
+      with_stubbed_post(captured: captured) do
+        SunoClient.new.cover_audio(task_id: 'song', audio_id: 'take-2', model: 'V6_1', custom_mode: true,
+                                   style: 'art rock', title: 'Шутки', prompt: 'Какие уж тут шутки',
+                                   vocal_gender: 'm', negative_tags: 'whispers', guide_controls: controls)
+      end
+    end
+    assert_equal 1, captured.size
+    assert_match %r{/api/v1/generate/upload-cover\z}, captured.first[:url]
+    body = captured.first[:body]
+    refute body.key?('uploadUrl')
+    refute body.key?('maxMode')
+    assert_equal ['song', 'take-2', 'V6_1', true, 'Какие уж тут шутки', 'm', 'whispers'],
+                 body.values_at('taskId', 'audioId', 'model', 'customMode', 'lyrics', 'vocalGender', 'negativeTags')
+    assert_equal [1.0, 0.85, 0.25, 0], body.values_at('audioWeight', 'styleWeight', 'weirdnessConstraint', 'variety')
+  end
+
+  def test_cover_audio_rejects_missing_or_ambiguous_source_before_post
+    captured = []
+    source = { task_id: 'song', audio_id: 'take-2' }
+    with_stubbed_post(captured: captured) do
+      [{}, { upload_url: ' ' }, { task_id: 'song' }, { audio_id: 'take-2' }, source.merge(audio_id: ' '),
+       source.merge(upload_url: 'https://example.com/in.mp3'), source.merge(custom_mode: false),
+       source.merge(guide_controls: { 'audio_weight' => 2 })].each do |args|
+        assert_raises(SunoClient::UnsupportedOptions) do
+          SunoClient.new.cover_audio(style: 'rock', title: 'Moon', prompt: 'Луна', custom_mode: true, **args)
+        end
+      end
+    end
+    assert_empty captured
+  end
+
   # Auto mode (topic path): user gave a theme but no actual lyrics → Suno
   # auto-generates fresh lyrics from the topic. The bug this guards: agent
   # used to pass style descriptions in `prompt` with hardcoded customMode=true,

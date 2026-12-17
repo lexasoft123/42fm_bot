@@ -252,28 +252,28 @@ class SunoClient
     post_for_task_id('/api/v1/generate/add-vocals', **body)
   end
 
-  # Submit upload-cover request: musical reinterpretation of a user-provided
-  # audio URL in a new style. Returns 2 clips on success.
-  #
-  # Two modes (per docs.sunoapi.org/suno-api/upload-and-cover-audio):
-  # - custom_mode: true  → `prompt` is sung verbatim as lyrics (≤5000 chars on V5_5/V6).
-  # - custom_mode: false → `prompt` is a "core idea"; Suno auto-generates fresh
-  #   lyrics from it (≤500 chars). Suno does NOT preserve the source mp3's
-  #   original lyrics in either mode — that is not a feature of this endpoint.
-  #
-  # `instrumental: true` skips vocals entirely; `prompt` then describes mood/
-  # instrumentation only (no vocals to sing).
-  def cover_audio(upload_url:, style:, title:, prompt:, custom_mode:,
+  # Cover a URL or one specific generated take. Custom covers send explicit lyrics.
+  def cover_audio(style:, title:, prompt:, custom_mode:, upload_url: nil, task_id: nil, audio_id: nil,
                   negative_tags: '', vocal_gender: nil, instrumental: false, model: nil, max_mode: false,
                   guide_controls: nil)
-    body = { uploadUrl: upload_url, customMode: custom_mode, instrumental: instrumental,
-             style: style, title: title, prompt: prompt,
+    body = { customMode: custom_mode, instrumental: instrumental, style: style, title: title, prompt: prompt,
              **generation_options(model, max_mode), callBackUrl: 'https://example.com/noop' }
+    if upload_url.is_a?(String) && !upload_url.strip.empty? && task_id.nil? && audio_id.nil?
+      body[:uploadUrl] = upload_url
+    elsif upload_url.nil? && custom_mode && [task_id, audio_id].all? { |id| id.is_a?(String) && !id.strip.empty? }
+      body[:taskId] = task_id
+      body[:audioId] = audio_id
+    else
+      raise UnsupportedOptions, 'Cover needs an upload URL or a task and audio ID in custom mode'
+    end
     body[:lyrics] = prompt if custom_mode && !instrumental && !prompt.to_s.empty?
     body[:negativeTags] = negative_tags unless negative_tags.to_s.empty?
     body[:vocalGender]  = vocal_gender  if vocal_gender && !instrumental
     if guide_controls
-      body[:audioWeight] = 1.0
+      weight = guide_controls.fetch('audio_weight', 1.0)
+      raise UnsupportedOptions, 'Invalid cover audio weight' unless weight.is_a?(Numeric) && weight.between?(0, 1)
+      body[:audioWeight] = weight
+      body[:variety] = guide_controls['variety'] if guide_controls['variety']
       body[:styleWeight] = guide_controls.fetch('style_weight', 0.15)
       body[:weirdnessConstraint] = guide_controls.fetch('weirdness_constraint', 0.10)
     end

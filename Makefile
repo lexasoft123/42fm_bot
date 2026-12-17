@@ -28,6 +28,7 @@ TEST_FILES := \
 	test/agent_event_test.rb \
 	test/cron_scheduler_test.rb \
 	test/suno_handler_chain_test.rb \
+	test/suno_arrangement_test.rb \
 	test/suno_client_test.rb \
 	test/attached_audio_test.rb \
 	test/telegram_file_test.rb \

@@ -1,6 +1,8 @@
 require 'json'
 require 'digest'
 require_relative 'task_status'
+require_relative '_suno_title'
+require_relative '../song_revision'
 require_relative '_suno_language_rule'
 require_relative '../../pending_audio_request'
 
@@ -84,35 +86,21 @@ module SunoSongBrief
     '[]'
   end
 
-  def source_lyrics(ctx, message_id)
-    scope = Message.where(chat_id: ctx[:chat_id], role: 'bot')
-    scoped_topic = ctx[:forum_chat] || !ctx[:forum_thread_id].nil?
-    scope = scope.where(message_thread_id: ctx[:forum_thread_id]) if scoped_topic
-    source = scope.find_by(message_id: message_id)
-    return unless source
-
-    external_id = source.bg_task_external_id.presence
-    external_id ||= scope.find_by(message_id: source.reply_to_message_id)&.bg_task_external_id if source.reply_to_message_id
-    return unless external_id
-
-    task = BackgroundTask.find_by(chat_id: ctx[:chat_id], external_id: external_id,
-                                  task_type: 'suno_generate', status: 'done')
-    return unless task
-
-    params = task.params_hash
-    return if scoped_topic && params['forum_thread_id'] != ctx[:forum_thread_id]
-
-    params['lyrics'].presence
+  def source_song(ctx, message_id)
+    rows = Message.where(chat_id: ctx[:chat_id])
+    rows = rows.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_chat] || ctx[:forum_thread_id]
+    target = rows.find_by(message_id: message_id, role: 'bot')
+    Agent::SongRevision.source_for(ctx, rows, target) if target
   end
 end
 
 Agent::ToolRegistry.register(
   name: 'compose_song', effect: :paid,
   evidence_arguments: %w[theme lyrics chorus music_requirements revision_feedback title artist genre instrumental negative_tags midi_bars midi_bpm vocal_timing score_bars vocal_gender],
-  description: 'Генерирует новый трек через Suno AI. Просьба спеть готовые слова под заданный аккомпанемент без исходного аудио — это compose_song с lyrics. Для вокала поверх существующей записи используй add_vocals. Заполни тему и передай точные музыкальные требования отдельным полем. Для точных требований автоматически выбирается V6_1. Не обещай точное воспроизведение партитуры. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. Для исполнения приёмов из текста перечисли в music_requirements также конкретные размеры, длительности и смены темпа. Если меняется только исполнение или произношение, обязательно передай performance_only=true. При правке песни передай revision_source_message_id и revision_feedback, не копируй старый текст в lyrics. Не сочиняй lyrics или chorus за композитора. Когда просят применить приёмы из исходной песни, извлеки их из текста и передай в music_requirements. Если надо исполнить смены размера, заданные длительности, динамику или смены темпа (включая ritenuto), задай соответствующий vocal_timing. Партитуру построит композитор по готовому тексту. Это относится и к правке песни. Не жди упоминания MIDI и не проси расписать такты. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
+  description: 'Генерирует новый трек через Suno AI. Просьба спеть готовые слова под заданный аккомпанемент без исходного аудио — это compose_song с lyrics. Для вокала поверх существующей записи используй add_vocals. Заполни тему и передай точные музыкальные требования отдельным полем. Для точных требований автоматически выбирается V6_1. Не обещай точное воспроизведение партитуры. Композитор напишет текст. Для песни по результатам поиска передай в theme конкретные проверенные факты и события для куплетов. Если пользователь дал только припев, передай его через chorus; если дал полный текст для дословного исполнения, передай lyrics. Для исполнения приёмов из текста перечисли в music_requirements также конкретные размеры, длительности и смены темпа. Если меняется только исполнение или произношение, обязательно передай performance_only=true. При замене голоса в готовой песне бота оставь музыку выбранного дубля через vocal_timing=fixed_backing, даже когда просят просто другой голос. Опиши желаемый тембр и манеру в music_requirements. При правке песни передай revision_source_message_id и revision_feedback, не копируй старый текст в lyrics. Не сочиняй lyrics или chorus за композитора. Когда просят применить приёмы из исходной песни, извлеки их из текста и передай в music_requirements. Если надо исполнить смены размера, заданные длительности, динамику или смены темпа (включая ritenuto), задай соответствующий vocal_timing. Партитуру построит композитор по готовому тексту. Это относится и к правке песни. Не жди упоминания MIDI и не проси расписать такты. Для музыки без вокала установи instrumental=true. Если пользователь просит обложку, установи with_cover_art=true. ' + SUNO_LANGUAGE_RULE_RU,
   parameters: {
     'vocal_timing' => { type: 'string', enum: %w[standard meter_change tempo_change note_lengths dynamics phrase_sync fixed_backing],
-      description: 'Какое требование к ритму нужно исполнить? standard по умолчанию, в том числе для одного размера с любым BPM, стиля, аккордов, инструментала, упоминания ритма только как темы, запрета MIDI, чистого референса или variety. Для вокальной песни выбери meter_change при смене размера, tempo_change при смене темпа или ritenuto, note_lengths для точных длительностей и пауз, dynamics для исполнительских указаний громкости (pp, ff, crescendo, diminuendo), phrase_sync для привязки слов к тактам, fixed_backing для просьбы сохранить фонограмму как можно ближе к образцу. При правке учитывай приёмы из текста, если просят их исполнить. Выбери одно главное, перечисли все в music_requirements. Композитор построит партию сам.' },
+      description: 'Какое требование к ритму нужно исполнить? standard по умолчанию, в том числе для одного размера с любым BPM, стиля, аккордов, инструментала, упоминания ритма только как темы, запрета MIDI, чистого референса или variety. Для вокальной песни выбери meter_change при смене размера, tempo_change при смене темпа или ritenuto, note_lengths для точных длительностей и пауз, dynamics для исполнительских указаний громкости (pp, ff, crescendo, diminuendo), phrase_sync для привязки слов к тактам, fixed_backing для смены только вокала в готовой песне бота или просьбы сохранить фонограмму как можно ближе к образцу. Для смены жанра или аранжировки с теми же словами выбирай standard. Совпадение слов не требует fixed_backing. При правке учитывай приёмы из текста, если просят их исполнить. Выбери одно главное, перечисли все в music_requirements. Композитор построит партию сам.' },
     'theme'  => { type: 'string', description: 'Тема/идея песни, о чём она и какой сюжет просит пользователь.' },
     'lyrics' => { type: 'string', optional: true, description: 'Оставляй пустым по умолчанию. Только полный дословный текст пользователя для исполнения без изменений. Не добавляй повторы и разметку. Отдельный припев передавай через chorus.' },
     'chorus' => { type: 'string', optional: true, description: 'Дословный припев или строка, которую пользователь просит включить в припев. Сохрани язык, порядок слов и пунктуацию.' },
@@ -131,9 +119,9 @@ Agent::ToolRegistry.register(
     'revision_feedback' => { type: 'string', optional: true, description: 'Что пользователь хочет поправить в прежнем тексте и какие строки или секции сохранить дословно. Передай просьбу и примеры пользователя. Точно цитируй замечания пользователя, не придумывай собственные варианты ударений. При просьбе применить приёмы исходника прочти его, передай смены метра, длительности и ritenuto в music_requirements и выбери vocal_timing.' },
     'performance_only' => { type: 'boolean', description: 'По умолчанию false. При правке только исполнения, аранжировки, разметки или ударений укажи true. Все слова должны остаться в исходном порядке.' },
     'revision_language_change' => { type: 'boolean', optional: true, description: 'Только при явной просьбе перевести прежний текст, сменить язык или добавить иноязычные слова. Не для ударений или ремарок.' },
-    'revision_source_message_id' => { type: 'integer', optional: true, description: 'ID сообщения с песней или текстом бота, если пользователь просит переработать эту песню. Для прямого ответа используется reply автоматически.' },
+    'revision_source_message_id' => { type: 'integer', optional: true, description: 'ID сообщения с песней или текстом бота, если пользователь просит переработать эту песню. При прямом ответе на песню пропусти это поле и routing.source. Бот сам получит дубль и слова по reply.' },
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
-    'title'  => { type: 'string', optional: true, description: 'Только название, явно заданное пользователем. Передай его дословно. Если название не задано или просят придумать его, пропусти title. Композитор сам назовёт трек. Тема, слова припева и описание стиля сами по себе не задают название.' },
+    'title'  => { type: 'string', optional: true, description: 'Только название, явно заданное пользователем. Сохрани заданное название при переписывании и записи ранее написанного текста. Передай его дословно. Если название не задано или просят придумать его, пропусти title. Композитор сам назовёт трек. Тема, слова припева и описание стиля сами по себе не задают название.' },
     'artist' => { type: 'string', description: 'Укажи референс исполнителя также при подражании одной партии, например гитаре. В music_requirements опиши технику без имени (e.g. "Rammstein", "Цой"). Пустая строка если не указан.' },
     'genre'  => { type: 'string', description: 'Жанр на русском (e.g. "рок", "метал", "рэп")' },
     'model'  => SUNO_MODEL_PARAM.merge(description: 'Только по прямой просьбе. При точных музыкальных требованиях бот сам выберет 6.1, в остальных случаях 6.1 Wild.'),
@@ -149,7 +137,26 @@ Agent::ToolRegistry.register(
     intent = SunoSongBrief.vocal_midi_intent(args, revision, ctx[:original_request_text], request) unless instrumental
     args = args.except('midi_mix', 'score_cover', 'midi_cues')
     timing = args['vocal_timing']
-    if !instrumental && intent != :excluded && (intent != :reference || timing == 'fixed_backing') && args['variety'].nil? &&
+    feedback = args['revision_feedback'].to_s.presence unless revision
+    source_id = args['revision_source_message_id'] || ctx[:reply_to_message_id]
+    keep_take = !instrumental && timing == 'fixed_backing' && intent != :reference && (revision || source_id)
+    source_id = ctx[:reply_to_message_id] if keep_take && ctx[:reply_to_message_id]
+    # A router paraphrase can invent a pronunciation correction.
+    feedback = request if !revision && request.present? && (feedback || args['performance_only'] == true || keep_take)
+    source = revision&.dig(:source)
+    source ||= SunoSongBrief.source_song(ctx, source_id) if feedback && source_id
+    if feedback && !source
+      next Agent::ToolResult.action(status: :failed, action: 'compose_song',
+        user_text: 'Не нашёл исходный текст для правки. Ответь на нужную песню или её текст.')
+    end
+    if keep_take && !source&.dig('cover_source')
+      next Agent::ToolResult.action(status: :failed, action: 'compose_song',
+        user_text: 'Не удалось определить дубль. Ответь на конкретное аудио песни бота, чтобы сохранить музыку.')
+    end
+    if keep_take
+      args = source.fetch('controls', {}).except('vocal_gender').merge(args.compact).except('midi_bars', 'midi_bpm')
+      feedback = request if revision
+    elsif !instrumental && intent != :excluded && (intent != :reference || timing == 'fixed_backing') && args['variety'].nil? &&
        %w[meter_change tempo_change note_lengths dynamics phrase_sync fixed_backing].include?(timing)
       # A sketch from the router cannot size a song whose words are still being composed.
       args = args.except('midi_bars', 'midi_bpm').merge('score_cover' => true)
@@ -160,10 +167,12 @@ Agent::ToolRegistry.register(
       literal = SunoArrangement.explicit_style(args, request, ctx[:original_request_text])
     end
     requirements = literal || SunoArrangement.requirements(args, request, ctx[:original_request_text])
-    gender = SunoVoice.resolve(args, ctx, request: request, instrumental: instrumental)
+    inherited_gender = source.dig('controls', 'vocal_gender') if keep_take
+    gender = SunoVoice.resolve(args, ctx, request: request, instrumental: instrumental, inherited: inherited_gender)
     args = args.merge('music_requirements' => requirements, 'vocal_gender' => gender)
     max_mode = args['max_mode'] == true
     requested = args['model'].to_s.strip.presence
+    requested ||= SunoClient.match_model(source['submit_model'] || source['model']) if keep_take
     if !requested && (requirements.present? || args['midi_bars'] || args['score_cover'] == true)
       requested = SunoClient.match_model('V6_1')
     end
@@ -188,15 +197,7 @@ Agent::ToolRegistry.register(
     if required.length > SunoArrangement::MAX_STYLE_LENGTH || negative_tags.length > 1000
       next 'Сократи требования вместе с пометкой instrumental и исключения до 1000 символов каждое. Сохрани точные значения.'
     end
-    revision_feedback = args['revision_feedback'].to_s.presence unless revision
-    # A router paraphrase can invent a pronunciation correction.
-    revision_feedback = request if !revision && request.present? && (revision_feedback || args['performance_only'] == true)
-    revision_source_id = args['revision_source_message_id'] || ctx[:reply_to_message_id]
-    prior_lyrics = SunoSongBrief.source_lyrics(ctx, revision_source_id) if revision_feedback && revision_source_id
-    if revision_feedback && !prior_lyrics
-      next Agent::ToolResult.action(status: :failed, action: 'compose_song',
-        user_text: 'Не нашёл исходный текст для правки. Ответь на нужную песню или её текст.')
-    end
+    prior_lyrics = source['lyrics'] if feedback
     chorus = args['chorus'].to_s.presence unless instrumental
     # A revision must not lock an agent-authored rewrite into every chorus.
     if prior_lyrics && chorus && ![request, ctx[:original_request_text], prior_lyrics].compact.any? { |text| text.include?(chorus) }
@@ -204,17 +205,20 @@ Agent::ToolRegistry.register(
     end
     title = args['title'].to_s.strip.presence
     title = nil if title == 'Песня от 42FM' && ![request, ctx[:original_request_text]].compact.any? { |text| text.include?(title) }
+    prompt_context = SunoSongBrief.context_snapshot(ctx)
+    title ||= source&.dig('title').presence unless SunoSongBrief.rename?(request)
+    title ||= SunoSongBrief.draft_title(ctx, args, prompt_context) unless revision || feedback || instrumental
     brief = {
       negative_tags: negative_tags,
       title: title,
-      lyrics: revision ? revision.fetch(:lyrics) : (args['lyrics'].to_s.presence unless instrumental || revision_feedback),
+      lyrics: ((revision&.fetch(:lyrics) || args['lyrics'].to_s.presence) unless instrumental || feedback),
       chorus: chorus,
       topic: args['theme'].to_s.strip.presence,
       request: request.presence,
       music_requirements: requirements.presence,
       instrumental: instrumental,
       revision_key: revision_key, prior_lyrics: prior_lyrics,
-      revision_feedback: revision_feedback,
+      revision_feedback: feedback,
       artist: args['artist'].to_s,
       genre: genre,
       with_cover_art: args['with_cover_art'] == true,
@@ -239,7 +243,13 @@ Agent::ToolRegistry.register(
     end
     brief[:explicit_style] = true if literal
     brief[:short_form] = true if args['short_form'] == true && !instrumental && !brief[:lyrics]
-    brief[:performance_only] = true if prior_lyrics && args['performance_only'] == true
+    if keep_take
+      brief[:cover_source] = source.fetch('cover_source')
+      brief[:source_style] = source['tags']
+      brief[:artist] = source['artist'].to_s if brief[:artist].blank?
+      brief[:genre] = source['genre'].presence || genre
+    end
+    brief[:performance_only] = true if prior_lyrics && (revision || args['performance_only'] == true)
     brief[:revision_language_change] = true if prior_lyrics && args['revision_language_change'] == true
     brief[:max_mode] = true if max_mode
     if ctx[:verified_sources]
@@ -265,13 +275,15 @@ Agent::ToolRegistry.register(
     end
     PendingAudioRequest.clear_for(ctx)
     task = BackgroundTask.enqueue_agent_media!(ctx, task_type: 'suno_generate', max_attempts: 60,
-      song_request_key: key, params: brief.merge(prompt_context: SunoSongBrief.context_snapshot(ctx),
+      song_request_key: key, params: brief.merge(prompt_context: prompt_context,
         forum_thread_id: ctx[:forum_thread_id], user_uid: ctx[:user]&.uid))
     next SunoSongBrief.existing_receipt(task) if key && !task.previously_new_record?
 
     label = title ? "Песня «#{title}»" : 'Песня'
     suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
-    if brief[:score_cover]
+    if keep_take
+      suffix += ' Возьму выбранный дубль за основу. Suno может изменить аранжировку.'
+    elsif brief[:score_cover]
       suffix += ' Передам партитуру в Suno как образец и пришлю оба дубля без обработки. Исполнение может отличаться от нот.'
     elsif brief[:midi] && !instrumental
       suffix += ' Suno при работе с MIDI может изменить слова и ритм.'

@@ -12,7 +12,7 @@ require_relative '../lib/agent/tools/_suno_language_rule'
 #    рок/панк/эстрада) → Russian. Anglo/global genres (rock, metal, pop,
 #    surf rock, blues, jazz, hip-hop, country, electronic) → English by
 #    default, even if the user asked in Russian. Section markers
-#    ([Verse], [Chorus]) and parenthetical stage directions are always
+#    ([Verse], [Chorus]) and bracketed stage directions are always
 #    English regardless. User can override explicitly. Catalysing case:
 #    prod task 977 ("Сёрф против Картелей") composed Russian-language
 #    stage directions for a surf-rock instrumental — the genre-language
@@ -35,6 +35,7 @@ class SunoLanguagePolicyTest < BotTest
     /частушк/i,                         # Russian-genre exemplar
     /surf rock|rock, metal, pop/i,     # non-Russian-genre exemplar
     /английск.{0,40}по умолчанию/i,    # English-by-default branch
+    /в квадратных скобках/i,
     /section markers/i,                 # stage-directions sub-rule
     /override/i,                        # user-override escape hatch
   ].freeze
