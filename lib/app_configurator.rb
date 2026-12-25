@@ -4,6 +4,7 @@ require 'active_support'
 require 'active_record'
 require './lib/database_connector'
 require './lib/settings'
+require_relative 'horoscope'
 require 'ostruct'
 
 Dir["./config/initializers/*.rb"].each { |file| require file }
@@ -74,6 +75,8 @@ class AppConfigurator
   def setup_proxy
     return unless Settings.proxy['enabled']
     require 'socksify'
+    # Newsler times out via the production SOCKS relay. Keep other hosts proxied.
+    TCPSocket.socks_ignores << Horoscope::HOST unless TCPSocket.socks_ignores.include?(Horoscope::HOST)
     proxy = Settings.proxy
     TCPSocket.socks_server   = proxy['host']
     TCPSocket.socks_port     = proxy['port']

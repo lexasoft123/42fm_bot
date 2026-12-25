@@ -15,10 +15,13 @@ class ProxyBootTest < Minitest::Test
       class ProbeDeadlineExceeded < StandardError; end
 
       server = TCPServer.new('127.0.0.1', 0)
-      TCPSocket.socks_server = '127.0.0.1'
-      TCPSocket.socks_port = server.addr[1]
-      TCPSocket.socks_username = nil
-      TCPSocket.socks_password = nil
+      proxy = { 'enabled' => true, 'host' => '127.0.0.1', 'port' => server.addr[1] }
+      Settings.define_singleton_method(:proxy) { proxy }
+      config = AppConfigurator.new
+      config.instance_variable_set(:@logger, Logger.new(IO::NULL))
+      previous = TCPSocket.socks_ignores.dup
+      config.send(:setup_proxy)
+      abort 'Unexpected SOCKS exclusions' unless TCPSocket.socks_ignores == (previous | ['www.newsler.ru'])
 
       worker = Thread.new do
         begin

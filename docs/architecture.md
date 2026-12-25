@@ -791,7 +791,7 @@ Short proof requests use a public claim from the same-topic reply. Local nicknam
 Radio listener counts, horoscopes and weather use Faraday GET requests. Open and read timeouts default to 10 seconds each. Weather uses 3 and 5 seconds respectively and defaults to HTTPS. Follow up to ten same-origin redirects or upgrades to HTTPS on the same host. An unsuccessful status raises a status-only error. Search result URLs use `WebSearch::PublicFetch`.
 
 ### Horoscope — `lib/horoscope.rb`
-Scrapes XML from `img.ignio.com` for zodiac horoscopes. Also scrapes `newsler.ru` for erotic horoscopes. Uses Nokogiri.
+The agent tool and voice command use `predict!`. It picks one of today's nonempty Newsler forecasts by username hash and day, then prefixes the name locally. An unavailable or empty page returns a short fallback. `get_sexy(sign)` looks up a Russian sign on the separate erotic page. Both requests use HTTPS with 3-second open and 5-second read timeouts. Neither sends the name or sign to Newsler.
 
 ### Chat verification and provider failures
 
@@ -844,8 +844,7 @@ Inline-keyboard menu in the super-admin's private chat for runtime bot administr
 | AWS Polly | AWS SDK | Access key + secret |
 | Google Custom Search | REST | API key + CX key |
 | OpenWeatherMap | REST | API key |
-| img.ignio.com | HTTP scrape | None |
-| newsler.ru | HTTP scrape | None |
+| www.newsler.ru | HTTPS daily and erotic horoscopes | None |
 | lenta.ru | RSS | None |
 | Suno AI (sunoapi.org) | REST/HTTParty | Bearer token |
 | FLUX 2 (api.bfl.ai) | REST/HTTParty | x-key header |
@@ -1297,7 +1296,7 @@ Log rotation: size-based — rotates at `max_size_mb`, keeps `keep_files` old fi
 - **Ruby:** 4.0.10 with Bundler 4.1.4. The Docker command enables YJIT for the long-running bot only. Migrations use the default interpreter.
 - **Production runs in Docker:** `docker compose up -d --build`; the entrypoint runs `rake db:migrate` then execs the bot as PID 1. `restart: unless-stopped` handles crashes (the bot's own `ListenSupervisor` loop also retries within the process). Deploy from local: `make deploy`. Production mounts `config/settings.yml` at runtime. The Docker build excludes that file and its backups. See CLAUDE.md for the full run/deploy procedure.
 - **Local non-Docker runs only:** `daemons` gem via `./bin/bot start|stop|restart|status` — PID file in `pids/42fm_bot.pid`. `:monitor => false` — the bot's own `ListenSupervisor` retry loop handles restarts (never set `:monitor => true`; it spawns a second bot process causing duplicate responses).
-- **SOCKS proxy:** configured in `settings.yml`, applied globally in `AppConfigurator#setup_proxy` via `socksify` (patches TCP sockets — affects ALL outbound HTTP including Telegram polling and GPT calls). `config/boot.rb` must require `socksify` before any HTTP dependencies: Net::HTTP caches native `open_timeout` support when loaded, and loading it first leaves SOCKS handshake reads outside its timeout guard, potentially freezing the listener indefinitely. Telegram polling can immediately reconnect once after a connection setup failure and backs off on repeats. It retains the current offset and honors Telegram rate limits. File lookups retry a connection setup failure once. Loading the patch alone does not enable proxy routing; `setup_proxy` still supplies the configured server and credentials. `test/proxy_boot_test.rb` runs the real boot sequence in a fresh process against a silent loopback SOCKS server and requires `Net::OpenTimeout`.
+- **SOCKS proxy:** configured in `settings.yml`, applied globally in `AppConfigurator#setup_proxy` via `socksify` (patches TCP sockets for Telegram polling, GPT calls and other HTTP traffic). `config/boot.rb` must require `socksify` before any HTTP dependencies: Net::HTTP caches native `open_timeout` support when loaded, and loading it first leaves SOCKS handshake reads outside its timeout guard, potentially freezing the listener indefinitely. Telegram polling can immediately reconnect once after a connection setup failure and backs off on repeats. It retains the current offset and honors Telegram rate limits. File lookups retry a connection setup failure once. The exact host `www.newsler.ru` connects directly because its SOCKS handshake times out. Loading the patch alone does not enable proxy routing; `setup_proxy` still supplies the configured server and credentials. `test/proxy_boot_test.rb` runs the real boot sequence in a fresh process against a silent loopback SOCKS server and requires `Net::OpenTimeout`.
 
 ---
 

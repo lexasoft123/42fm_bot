@@ -58,15 +58,37 @@ class ServiceHttpTest < BotTest
     end
   end
 
-  def test_horoscope_xml_and_html
+  def test_horoscopes_use_separate_newsler_pages
     with_http do |http|
-      http.get('/r/export/utf/xml/daily/com.xml') { [200, {}, '<daily><today> ok</today></daily>'] }
-      http.get('/horoscope/erotic') do
-        [200, {}, '<div class="horoscope-row"><div class="horoscope-block"><div class="ico"><span class="t">Leo</span></div><div class="text">ok</div></div></div>']
+      page = lambda do |forecast|
+        [200, {}, <<~HTML]
+          <div class="horoscope-row">
+            <div class="horoscope-block"></div>
+            <div class="horoscope-block">
+              <div class="ico"><span class="t"> Лев </span></div>
+              <div class="text"> #{forecast} </div>
+            </div>
+          </div>
+        HTML
       end
+      http.get('/horoscope') do |env|
+        assert_equal 'https://www.newsler.ru/horoscope', env.url.to_s
+        page.call('Привет!')
+      end
+      http.get('/horoscope/erotic') { page.call('Свидание') }
       horoscope = Horoscope.new('Sam')
-      assert_equal 'Sam ok', horoscope.predict!
-      assert_equal 'ok', horoscope.get_sexy('leo')
+      assert_equal 'Sam Привет!', horoscope.predict!
+      assert_equal 'Свидание', horoscope.get_sexy('лев')
+      assert_nil horoscope.get_sexy('рак')
+    end
+  end
+
+  def test_daily_horoscope_falls_back_on_empty_page_or_http_error
+    [200, 503].each do |status|
+      with_http do |http|
+        http.get('/horoscope') { [status, {}, '<html></html>'] }
+        assert_includes Horoscope::FAILS, Horoscope.new('Sam').predict!
+      end
     end
   end
 

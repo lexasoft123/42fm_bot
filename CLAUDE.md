@@ -163,7 +163,7 @@ Area-specific gotchas live in `.claude/rules/*.md` (see index below). These appl
 
 - **Never `sleep`/block in any command, agent tool, or task handler** — handlers run synchronously inside `bot.listen`'s single-threaded loop (a sleep freezes the whole bot for every chat); TaskRunner has only 2 workers. Full war story: `.claude/rules/agent-runtime.md`.
 - **Never make a network call (LLM, embeddings, any HTTP) inside an ActiveRecord transaction.** Active Record 8.1 issues `BEGIN IMMEDIATE` when it starts a SQLite transaction and holds the write lock until commit or rollback, so any call after that point blocks every other writer — including the listen loop saving incoming messages — which fails after the 5 s `busy_timeout`. Compute first, then open a short write-only transaction that starts with its write. This caused 48 lock failures in prod; details in `.claude/rules/knowledge.md`.
-- SOCKS proxy (if enabled) patches `Net::HTTP` globally via `socksify` — applies to ALL outbound HTTP.
+- SOCKS proxy (if enabled) patches `Net::HTTP` globally via `socksify` — the exact Newsler horoscope host `www.newsler.ru` is excluded at boot.
 - Every bot send must persist a `messages` row via the centralized `Message.persist_bot_reply` path — detail: `.claude/rules/messages-context.md`.
 
 ## Area gotchas index
