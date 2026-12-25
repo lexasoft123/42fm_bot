@@ -17,6 +17,8 @@ paths:
 
 # Agent runtime gotchas
 
+- JSON 3 rejects `JSON.parse(..., exception: false)` even for valid input. Rescue `JSON::ParserError` when malformed model output should trigger a fallback.
+
 Trap knowledge for the agent loop, tools, scratchpad, event loop, and cron. Reference: `docs/architecture.md` § Agent Mode / § Agent Scratchpad / § Agent Event Loop.
 
 | Task | File |

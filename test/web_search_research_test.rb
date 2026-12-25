@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/web_search/research'
 
 class WebSearchResearchTest < Minitest::Test

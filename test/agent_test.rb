@@ -1558,6 +1558,7 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
     assert_equal "7.4% — [источник](#{url})", runner.run
     assert_equal ['annual-share'], queries
+    refute runner.send(:formatted_statistic, '{')
     assert_equal [url], opened
     assert_includes FakeGptMaster.calls.last[:messages].inspect, 'In 2025 the annual share was 7.4%'
     assert_equal "74 км/ч — [источник](#{url})",

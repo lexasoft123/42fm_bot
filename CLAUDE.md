@@ -48,7 +48,7 @@ PID file: `pids/42fm_bot.pid`.
 
 | File | Purpose |
 |------|---------|
-| `Dockerfile` | `ruby:4.0-slim` + `ffmpeg` + `opus-tools` (both required for TTS) + sqlite3/libxml2; installs gems, runs entrypoint |
+| `Dockerfile` | `ruby:4.0.10-slim` + `ffmpeg` + `opus-tools` (both required for TTS) + sqlite3/libxml2; installs gems, runs entrypoint |
 | `docker-entrypoint.sh` | Runs `rake db:migrate` then execs `bundle exec ruby lib/bot.rb` as PID 1 |
 | `docker-compose.yml` | `network_mode: host` + bind mounts for `db/`, `config/settings.yml` (ro), `log/`, and music library |
 | `.env` | Gitignored host-local config: `DEPLOY_HOST`, `MUSIC_PATH`, and `REFUSELESS_API_KEY` (see `.env.example`) |
@@ -162,7 +162,7 @@ Columns and semantics: `docs/architecture.md#database-schema`.
 Area-specific gotchas live in `.claude/rules/*.md` (see index below). These apply everywhere:
 
 - **Never `sleep`/block in any command, agent tool, or task handler** — handlers run synchronously inside `bot.listen`'s single-threaded loop (a sleep freezes the whole bot for every chat); TaskRunner has only 2 workers. Full war story: `.claude/rules/agent-runtime.md`.
-- **Never make a network call (LLM, embeddings, any HTTP) inside an ActiveRecord transaction.** SQLite takes the write lock at a transaction's first write and holds it until COMMIT, so any call after that point blocks every other writer — including the listen loop saving incoming messages — which fails after the 5 s `busy_timeout`. Compute first, then open a short write-only transaction that starts with its write. This caused 48 lock failures in prod; war story and the DEFERRED-mode detail in `.claude/rules/knowledge.md`.
+- **Never make a network call (LLM, embeddings, any HTTP) inside an ActiveRecord transaction.** Active Record 8.1 issues `BEGIN IMMEDIATE` when it starts a SQLite transaction and holds the write lock until commit or rollback, so any call after that point blocks every other writer — including the listen loop saving incoming messages — which fails after the 5 s `busy_timeout`. Compute first, then open a short write-only transaction that starts with its write. This caused 48 lock failures in prod; details in `.claude/rules/knowledge.md`.
 - SOCKS proxy (if enabled) patches `Net::HTTP` globally via `socksify` — applies to ALL outbound HTTP.
 - Every bot send must persist a `messages` row via the centralized `Message.persist_bot_reply` path — detail: `.claude/rules/messages-context.md`.
 

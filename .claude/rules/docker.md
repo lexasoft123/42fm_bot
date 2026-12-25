@@ -7,6 +7,8 @@ paths:
 
 # Docker build gotchas
 
+- The locked Psych gem compiles against libyaml. Keep `libyaml-dev` in the builder and let `bundle install` failures stop the build.
+
 - Suno Cover guides use python3-numpy and ffmpeg before generation. Verify guide rendering on the runtime image.
 
 - `numo-linalg-alt` needs the C LAPACKE API, not only Fortran LAPACK. Keep `libopenblas-dev` + `liblapacke-dev` in the builder, pass `--with-blas=openblas --with-lapacke=lapacke`, and keep `libopenblas0-pthread` + `liblapacke` in the runtime image.

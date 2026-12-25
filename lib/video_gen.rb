@@ -133,7 +133,7 @@ module VideoGen
         extension = REFERENCE_EXTENSIONS.fetch(media_type)
         request.body = { file: Faraday::UploadIO.new(file, media_type, "reference.#{extension}") }
       end
-      data = JSON.parse(response.body, exception: false) if response.success?
+      data = JSON.parse(response.body) if response.success?
       if data.is_a?(Hash)
         media = data['data']
         url = media['download_url'] || media['url'] if media.is_a?(Hash)

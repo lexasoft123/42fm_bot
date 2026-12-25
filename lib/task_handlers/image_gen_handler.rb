@@ -405,9 +405,11 @@ class ImageGenTaskHandler
 
   def reply_subject(context, reply_id)
     return unless reply_id.positive?
-    rows = JSON.parse(context, exception: false)
+    rows = JSON.parse(context)
     return unless rows.is_a?(Array)
     rows.find { |row| row.is_a?(Hash) && row['id'].to_i == reply_id }&.[]('msg')
+  rescue JSON::ParserError
+    nil
   end
 
   def matches_reply_subject?(prompt, subject)

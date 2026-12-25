@@ -1,8 +1,8 @@
 source 'https://rubygems.org'
 
 gem 'telegram-bot-ruby', '~> 2.10'
-gem 'activerecord', '~> 7.2'
-gem 'activesupport', '~> 7.2'
+gem 'activerecord', '~> 8.1.0'
+gem 'activesupport', '~> 8.1.0'
 gem 'i18n'
 gem 'sqlite3', '~> 2.9'
 gem 'unicode_utils'
@@ -17,7 +17,7 @@ gem 'faraday'
 gem 'socksify'
 #gem 'giphy'
 gem 'aws-sdk-polly'
-gem 'google_search_results', '~> 0.0.1'
+gem 'google_search_results', '~> 2.2'
 gem 'httparty', '~> 0.24'
 gem 'rss'
 gem 'mutex_m'
@@ -27,11 +27,13 @@ gem 'benchmark'
 gem 'logger'
 gem 'csv'
 gem 'observer'
+gem 'psych'
 gem 'rake'
 gem 'wahwah'
 gem 'numo-narray-alt'
 gem 'numo-linalg-alt'
 
 group :development do
+  gem 'minitest-mock', require: false
   gem 'irb', require: false
 end

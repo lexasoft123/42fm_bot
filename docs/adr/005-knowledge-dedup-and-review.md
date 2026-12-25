@@ -173,10 +173,10 @@ on 922 prod facts: judge-approved sibling duplicates sit at cosine 0.554–0.743
 0.50; a 0.50 threshold nominates all of them for ~88 judge calls a month.
 
 **The lock regression.** `extract_and_store` wrapped its batch in a transaction and embedded each fact
-inside it. Transactions here are DEFERRED — SQLite takes the write lock at the first write and holds it
+inside it. Transactions under Active Record 7.2 were DEFERRED — SQLite takes the write lock at the first write and holds it
 until COMMIT — so after each batch's first INSERT the lock was held across the remaining embeds, several
 seconds of HTTP per batch. (An earlier draft of this amendment said `BEGIN IMMEDIATE`; that is Rails 8's
-default, not this stack's. The rule is unchanged, the mechanism was misstated.) Result: **48 `SQLite3::BusyException`s in 24 days** against 2 in all
+default and applies since our upgrade to Active Record 8.1. The rule is unchanged, the mechanism was misstated.) Result: **48 `SQLite3::BusyException`s in 24 days** against 2 in all
 prior history, every one within 10–30 s of a `knowledge_extract` call; **27 incoming chat messages
 never saved**; the listen loop frozen up to 10 s each time. The code reviewer flagged exactly this
 before launch. The fix was applied with a scripted string replacement that did not match and silently

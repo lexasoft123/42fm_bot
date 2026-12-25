@@ -2484,7 +2484,7 @@ module Agent
     end
 
     def formatted_statistic(text)
-      answer = JSON.parse(text.to_s, exception: false)
+      answer = JSON.parse(text.to_s)
       return unless answer.is_a?(Hash)
 
       value, source = answer.values_at('value', 'source')
@@ -2496,6 +2496,8 @@ module Agent
       return unless statistic_value_present?(value, page)
 
       "#{value.strip} — [источник](#{source})"
+    rescue JSON::ParserError
+      nil
     end
 
     def statistic_value_present?(value, page)

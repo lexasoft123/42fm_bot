@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'logger'
 require 'active_record'
 require 'sqlite3'

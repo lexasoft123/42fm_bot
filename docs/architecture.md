@@ -244,7 +244,7 @@ Required keys: `telegram`, `auth`, `proxy`, `chat_gpt`, `voice_messages`, `aws`,
 
 ## Database Schema
 
-**ORM:** ActiveRecord 7.2 with SQLite3 (`db/bot.db`)
+**ORM:** Ruby 4.0.10, Bundler 4.1.4, ActiveRecord 8.1 with SQLite3 (`db/bot.db`)
 **Run migrations:** `bundle exec rake db:migrate`
 
 | Table | Key Columns |
@@ -368,7 +368,7 @@ Semantic RAG store:
 - `KnowledgeBase.extract_and_store(messages, chat_id:)` — uses `GptMaster.ask` with a structured prompt to extract 3–7 facts from recent chat messages, stores them as `source: 'auto'` with the `subjects` uids the model returned (validated against the uids actually present in the batch); calls `maybe_trigger_review` after each batch. All network work — each fact's embedding, then `BatchDedup` — runs **before** the one short write transaction (see "No network calls inside a transaction" below)
 - `KnowledgeBase.review!(chat_id:, dry_run:, max_chunks:)` — the dedup entry point: builds candidate clusters, has the LLM judge each one, applies what survives validation and the daily budget. **The only path that deletes a fact.** Logs every before/after to `log/knowledge_compact.log` and one summary row to `knowledge_compact_log`
 
-**No network calls inside a transaction.** Transactions on this stack are DEFERRED (the sqlite3 gem's default; AR 7.2 passes no mode), so SQLite takes the write lock at the transaction's *first write* and holds it until COMMIT. The first version of `extract_and_store` embedded each fact inside its batch transaction, so after the first INSERT it held the lock across embeds 2..N of every batch; every other writer waited out the 5 s `busy_timeout` and failed — **48 `SQLite3::BusyException`s in 24 days, 27 of them incoming chat messages that were never saved**, and `bot.listen` frozen up to 10 s each time. `apply_merge` had the same shape. Both now embed first; `test/knowledge_subjects_test.rb` and `test/knowledge_review_test.rb` assert no embeddings call runs at a raised transaction depth.
+**No network calls inside a transaction.** Active Record 8.1 starts SQLite transactions with `BEGIN IMMEDIATE`. Even a read can start the transaction and reserve the write lock until commit or rollback. The first version of `extract_and_store` embedded each fact inside its batch transaction, so after the first INSERT it held the lock across embeds 2..N of every batch; every other writer waited out the 5 s `busy_timeout` and failed — **48 `SQLite3::BusyException`s in 24 days, 27 of them incoming chat messages that were never saved**, and `bot.listen` frozen up to 10 s each time. `apply_merge` had the same shape. Both now embed first; `test/knowledge_subjects_test.rb` and `test/knowledge_review_test.rb` assert no embeddings call runs at a raised transaction depth.
 
 **Same-batch duplicates are collapsed at extraction** (`KnowledgeBase::BatchDedup`, `lib/knowledge_base/batch_dedup.rb`). The extractor pulls 3–7 facts from one conversation and often states the same thing twice (e.g. ids 8258/8259). Batch facts whose pairwise cosine is ≥ `knowledge.batch_dedup_threshold` (0.50) go to the same judge contract as the sweep; approved merges replace their sources **before anything is saved** — no tombstones, no deletion budget, no `min_age_days` wait. A `delete` with reason `duplicate` is honoured too (the shared prompt calls a verbatim restatement a delete), but only when the fact carrying its content is *known* to survive — the one named in `of` (directly or folded into a merge), or the other member of a two-fact group. "Some other member survives" is not enough: groups chain similar pairs, so in `[A, B, C]` B's survival says nothing about A's or C's content. The survivor inherits the dropped fact's subjects. Other delete reasons are logged and ignored. Any failure (unparseable verdict, merged text that can't be embedded) keeps the original facts. Calibrated on 922 prod facts: judge-approved same-batch duplicates sit at 0.554–0.743, ordinary siblings p95 0.50; ~88 judge calls a month.
 
@@ -1057,10 +1057,10 @@ Conventions: options come from `ENV`, progress goes to `puts`, and a `desc` line
 
 ### Database changes
 
-Create a migration file (sequential number prefix). ActiveRecord is 7.2 — use `Migration[7.2]` for new migrations:
+Create a migration file (sequential number prefix). ActiveRecord is 8.1 — use `Migration[8.1]` for new migrations:
 ```ruby
 # db/migrate/023_add_something.rb
-class AddSomething < ActiveRecord::Migration[7.2]
+class AddSomething < ActiveRecord::Migration[8.1]
   def change
     add_column :users, :new_field, :string
   end
@@ -1291,7 +1291,7 @@ Log rotation: size-based — rotates at `max_size_mb`, keeps `keep_files` old fi
 
 ## Deployment
 
-- **Ruby:** 4.0
+- **Ruby:** 4.0.10 with Bundler 4.1.4. The Docker command enables YJIT for the long-running bot only. Migrations use the default interpreter.
 - **Production runs in Docker:** `docker compose up -d --build`; the entrypoint runs `rake db:migrate` then execs the bot as PID 1. `restart: unless-stopped` handles crashes (the bot's own `ListenSupervisor` loop also retries within the process). Deploy from local: `make deploy`. Production mounts `config/settings.yml` at runtime. The Docker build excludes that file and its backups. See CLAUDE.md for the full run/deploy procedure.
 - **Local non-Docker runs only:** `daemons` gem via `./bin/bot start|stop|restart|status` — PID file in `pids/42fm_bot.pid`. `:monitor => false` — the bot's own `ListenSupervisor` retry loop handles restarts (never set `:monitor => true`; it spawns a second bot process causing duplicate responses).
 - **SOCKS proxy:** configured in `settings.yml`, applied globally in `AppConfigurator#setup_proxy` via `socksify` (patches TCP sockets — affects ALL outbound HTTP including Telegram polling and GPT calls). `config/boot.rb` must require `socksify` before any HTTP dependencies: Net::HTTP caches native `open_timeout` support when loaded, and loading it first leaves SOCKS handshake reads outside its timeout guard, potentially freezing the listener indefinitely. Telegram polling can immediately reconnect once after a connection setup failure and backs off on repeats. It retains the current offset and honors Telegram rate limits. File lookups retry a connection setup failure once. Loading the patch alone does not enable proxy routing; `setup_proxy` still supplies the configured server and credentials. `test/proxy_boot_test.rb` runs the real boot sequence in a fresh process against a silent loopback SOCKS server and requires `Net::OpenTimeout`.

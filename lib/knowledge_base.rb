@@ -236,9 +236,8 @@ class KnowledgeBase
       known_uids = messages.filter_map { |m| m.try(:uid)&.to_i }.to_set
 
       # EVERYTHING that touches the network happens here, before the
-      # transaction below. Transactions on this stack are DEFERRED (the sqlite3
-      # gem's default; AR 7.2 passes no mode), so SQLite takes the write lock at
-      # the transaction's FIRST WRITE and holds it until COMMIT. The first
+      # transaction below. Active Record 8.1 uses BEGIN IMMEDIATE, so even
+      # a read can reserve the SQLite write lock. The first
       # version embedded each fact inside the loop, so after the first INSERT
       # the lock was held across embeds 2..N -- several seconds per batch at
       # p50 1.4s per call through the proxy. Every other writer (the listen loop

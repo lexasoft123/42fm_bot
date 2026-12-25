@@ -1,3 +1,4 @@
+require 'benchmark'
 require_relative 'test_helper'
 LOGGER ||= Logger.new(IO::NULL) unless defined?(LOGGER)
 require_relative '../lib/embedding_service'
