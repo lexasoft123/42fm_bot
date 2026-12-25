@@ -1,8 +1,5 @@
 require 'httparty'
-require 'rest-client'
-require 'tempfile'
-require 'uri'
-require 'ipaddr'
+require_relative 'web_search/public_fetch'
 require 'timeout'
 
 class Gogolmogol
@@ -16,12 +13,6 @@ class Gogolmogol
     userRateLimitExceeded API_KEY_INVALID API_KEY_SERVICE_BLOCKED PERMISSION_DENIED RESOURCE_EXHAUSTED
     INVALID_ARGUMENT UNAUTHENTICATED INTERNAL UNAVAILABLE
   ].freeze
-  EXT_BY_MIME    = { 'image/gif' => 'gif', 'image/png' => 'png', 'image/webp' => 'webp' }.freeze
-  DEFAULT_EXT    = 'jpg'
-  SCRAPE_HEADERS = {
-    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-  }.freeze
-
   @@access_rights = Settings.google
 
   def initialize(query, media_type: 'text')
@@ -44,9 +35,9 @@ class Gogolmogol
 
   # Caller owns Tempfile lifecycle (close + unlink).
   def download_results(limit: 4)
-    search_results(limit: limit).filter_map do |r|
-      tmp, mime = download(r[:link])
-      { tmp: tmp, mime: mime, link: r[:link] } if tmp
+    fetcher = WebSearch::PublicFetch.new
+    search_results(limit: limit).filter_map do |result|
+      fetcher.image(result[:link], deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10)
     end
   end
 
@@ -105,41 +96,5 @@ class Gogolmogol
   def log_search_attempt(level, attempt, started, status, detail)
     took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
     LOGGER.public_send(level, "#{self.class.name}#get_search media=#{@media_type} attempt=#{attempt} http_status=#{status || 'none'} took=#{took_ms}ms #{detail}")
-  end
-
-  # SSRF guard for Google-returned URLs: allow only http(s) + reject literal-IP
-  # hosts in loopback/private/link-local ranges. Residual risks not handled
-  # here: (1) hostname → private-IP via DNS; (2) public→private redirects
-  # (RestClient follows up to max_redirects without re-validating each hop).
-  def safe_url?(url)
-    uri = URI.parse(url)
-    return false unless %w[http https].include?(uri.scheme)
-    host = uri.host&.downcase
-    return false if host.nil? || host.empty? || host == 'localhost'
-    if (ip = (IPAddr.new(host) rescue nil))
-      return false if ip.loopback? || ip.private? || ip.link_local?
-    end
-    true
-  rescue URI::InvalidURIError
-    false
-  end
-
-  def download(url)
-    unless safe_url?(url)
-      LOGGER.warn "#{self.class.name}#download: blocked unsafe URL: #{url.to_s[0, 80]}"
-      return [nil, nil]
-    end
-    data = RestClient::Request.execute(
-      method: :get, url: url, headers: SCRAPE_HEADERS,
-      timeout: 10, max_redirects: 3
-    )
-    mime = data.headers[:content_type]&.split(';')&.first || 'image/jpeg'
-    ext  = EXT_BY_MIME.fetch(mime, DEFAULT_EXT)
-    tmp  = Tempfile.new(['gsearch_', ".#{ext}"])
-    tmp.binmode; tmp.write(data.body); tmp.flush
-    [tmp, mime]
-  rescue => e
-    LOGGER.warn "#{self.class.name}#download: skipping #{url}: #{e.message}"
-    [nil, nil]
   end
 end

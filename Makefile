@@ -17,6 +17,7 @@ TEST_FILES := \
 	test/production_errors_test.rb \
 	test/listen_supervisor_test.rb \
 	test/proxy_boot_test.rb \
+	test/service_http_test.rb \
 	test/api_usage_test.rb \
 	test/gpt_master_test.rb \
 	test/agent_model_canary_test.rb \

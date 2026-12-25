@@ -241,7 +241,7 @@ translator:
   api_url: https://translate.yandex.net/api/v1.5/tr.json/translate
 
 weather:
-  api_url: http://api.openweathermap.org/data/2.5/weather
+  api_url: https://api.openweathermap.org/data/2.5/weather
 
 proxy:
   enabled: false

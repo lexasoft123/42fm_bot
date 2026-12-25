@@ -124,12 +124,7 @@ class GogolmogolTest < BotTest
       { 'title' => 'b', 'link' => 'http://example.com/b.jpg', 'snippet' => '' },
       { 'title' => 'c', 'link' => 'http://example.com/c.jpg', 'snippet' => '' }
     ]
-    RestClient::Request.singleton_class.send(:alias_method, :__execute, :execute)
-    RestClient::Request.singleton_class.send(:define_method, :execute) { |_opts|
-      OpenStruct.new(headers: { content_type: 'image/jpeg' }, body: 'FAKE_JPEG_BYTES')
-    }
-
-    results = HTTParty.stub(:get, google_response(items: items)) { Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 3) }
+    results = downloads(items, limit: 3)
 
     assert_equal 3, results.size
     results.each do |r|
@@ -139,12 +134,9 @@ class GogolmogolTest < BotTest
       assert File.exist?(r[:tmp].path)
       r[:tmp].close; r[:tmp].unlink
     end
-  ensure
-    RestClient::Request.singleton_class.send(:alias_method, :execute, :__execute)
-    RestClient::Request.singleton_class.send(:remove_method, :__execute)
   end
 
-  # Pre-fetch SSRF guard: blocked URLs are dropped before RestClient ever fires.
+  # Pre-fetch SSRF guard: blocked URLs are dropped before the downloader ever fires.
   # Recorded fetches must be empty for every blocked scheme/host.
   def test_download_results_blocks_unsafe_schemes_and_private_hosts
     items = [
@@ -155,22 +147,12 @@ class GogolmogolTest < BotTest
       { 'title' => 'private',     'link' => 'http://10.0.0.5/x.jpg',                     'snippet' => '' },
       { 'title' => 'linklocal',   'link' => 'http://169.254.169.254/latest/meta-data',   'snippet' => '' }
     ]
-    fetched_urls = []
-    RestClient::Request.singleton_class.send(:alias_method, :__execute, :execute)
-    RestClient::Request.singleton_class.send(:define_method, :execute) { |opts|
-      fetched_urls << opts[:url]
-      OpenStruct.new(headers: { content_type: 'image/jpeg' }, body: 'OK')
-    }
+    results = downloads(items, limit: 6)
 
-    results = HTTParty.stub(:get, google_response(items: items)) { Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 6) }
-
-    assert_equal ['https://example.com/ok.jpg'], fetched_urls,
-                 'only the public https URL must reach RestClient'
+    assert_equal ['https://example.com/ok.jpg'], @fetched_urls,
+                 'only the public https URL must reach the downloader'
     assert_equal 1, results.size
     results.each { |r| r[:tmp].close; r[:tmp].unlink }
-  ensure
-    RestClient::Request.singleton_class.send(:alias_method, :execute, :__execute)
-    RestClient::Request.singleton_class.send(:remove_method, :__execute)
   end
 
   def test_download_results_drops_failed_links
@@ -179,18 +161,31 @@ class GogolmogolTest < BotTest
       { 'title' => 'fail',  'link' => 'http://example.com/fail.jpg',  'snippet' => '' },
       { 'title' => 'ok2',   'link' => 'http://example.com/ok2.jpg',   'snippet' => '' }
     ]
-    RestClient::Request.singleton_class.send(:alias_method, :__execute, :execute)
-    RestClient::Request.singleton_class.send(:define_method, :execute) { |opts|
-      raise 'boom 403' if opts[:url] == 'http://example.com/fail.jpg'
-      OpenStruct.new(headers: { content_type: 'image/jpeg' }, body: 'OK')
-    }
-
-    results = HTTParty.stub(:get, google_response(items: items)) { Gogolmogol.new('cat', media_type: 'photo').download_results(limit: 3) }
+    results = downloads(items, limit: 3)
     assert_equal 2, results.size, 'failed link must be filtered out'
     refute results.any? { |r| r[:link] == 'http://example.com/fail.jpg' }
     results.each { |r| r[:tmp].close; r[:tmp].unlink }
-  ensure
-    RestClient::Request.singleton_class.send(:alias_method, :execute, :__execute)
-    RestClient::Request.singleton_class.send(:remove_method, :__execute)
+  end
+
+  private
+
+  def downloads(items, limit:)
+    @fetched_urls = []
+    fetcher = WebSearch::PublicFetch.new
+    request = lambda do |uri, *_|
+      @fetched_urls << uri.to_s
+      next if uri.path == '/fail.jpg'
+
+      ["\xFF\xD8\xFF".b, 'image/jpeg']
+    end
+    fetcher.stub(:resolve_ip, '93.184.216.34') do
+      fetcher.stub(:request, request) do
+        WebSearch::PublicFetch.stub(:new, fetcher) do
+          HTTParty.stub(:get, google_response(items: items)) do
+            Gogolmogol.new('cat', media_type: 'photo').download_results(limit: limit)
+          end
+        end
+      end
+    end
   end
 end

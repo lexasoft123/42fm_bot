@@ -1,5 +1,5 @@
 require 'nokogiri'
-require 'rest-client'
+require_relative 'service_http'
 class Horoscope
 
   @@url = "http://img.ignio.com/r/export/utf/xml/daily/com.xml"
@@ -14,7 +14,7 @@ class Horoscope
   end
 
   def predict!
-    response = RestClient::Request.execute(method: :get, url: @@url, timeout: 10)
+    response = ServiceHttp.get(@@url)
     xml = Nokogiri::XML(response.body)
     horos = xml.xpath('//yesterday | //today | //tomorrow | //tomorrow02').collect{|s| s.content}
 
@@ -32,7 +32,7 @@ class Horoscope
   end
 
   def get_sexy sign
-    response = RestClient::Request.execute(method: :get, url: 'https://www.newsler.ru/horoscope/erotic', timeout: 10)
+    response = ServiceHttp.get('https://www.newsler.ru/horoscope/erotic')
     doc = Nokogiri::HTML(response.body)
     content = doc.css('.horoscope-row .horoscope-block')
     all = content.map do |e|

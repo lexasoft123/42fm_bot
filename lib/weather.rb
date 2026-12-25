@@ -1,4 +1,4 @@
-require 'rest_client'
+require_relative 'service_http'
 require 'json'
 class Weather
 
@@ -10,12 +10,12 @@ class Weather
   end
 
   def search!(raise_errors: false)
-    response = RestClient::Request.execute(method: :get, url: @api_url, open_timeout: 3, read_timeout: 5,
-                                           headers: { params: { q: @cmd, appid: @app_id, units: 'metric' } })
-    LOGGER.debug "#{self.class.name}#search!: code=#{response.code}"
+    response = ServiceHttp.get(@api_url, open_timeout: 3, read_timeout: 5,
+                               params: { q: @cmd, appid: @app_id, units: 'metric' })
+    LOGGER.debug "#{self.class.name}#search!: code=#{response.status}"
     generate_answer JSON.parse(response.body)
   rescue => e
-    LOGGER.error "#{self.class.name}#search!: #{e.message}"
+    LOGGER.error "#{self.class.name}#search!: #{e.class}"
     raise if raise_errors
     "Не удалось получить прогноз погоды."
   end
@@ -29,7 +29,7 @@ class Weather
   end
 
   def city_weather item
-    template = "%{city},%{country} %{weather}\n%{temp}°C temperature from %{temp_min} to %{temp_max}°С\nwind: %{speed}m/s, clouds: %{clouds}%"
+    template = "%{city},%{country} %{weather}\n%{temp}°C temperature from %{temp_min} to %{temp_max}°С\nwind: %{speed}m/s, clouds: %{clouds}%%"
     template % {
       city: item['name'], country: item["sys"]["country"],
       weather: item["weather"].first["description"],

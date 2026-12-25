@@ -1,7 +1,7 @@
 require 'socket'
 require 'timeout'
 require 'unicode_utils'
-require 'rest-client'
+require_relative 'service_http'
 
 class Radio
   CONNECT_TIMEOUT = 5
@@ -111,8 +111,8 @@ class Radio
   end
 
   def listeners
-    rd = RestClient::Request.execute(method: :get, url: "http://listen.42fm.ru:8000/status-json.xsl", timeout: 10)
-    h  = JSON.parse(rd)
+    rd = ServiceHttp.get("http://listen.42fm.ru:8000/status-json.xsl")
+    h  = JSON.parse(rd.body)
     h['icestats']['source'].sum { |s| s['listeners'] }
   end
 
