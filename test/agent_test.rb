@@ -847,6 +847,9 @@ class RunnerTest < BotTest
     Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(_a, _c) { called = true; 'queued' })
     FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Алиса' }), anthropic_text('Не нашёл фото.'))
     assert_equal 'Не нашёл фото.', build_runner(text: 'Просто погугли фото Алисы', user: @user).run
+    refute_includes FakeGptMaster.calls.first[:tools].map { |tool| tool[:name] }, 'generate_image'
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'Алиса' }), anthropic_text('Генератор упал.'))
+    assert_equal 'Уточни, чьё или какое фото нужно найти.', build_runner(text: 'Фото Алисы без текстур', user: @user).run
     refute called
   end
 
@@ -3284,7 +3287,9 @@ class RunnerTest < BotTest
     })
     read = anthropic_tool_call('load_messages', { 'message_id' => 42 }, id: 'read')
     image_tool = anthropic_tool_call('generate_image', { 'prompt' => 'сказочная скумбрия' })
+    register_watchdog_task_status([])
     requests = [
+      ['Сгенерируй сказочную скумбрию', [anthropic_tool_call('task_status', {}), image_tool]],
       ['Сгенерируй сказочную скумбрию', [image_tool]],
       ['Сгенерируй сказочную скумбрию', [read, image_tool]],
       ['Сгенерируй сказочную скумбрию с подписью «Расскажи мне сказку»', [image_tool]]
@@ -4515,6 +4520,31 @@ class RunnerTest < BotTest
                                  delivery: :pending, user_text: 'checked')
       }
     )
+  end
+
+  def test_group_error_followup_identifies_the_shared_image_status_in_topic
+    Message.create!(chat_id: 100, message_thread_id: 7, message_id: 21, role: 'bot',
+                    body: "Задачи\nКартинка #49 · сервис генерации требует оплаты")
+    calls = []
+    register_watchdog_task_status(calls)
+    FakeGptMaster.enqueue(anthropic_text('Не знаю.'), anthropic_text('Проверил.'))
+    build_runner(text: 'Что за ошибка?', user: @user, forum_chat: true, forum_thread_id: 7, reply_to_message_id: 21).run
+    assert_equal [{ 'task_id' => 49 }], calls
+  end
+
+  def test_private_status_followup_cannot_authorize_paid_generation
+    calls = []
+    register_watchdog_task_status(calls)
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'image', effect: :paid,
+                                 handler: ->(*) { flunk 'unauthorized generation' })
+    FakeGptMaster.enqueue(anthropic_tool_call('task_status', {}),
+                          anthropic_tool_call('generate_image', { 'prompt' => 'cat' }, id: 'second'),
+                          anthropic_text('Проверил.'))
+    build_runner(text: 'И где', private_chat: true, user: @user).run
+    assert_equal [{}], calls
+    FakeGptMaster.enqueue(anthropic_text('Не знаю.'), anthropic_text('Проверил.'))
+    build_runner(text: 'Заебал. Что за ошибка?', private_chat: true, user: @user).run
+    assert_equal [{}, {}], calls
   end
 
   def test_status_watchdog_checks_explicit_russian_task_id

@@ -28,6 +28,21 @@ class TaskStatusToolTest < BotTest
     )
   end
 
+  def test_only_confirmed_failed_image_payment_is_exposed
+    task = create_task(status: 'failed', result: { failure_reason: 'payment_required', error: 'secret' })
+    result = call_result({ 'task_id' => task.id })
+    assert_includes result.display_text, 'требует оплаты'
+    refute_includes result.user_text, 'secret'
+    task.update!(result: 'invalid')
+    refute_includes call_result.display_text, 'оплаты'
+  end
+
+  def test_automatic_review_failure_does_not_create_chat_event
+    task = create_task(task_type: 'knowledge_review', status: 'failed')
+    assert_nil Agent::ErrorReporter.report_task_failure(task)
+    refute BackgroundTask.exists?(parent_task_id: task.id)
+  end
+
   def call_result(args = {}, chat_id: CHAT, **context)
     result = @tool.handler.call(args, { chat_id: chat_id, **context })
     assert_instance_of Agent::ToolResult, result

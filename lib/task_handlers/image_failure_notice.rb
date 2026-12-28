@@ -19,6 +19,7 @@ module ImageFailureNotice
 
   REASONS = {
     'moderation' => 'провайдер сообщил об ограничении содержимого',
+    'payment_required' => 'сервис генерации требует оплаты',
     'provider_rejected' => 'провайдер отклонил запрос',
     'submit_outcome_unknown' => 'не удалось подтвердить, принял ли провайдер запрос',
     'timeout' => 'истекло время ожидания',
@@ -40,6 +41,7 @@ module ImageFailureNotice
   }.freeze
 
   REASON_NEXT_STEPS = {
+    'payment_required' => 'Администратору нужно проверить баланс сервиса.',
     'moderation' => 'Проверьте описание и исходные изображения.',
     'model_source_conflict' => 'Выберите модель для нескольких изображений или оставьте один исходник.',
     'edit_sources_unavailable' => 'Пришлите изображение ещё раз или ответьте на сообщение с исходником.',

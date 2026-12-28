@@ -59,6 +59,7 @@ class ChatHistoryWindowTest < BotTest
     row(40, 'Обсуждали плейлист.', t)
     row(41, 'запрос', t)
     result = answer('Что тут нафлудили в последних 200+ сообщениях?', origin: 41)
+    assert_includes answer('бот че тут нафлудили на 300 сообщений?', origin: 41), 'Проверено 1 из 300'
     assert_includes result, 'Проверено 1 из 200'
     assert_includes result, 'плейлист'
   end

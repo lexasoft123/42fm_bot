@@ -4,6 +4,7 @@ require 'json'
 # execution, evidence checks, and telemetry still consume a complete turn.
 class GptResponseStream
   class Invalid < StandardError; end
+  class InvalidToolArguments < Invalid; end
   class ProviderError < Invalid
     attr_reader :details, :codes, :before_output
 
@@ -48,12 +49,26 @@ class GptResponseStream
     @progress.call(@phase) unless @done
   end
 
+  def tool_completion?
+    @anthropic ? @response['stop_reason'] == 'tool_use' : @finish_reason == 'tool_calls' && @message['refusal'].to_s.empty?
+  end
+
+  def usage
+    @response['usage']
+  end
+
   def result
     raise Invalid, 'incomplete event stream' unless @done && @buffer.empty? && @data.empty?
 
     if @anthropic
       unless @message_started && @response['stop_reason'].is_a?(String) && @open_blocks.empty?
         raise Invalid, 'incomplete message blocks'
+      end
+      @blocks.each_value do |block|
+        next unless block['type'] == 'tool_use'
+        input = block['input']
+        block['input'] = parse_arguments(input) if input.is_a?(String)
+        raise InvalidToolArguments, 'invalid tool arguments' unless block['input'].is_a?(Hash)
       end
       @response.merge('content' => @blocks.sort.map(&:last))
     else
@@ -62,18 +77,23 @@ class GptResponseStream
       tools = @tools.sort.map(&:last)
       tools.each do |tool|
         id, function = tool.values_at('id', 'function')
-        unless !id.empty? && !function['name'].empty? && JSON.parse(function['arguments']).is_a?(Hash)
-          raise Invalid, 'incomplete tool call'
-        end
+        raise Invalid, 'incomplete tool call' if id.empty? || function['name'].empty?
+        parse_arguments(function['arguments'])
       end
       @message['tool_calls'] = tools unless tools.empty?
       @response.merge('choices' => [{ 'message' => @message, 'finish_reason' => @finish_reason }])
     end
-  rescue JSON::ParserError
-    raise Invalid, 'invalid tool arguments'
   end
 
   private
+
+  def parse_arguments(input)
+    parsed = JSON.parse(input)
+    raise InvalidToolArguments, 'invalid tool arguments' unless parsed.is_a?(Hash)
+    parsed
+  rescue JSON::ParserError
+    raise InvalidToolArguments, 'invalid tool arguments'
+  end
 
   def receive(data)
     raise Invalid, 'event after stream completion' if @done
@@ -158,12 +178,7 @@ class GptResponseStream
       input = @open_blocks.delete(index)
       raise Invalid, 'missing block start' unless input
 
-      unless input.empty?
-        parsed = JSON.parse(input)
-        raise Invalid, 'invalid tool arguments' unless parsed.is_a?(Hash)
-
-        @blocks[index]['input'] = parsed
-      end
+      @blocks[index]['input'] = input unless input.empty?
     when 'message_delta'
       @response.merge!(event.fetch('delta'))
       @preview_changed ||= %w[refusal tool_use].include?(@response['stop_reason'])

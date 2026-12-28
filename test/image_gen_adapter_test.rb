@@ -2053,6 +2053,16 @@ class HandlerAdapterIntegrationTest < BotTest
     assert_equal 'submit_outcome_unknown', BackgroundTask.find(task.id).result_hash['failure_reason']
   end
 
+  def test_payment_rejection_is_sanitized_and_not_retried
+    @fake_adapter.submit_returns = ModelProviderClient::HttpError.new(status: 402, message: 'secret provider details')
+    task = fresh_task
+    assert_equal :failed, ImageGenTaskHandler.new.call(task, @bot)
+    assert_equal 'payment_required', BackgroundTask.find(task.id).result_hash['failure_reason']
+    event = BackgroundTask.find_by!(task_type: 'agent_event', parent_task_id: task.id)
+    assert_equal 'payment_required', event.params_hash['failure_reason']
+    refute_includes event.params, 'secret'
+  end
+
   def test_submit_4xx_queues_typed_notice_without_retry
     @fake_adapter.submit_returns = ModelProviderClient::HttpError.new(status: 400, message: 'Atlas POST /image: 400 safety service unavailable')
     task = fresh_task(forum_thread_id: 72)

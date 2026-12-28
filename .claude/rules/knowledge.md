@@ -66,3 +66,5 @@ Reference: `docs/architecture.md` § KnowledgeBase / § EmbeddingCache / § Embe
 - **`knowledge.subject_aliases` is personal data and lives only in the gitignored `config/settings.yml`.** This repo is public; a uid→given-name/nickname map for a private community is a deanonymization table. Never match on a bare `users.first_name` — it is not unique, and collapsing two people into one bucket produces confident, wrong clusters.
 - `KnowledgeBase.compact_logger` falls back `COMPACT_LOGGER → LOGGER → IO::NULL`. `COMPACT_LOGGER` is assigned only in `lib/bot.rb`, so the review path used to raise `NameError` from rake tasks and `bin/console`.
 - `бот ревизия знаний` (admin only) **enqueues** a background task. It must never run the sweep inline — one LLM call per cluster would freeze the whole bot.
+
+- Retry only the review verdict on a pre-connection failure. Scheduled review failures belong in logs and task history. Preserve explicit `notify` requests.

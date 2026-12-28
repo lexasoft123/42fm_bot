@@ -340,6 +340,7 @@ module Agent
       @correction_context = [messages, system_prompt] if @progress.respond_to?(:finish_corrections)
       tools    = if @tools_enabled
         exclusions = @excluded_tools.dup
+        exclusions << 'generate_image' if existing_photo_lookup?
         exclusions << 'generate_video' unless @user_initiated && defined?(VideoGen) && VideoGen.enabled?
         exclusions |= HindsightMemory::TOOLS unless @user_initiated && HindsightMemory.available_for_lookup?(@chat_id)
         exclusions |= %w[google_search fetch_page] if personal_event_context?
@@ -882,6 +883,8 @@ module Agent
     # the current request. Quoted/code/example/history fragments are excluded;
     # ordinary uses of "status" or "готово" without a background-task subject
     # do not qualify. Multiple IDs are ambiguous and deliberately do nothing.
+    SHORT_STATUS_QUESTION = /\A(?:(?:бот|заебал)[,.! ]+)?(?:ну )?(?:и где|что за ошибка|почему ошибка)\s*[?!.]*\z/i
+
     def task_status_request_args
       return unless @user_initiated && @tools_enabled && Agent::ToolRegistry.find('task_status')
 
@@ -889,6 +892,11 @@ module Agent
 
       value = status_request_prose(routing_text)
       return if value.empty?
+      if value.match?(SHORT_STATUS_QUESTION)
+        id = replied_task_id
+        return { 'task_id' => id } if id
+        return {} if @tool_ctx[:private_chat]
+      end
       if value.strip.match?(/\A(?:готово|готова|уже готово|что там|ну что|статус|ready|done)\s*[?!]*\z/i)
         id = replied_task_id
         return { 'task_id' => id } if id
@@ -915,7 +923,7 @@ module Agent
       scope = scope.where(message_thread_id: @tool_ctx[:forum_thread_id]) if @tool_ctx[:forum_chat] || @tool_ctx[:forum_thread_id]
       bodies = scope.limit(2).pluck(:body)
       return unless bodies.one?
-      ids = bodies.first.to_s.scan(/(?:задач[аеиу]?|task)\s*#\s*(\d+)/i).flatten.map(&:to_i).select(&:positive?).uniq
+      ids = bodies.first.to_s.scan(/(?:задач[аеиу]?|task|^Картинка(?= #\d+ · ))\s*#\s*(\d+)/i).flatten.map(&:to_i).select(&:positive?).uniq
       ids.one? ? ids.first : nil
     rescue => e
       alog :warn, "reply task lookup failed: #{e.class}"
@@ -931,6 +939,7 @@ module Agent
     end
 
     def status_only_request?
+      return true if @user_initiated && routing_text.strip.match?(SHORT_STATUS_QUESTION)
       task_status_request_args && request_clauses.size == 1 && !draw_requested? && !ImageGen::EditIntent.requested?(@text) &&
         !@text.to_s.match?(/(?:\s|\A)(?:и|затем|потом|также|and|then|пришли|поставь|включи)(?:\s|\z)/i)
     end
@@ -1450,6 +1459,9 @@ module Agent
         return JSON.generate(status: 'error', source: "tool.#{name}",
                              message: 'tools are disabled for this turn')
       end
+      if Agent::ToolRegistry.find(name)&.effect == :paid && status_only_request?
+        return 'Запрошен только статус. Не запускай новую платную задачу.'
+      end
       if name == 'knowledge_search' && @fact_search_rounds > MAX_FACT_SEARCH_ROUNDS
         return 'Поиск в памяти завершён. Ответь по найденному и скажи, чего не знаешь.'
       end
@@ -1527,8 +1539,9 @@ module Agent
 
       if name.to_s == 'generate_image' && existing_photo_lookup?
         @route_rejected = true
+        @photo_generation_blocked = true
         return JSON.generate(status: 'error', source: 'tool.generate_image',
-                             message: 'Запрошен поиск существующего фото, а не создание изображения.')
+                             message: 'Ищи готовое фото через google_search с media_type=photo или уточни, кого искать.')
       end
 
       if name.to_s == 'generate_image' && @user_initiated && (@photo_source_present || @explicit_photo_ids.any?) &&
@@ -2353,7 +2366,7 @@ module Agent
         return acknowledgement if acknowledgement
       end
       if !@answering_correction && @user_initiated && @last_action_tool == 'generate_image' &&
-         @latest_evidence.one? && image_only_request?
+         (@latest_evidence.one? || (@last_status_result && @compound_image_receipts.one?)) && image_only_request?
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement if acknowledgement
       end
@@ -2375,6 +2388,10 @@ module Agent
       end
       return @historical_edit_error if @historical_edit_error
       return @source_overflow_error if @source_overflow_error
+      if @photo_generation_blocked && !@photo_subject_matched && !@last_action_payload &&
+         text.to_s.match?(/(?:генератор|генераци|нарисова|сгенерир|generate_image)/i)
+        @photo_clarification = true
+      end
       return 'Уточни, чьё или какое фото нужно найти.' if @photo_clarification
       target_missing = if @expected_photo_ids.any?
         @expected_photo_ids.any? { |id| !@pixel_source_ids.include?(id) }

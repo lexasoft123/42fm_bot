@@ -125,6 +125,11 @@ class GptMaster
         report_provider_error('call_raw', response.code, detail)
         return nil
       end
+    rescue GptResponseStream::InvalidToolArguments
+      raise if recovering_stream
+      # No tool has been dispatched. Discard the entire malformed turn.
+      LOGGER.warn "#{tag}#call_raw: invalid tool arguments; retrying stream once"
+      recovering_stream = true
     rescue GptResponseStream::ProviderError => e
       codes = e.codes
       if codes.intersect?(STREAM_REFUSAL_CODES) || e.details['message'].to_s.match?(/content safety filter|content policy violation/i)
@@ -141,7 +146,7 @@ class GptMaster
   rescue GptResponseStream::Invalid => e
     took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
     LOGGER.warn "#{tag}#call_raw: #{e.message} took=#{took_ms}ms"
-    report_provider_error('call_raw', 200, e.message)
+    report_provider_error('call_raw', 200, e.message) unless e.is_a?(GptResponseStream::InvalidToolArguments)
     dump_gpt(method: 'call_raw', body: body, response: { 'unusable_200' => e.message }, stop: nil, took_ms: took_ms)
     nil
   rescue StandardError => e
@@ -272,6 +277,10 @@ class GptMaster
     progress.checkpoint! if progress.respond_to?(:checkpoint!)
     LOGGER.debug "#{tag}#call_raw: received a buffered response to a stream request" if response.code == 200 && !stream
     [response, stream&.result]
+  rescue GptResponseStream::InvalidToolArguments
+    record_usage('usage' => stream.usage) if @record_usage && stream.usage
+    raise GptResponseStream::Invalid, 'invalid incomplete turn' unless stream.tool_completion?
+    raise
   end
 
   def streaming_unsupported?(response)
@@ -516,7 +525,7 @@ class GptMaster
     return unless @chat_id && @report_errors
     # An event would call the same unfunded provider and cannot explain the
     # original failure. The caller already receives its normal fallback.
-    return if status == 402
+    return if status == 402 || @purpose == 'knowledge_review'
     Agent::ErrorReporter.report(
       chat_id: @chat_id,
       source: "gpt_master.#{method}",

@@ -38,7 +38,7 @@ module Agent
       limit_result = validate_limit(limit)
       return error_snapshot('invalid_limit', 'limit должен быть целым числом') unless limit_result[:valid]
 
-      scope = BackgroundTask.where(chat_id: chat_id).select(*SAFE_COLUMNS)
+      scope = BackgroundTask.where(chat_id: chat_id).select(*SAFE_COLUMNS, BackgroundTask::PAYMENT_FAILURE)
       unless forum_thread_id.equal?(OMITTED)
         # Missing/null topic identifies General on older and current producers.
         scope = scope.where(<<~SQL, forum_thread_id)
@@ -67,11 +67,10 @@ module Agent
     end
 
     # Deliberately excludes params/results, provider/model identifiers, URLs,
-    # prompts, external IDs and parent/internal event metadata. Every field is
-    # a compact indexed/typed lifecycle column; no JSON payload is parsed.
+    # prompts, external IDs and parent/internal event metadata.
     def serialize(task)
       phase = normalized_phase(task)
-      {
+      data = {
         id: task.id,
         type: task.task_type,
         status: task.status,
@@ -83,6 +82,8 @@ module Agent
         delivery: normalized_delivery(task, phase: phase),
         updated_at: task.updated_at&.utc&.iso8601,
       }
+      data[:failure_reason] = task.payment_failure if task.has_attribute?(:payment_failure) && task.payment_failure
+      data
     end
 
     def normalized_phase(task)
@@ -145,6 +146,7 @@ module Agent
       id = task[:id]
       phase = task[:phase]
       delivery = task[:delivery]
+      return "Задача ##{id} не выполнена. Сервис генерации требует оплаты." if task[:failure_reason] == 'payment_required'
       text = case phase
       when 'queued' then 'стоит в очереди'
       when 'processing' then 'выполняется'
@@ -204,6 +206,7 @@ module Agent
           user_text: JSON.generate(
             status: 'ok', found: true, count: tasks.length,
             task_ids: tasks.map { |task| task[:id] },
+            payment_required_task_ids: tasks.filter_map { |task| task[:id] if task[:failure_reason] == 'payment_required' },
             note: 'Подробные статусы находятся в структурированном поле items.'
           ),
           display_text: display_snapshot(snapshot)

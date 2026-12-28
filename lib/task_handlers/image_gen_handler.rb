@@ -185,7 +185,9 @@ class ImageGenTaskHandler
                                      input_images: editing ? images : nil,
                                      model: resolved_model_id)
     rescue => e
-      if e.is_a?(ModelProviderClient::HttpError) && e.status.is_a?(Integer) && e.status.between?(400, 499)
+      if e.is_a?(ModelProviderClient::HttpError) && e.status == 402
+        mark_failed_and_notify(task, api, 'payment_required', delivery_status: 'failed')
+      elsif e.is_a?(ModelProviderClient::HttpError) && e.status.is_a?(Integer) && e.status.between?(400, 499)
         mark_failed_and_notify(task, api, 'submit_rejected', provider_reason: e.message)
       else
         LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submit outcome unknown: #{e.class}: #{sanitized_error_message(e)}"
@@ -985,6 +987,7 @@ class ImageGenTaskHandler
     return ['submit', 'model_source_conflict'] if reason == 'image_model_source_conflict'
     return ['submit', 'edit_sources_unavailable'] if reason == 'edit_sources_unavailable'
     return ['submit', 'drawing_context_unavailable'] if reason == 'drawing_context_unavailable'
+    return ['submit', 'payment_required'] if reason == 'payment_required'
     return ['submit', 'provider_rejected'] if reason == 'submit_rejected'
     return ['submit', 'submit_outcome_unknown'] if reason == 'submit_outcome_unknown'
     return [nil, 'memory_sources_changed'] if reason == 'memory_sources_changed'

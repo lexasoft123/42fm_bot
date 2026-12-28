@@ -1,5 +1,6 @@
 require 'json'
 require 'set'
+require_relative '../task_handlers/task_delivery_errors'
 
 class KnowledgeBase
   # The single judge and the single deleter.
@@ -148,8 +149,10 @@ class KnowledgeBase
     def request_verdict(entries, chat_id:, purpose:, logger:, label: nil)
       # Block form: a string replacement would expand backreferences (\\1, \\&)
       # appearing in fact content and silently mangle the prompt.
-      raw = GptMaster.ask('', prompt: PROMPT.gsub('{ENTRIES}') { entries },
-                          setting: 'knowledge_review', chat_id: chat_id, purpose: purpose)
+      raw = TaskDeliveryErrors.with_connection_retry do
+        GptMaster.ask('', prompt: PROMPT.gsub('{ENTRIES}') { entries },
+                      setting: 'knowledge_review', chat_id: chat_id, purpose: purpose)
+      end
       return nil if raw.nil? || raw.strip.empty? || raw == 'жпт не жпт'
       verdict = JSON.parse(raw.gsub(/\A```(?:json)?\n?|\n?```\z/, '').strip)
       return verdict if verdict.is_a?(Hash)

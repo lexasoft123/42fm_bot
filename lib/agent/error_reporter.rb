@@ -80,6 +80,7 @@ module Agent
     def report_task_failure(task, source: 'background_task')
       return nil unless task
       return nil if %w[agent_event failure_notice].include?(task.task_type)
+      return nil if %w[knowledge_review knowledge_compact].include?(task.task_type) && !task.params_hash['notify']
       existing = existing_event_for(task)
       return existing if existing
 
@@ -130,7 +131,7 @@ module Agent
             user_notified: (true if user_notified),
             forum_thread_id: forum_thread_id,
             failure_stage: allowlisted_failure_value(failure_stage, %w[compose submit poll delivery persistence]),
-            failure_reason: allowlisted_failure_value(failure_reason, %w[moderation provider_rejected submit_outcome_unknown timeout provider_unavailable telegram_failed persistence_failed model_source_conflict edit_sources_unavailable drawing_context_unavailable prompt_unavailable model_unavailable unknown] + WEB_SEARCH_REPLY_FAILURES),
+            failure_reason: allowlisted_failure_value(failure_reason, %w[moderation payment_required provider_rejected submit_outcome_unknown timeout provider_unavailable telegram_failed persistence_failed model_source_conflict edit_sources_unavailable drawing_context_unavailable prompt_unavailable model_unavailable unknown] + WEB_SEARCH_REPLY_FAILURES),
           }.compact.to_json
         )
         parent_task&.update!(delivery_status: 'failed') if delivery_failure

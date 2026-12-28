@@ -138,6 +138,14 @@ class ImageJobStatusTest < BotTest
     assert_equal edits.first[:text], Message.find_by!(chat_id: -1001, message_id: 500).body
   end
 
+  def test_payment_failure_is_visible_on_shared_status
+    status = TelegramJobStatus.prepare(-1001, 31, nil)
+    @job.update!(telegram_job_status_id: status.id, telegram_status_message_id: nil, status: 'failed',
+                 result: { failure_reason: 'payment_required' }.to_json)
+    with_receipts { assert status.handoff(@api, activity: 'Думаю…', thread_id: 8) }
+    assert_includes @requests.last.last[:text], 'требует оплаты'
+  end
+
   def test_shared_status_without_a_published_preview_sends_only_one_message
     status = TelegramJobStatus.prepare(-1001, 31, nil)
     @job.update!(telegram_job_status_id: status.id, telegram_status_message_id: nil)

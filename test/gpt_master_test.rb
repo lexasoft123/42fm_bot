@@ -170,6 +170,17 @@ class GptMasterStreamTest < BotTest
     assert_equal [nil, 'Первые слова', 'Первые слова ответа', nil], previews
   end
 
+  def test_invalid_tool_json_retries_once_before_dispatch
+    events = [{ choices: [{ index: 0, delta: { tool_calls: [
+      { index: 0, id: 'tool-1', function: { name: 'weather', arguments: '{' } }
+    ] }, finish_reason: 'tool_calls' }] }, { choices: [], usage: { prompt_tokens: 8, completion_tokens: 2 } }, '[DONE]']
+    streamed_post(events) do |_request, requests|
+      assert_nil master('deepseek_override').call_raw(progress: ->(*) {}, tools: [{ type: 'function' }])
+      assert_equal 2, requests.length
+      assert_equal 16, ApiUsage.sum(:input_tokens)
+    end
+  end
+
   def test_openai_stream_reconstructs_text_reasoning_tools_and_usage
     events = [
       { choices: [{ index: 0, delta: { reasoning_content: 'внутренний текст' } }] },
@@ -219,6 +230,11 @@ class GptMasterStreamTest < BotTest
       refute request.key?('stream_options')
     end
     assert_equal [7, 5], ApiUsage.first.values_at(:input_tokens, :output_tokens)
+    events[6][:delta][:partial_json] = '[]'
+    streamed_post(events) do |_request, requests|
+      assert_nil master('agent').call_raw(progress: ->(*) {})
+      assert_equal 2, requests.length
+    end
   end
 
   def test_interrupted_stream_returns_no_completion

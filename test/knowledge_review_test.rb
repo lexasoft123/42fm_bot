@@ -89,6 +89,17 @@ class KnowledgeReviewTest < BotTest
                               config: cfg(**over), logger: Logger.new(IO::NULL))
   end
 
+  def test_pre_connection_failure_retries_only_the_verdict
+    a = make([1.0, 0.0], content: 'a')
+    b = make([1.0, 0.0], content: 'b')
+    FakeGptMaster.reply = lambda do |_prompt|
+      raise Net::OpenTimeout if FakeGptMaster.calls.one?
+      '{"merge":[],"delete":[]}'
+    end
+    run_review([[a.id, b.id]])
+    assert_equal 2, FakeGptMaster.calls.size
+  end
+
   def test_runs_without_compact_logger_defined
     refute defined?(COMPACT_LOGGER), 'meaningless if COMPACT_LOGGER is defined'
     a = make([1.0, 0.0], content: 'a'); b = make([1.0, 0.0], content: 'b')

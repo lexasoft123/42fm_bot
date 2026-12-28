@@ -54,3 +54,5 @@ Trap knowledge for the image-gen adapter layer (FLUX / Atlas Cloud / CloseRouter
 - **Recovery events cannot change success** — after a retrying generation is durably delivered/persisted and its parent marked done, `image_succeeded_after_retries` emission is best-effort. Rescue and sanitize any event-creation error; never let this secondary event re-raise into TaskRunner or alter the terminal parent state.
 - A local edit preserves unrequested details. For a full redraw or new variant, the shared composer uses the source as a reference and describes a visible change. The raw instruction and any explicit preservation constraints still apply.
 - For an edit requested in the current request, resolve the replied image's earlier user brief through its confirmed delivery in the same scope. The composer adopts it only for continuing or repeating that brief. Keep it out of tool authorization and model selection, and use the recorded user brief instead of the generated caption.
+
+- Treat a submit HTTP 402 as terminal `payment_required`. Only expose the fixed reason in notices and status replies. Never replay a paid request or switch providers on a balance failure.

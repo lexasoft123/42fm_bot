@@ -108,7 +108,7 @@ class TelegramJobStatus < ActiveRecord::Base
     return :synced if closed?
     return :retry if retry_at && retry_at > Time.now
 
-    tasks = jobs.order(:id).to_a
+    tasks = jobs.select(:id, :task_type, :status, :delivery_status, :lifecycle_phase, BackgroundTask::PAYMENT_FAILURE).order(:id).to_a
     return :unavailable if tasks.empty?
 
     body = ([activity.presence || '📋 Задачи'] + tasks.map { |task| line(task) }).join("\n")
@@ -192,6 +192,7 @@ class TelegramJobStatus < ActiveRecord::Base
 
   def line(task)
     label = LABELS.fetch(task.task_type, 'Задача')
+    return "#{label} ##{task.id} · сервис генерации требует оплаты" if task.payment_failure
     state = case task.status
     when 'failed' then task.delivery_status == 'delivered' ? 'доставлено, но не удалось сохранить' : 'ошибка'
     when 'cancelled' then 'отменено'

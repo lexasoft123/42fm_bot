@@ -7,6 +7,13 @@ class BackgroundTask < ActiveRecord::Base
   # the chat with a generic infrastructure error.
   NotificationTransitionPending = Class.new(StandardError)
 
+  # Project only this fixed reason, never provider text or result payloads.
+  PAYMENT_FAILURE = Arel.sql(<<~SQL.squish)
+    CASE WHEN task_type = 'image_generate' AND status = 'failed' AND json_valid(result)
+      THEN CASE WHEN json_extract(result, '$.failure_reason') = 'payment_required'
+        THEN 'payment_required' END END AS payment_failure
+  SQL
+
   LIFECYCLE_PHASES = %w[queued processing retrying delivering persisting_delivery completed failed cancelled].freeze
   DELIVERY_STATUSES = %w[unknown pending delivered failed].freeze
   AGENT_MEDIA_TYPES = %w[image_generate video_generate suno_generate suno_add_vocals suno_cover_audio
