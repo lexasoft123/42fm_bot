@@ -56,3 +56,5 @@ Trap knowledge for the image-gen adapter layer (FLUX / Atlas Cloud / CloseRouter
 - For an edit requested in the current request, resolve the replied image's earlier user brief through its confirmed delivery in the same scope. The composer adopts it only for continuing or repeating that brief. Keep it out of tool authorization and model selection, and use the recorded user brief instead of the generated caption.
 
 - Treat a submit HTTP 402 as terminal `payment_required`. Only expose the fixed reason in notices and status replies. Never replay a paid request or switch providers on a balance failure.
+
+- For a photo edit such as “поправь лицо”, distinguish supplied artistic details from claims about the reference person. Do not invent a memory dependency for a self-contained edit. Keep any declared dependency across retries and never promise a repeat command will bypass missing evidence.

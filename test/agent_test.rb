@@ -3788,6 +3788,47 @@ class RunnerTest < BotTest
     assert_equal 'Оба источника найдены.', build_runner(text: request, user: @user).run
   end
 
+  def test_described_face_edit_uses_replied_photo_without_a_biographical_lookup
+    calls = []
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid, handler: ->(args, ctx) {
+      calls << [args['edit_source'], ctx[:image][:data]]
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 81,
+                               task_type: 'image_generate', phase: :queued, user_text: 'В очереди')
+    })
+    FakeGptMaster.enqueue(anthropic_text('Сейчас поправлю.'))
+    runner = build_runner(text: 'Поправь лицо — круглые очки и усы, как у капитана', user: @user,
+                          image: { data: 'photo', media_type: 'image/jpeg' }, photo_source_present: true,
+                          reply_to_message_id: 42, photo_source_message_id: 42)
+    assert_match(/задача #81/i, runner.run)
+    assert_equal [[true, 'photo']], calls
+    assert_includes FakeGptMaster.calls.first[:messages].to_s, 'перечисленные пользователем'
+    refute ImageGen::EditIntent.requested?('Поправь меня, если ошибаюсь')
+    refute ImageGen::EditIntent.requested?('Не поправь лицо')
+  end
+
+  def test_unverified_photo_edit_never_promises_a_retry_or_drops_its_dependency
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid, evidence_arguments: %w[prompt],
+                                 handler: ->(*) { flunk 'unverified edit dispatched' })
+    args = { 'prompt' => 'Измени лицо по описанию из чата', 'edit_source' => true }
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', args.merge('routing' => { 'prerequisite' => 'read' })),
+                          anthropic_tool_call('generate_image', args, id: 'retry'),
+                          anthropic_text('Лимит инструментов иссяк. Повтори команду, и я всё сделаю.'))
+    runner = build_runner(text: 'Поправь лицо по описанию из чата', user: @user,
+                          image: { data: 'photo', media_type: 'image/jpeg' }, photo_source_present: true)
+    assert_equal Agent::ReadDependencies::UNAVAILABLE, runner.run
+  end
+
+  def test_unverified_single_edit_stops_before_the_extra_research_iterations
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'edit', effect: :paid,
+                                 handler: ->(*) { flunk 'unverified edit dispatched' })
+    args = { 'prompt' => 'Измени лицо', 'edit_source' => true, 'routing' => { 'prerequisite' => 'read' } }
+    FakeGptMaster.enqueue(*Array.new(Agent::Runner::MAX_ITERATIONS) { anthropic_tool_call('generate_image', args.dup) })
+    runner = build_runner(text: 'Поправь лицо. Добавь круглые очки и усы.', user: @user,
+                          image: { data: 'photo', media_type: 'image/jpeg' }, photo_source_present: true)
+    assert_equal Agent::ReadDependencies::UNAVAILABLE, runner.run
+    assert_equal Agent::Runner::MAX_ITERATIONS, FakeGptMaster.calls.size
+  end
+
   def test_attachment_only_edit_discards_model_invented_history_sources
     captured = nil
     Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(args, ctx) {
@@ -5215,8 +5256,10 @@ class RunnerTest < BotTest
                                  handler: ->(*) { flunk 'translation started an edit' })
     ['Переведи на английский: убери фон', 'Как перевести на английский: убери фон?', 'Переведи: нарисуй птицу'].each do |text|
       FakeGptMaster.enqueue(anthropic_text('Translation.'))
-      runner = build_runner(text: text, user: @user, image: { data: 'test-photo', media_type: 'image/jpeg' })
+      runner = build_runner(text: text, user: @user, image: { data: 'test-photo', media_type: 'image/jpeg' },
+                            photo_source_present: true)
       assert_equal 'Translation.', runner.run
+      refute_includes FakeGptMaster.calls.last[:messages].to_s, 'перечисленные пользователем'
     end
   end
 

@@ -397,6 +397,7 @@ module Agent
       (MAX_ITERATIONS + 3).times do |i|
         # If a late prerequisite check asked for sources, allow discovery, opening a page
         # and a fresh action proposal before the no-tool finalizer.
+        return ReadDependencies::UNAVAILABLE if i >= MAX_ITERATIONS && unverified_single_edit?
         break if i >= MAX_ITERATIONS && @pending_prerequisites.empty?
         @turn_iterations = i + 1
         @statistic_search_this_iteration = false
@@ -434,6 +435,7 @@ module Agent
         end
 
         if tool_calls.empty?
+          return ReadDependencies::UNAVAILABLE if unverified_single_edit?
           text = extract_text(raw)
           if @video_mode_retry
             if !@video_mode_nudged && i < MAX_ITERATIONS - 1 && tool_offered?(tools, 'generate_video')
@@ -1231,6 +1233,12 @@ module Agent
             !@excluded_tools.include?('hindsight_recall') && HindsightMemory.clauses(@text) &&
             HindsightMemory.available_for_lookup?(@chat_id)
         content += "\n\n[Если вопрос о памяти чата, проверь обе части отдельно. Для каждой найди запись, которая прямо указывает нужное действие, предмет или слова нужного участника. Общее имя или тема в нескольких записях этого не подтверждают. Когда обе части подтверждены, ответь сразу. Если для какой-то части такой записи нет, поищи недостающее в памяти чата перед итоговым ответом (hindsight_recall или knowledge_search). Если поиск не помог, дай подтверждённую часть и кратко укажи, что осталось неизвестным.]"
+      end
+      if @tools_enabled && @photo_source_present && direct_image_edit_request? && ImageGen::EditIntent.requested?(@text)
+        content += "\n[При правке исходного фото перечисленные пользователем детали — художественные указания. " \
+                   "Если их достаточно, сразу вызови generate_image с edit_source=true без поиска по памяти и routing.prerequisite. " \
+                   "Сравнение с человеком само по себе не требует биографической проверки. Не утверждай реальное сходство и не додумывай черты. " \
+                   "Если нужны сведения из чата или другой снимок, сначала получи их и сохрани зависимость от источника.]"
       end
       if @photo_source_present && !@pixels_available
         content += "\n\n[Фото присутствовало, но его пиксели недоступны модели. Не утверждай, что видишь его содержимое.]"
@@ -2532,6 +2540,12 @@ module Agent
       end
       quantity = Regexp.escape(normalize.call(value).strip)
       normalize.call(page).match?(/(?<![\p{L}\d.,+\p{Sc}-])#{quantity}(?![\p{L}\d%‰°\/]|[.,]\d)/)
+    end
+
+    def unverified_single_edit?
+      @pending_prerequisites[['generate_image']] == 'read' && @pending_prerequisites.one? &&
+        !@last_action_payload && @photo_source_present && direct_image_edit_request? &&
+        !compound_image_reply? && !factual_search_required? && !task_status_request_args
     end
 
     def image_only_request?

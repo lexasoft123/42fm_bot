@@ -443,6 +443,8 @@ Interactive turns with reply progress use SSE for ordinary tool-loop calls and i
 
 Existing-photo searches omit the generation tool and reject fabricated generation calls. If the model blames a generator that never ran, the bot asks which photo to find.
 
+For edits of an attached or replied photo, the agent treats user-specified changes as creative instructions. A comparison alone does not establish a person’s actual appearance. When an edit depends on chat evidence, retries keep that requirement. An unresolved single edit stops at the normal iteration limit and reports that no job started.
+
 A drawing brief mentioning a queue and GPT Image does not trigger a task lookup. A separate status question in the same request still does. Atlas content safety rejections show a moderation notice in the shared status and task lookup.
 
 Short follow-ups such as “И где?” and “Что за ошибка?” use the replied task number or recent private-chat jobs. Status-only questions cannot start paid tools. A single queued image still gets its own receipt after a status lookup. The archive recap accepts “нафлудили на N сообщений” with the same 300-message limit as explicit recent windows.
