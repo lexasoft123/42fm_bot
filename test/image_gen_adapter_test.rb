@@ -602,6 +602,7 @@ class AtlasAdapterTest < Minitest::Test
 
   def test_poll_classifies_explicit_atlas_content_rejections
     messages = [
+      'The request was rejected by the content safety policy. Please adjust the prompt or the reference images and try again.',
       'Green net check rejected image (input)',
       'Green net check rejected image (output)',
       'Content violates platform security policy and has been blocked. Please adjust your prompt or reference media and try again.',

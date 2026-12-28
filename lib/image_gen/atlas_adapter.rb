@@ -132,7 +132,7 @@ module ImageGen
         reason = safe(data['error'].to_s)[0, 400]
         LOGGER.warn("AtlasAdapter: prediction #{safe(external_id)} failed: #{reason}")
         result = { failed: true, error: reason }
-        if reason.match?(/\A(?:Green net check rejected image \((?:input|output)\)\z|Content violates platform security policy and has been blocked(?:\.|\z))/i)
+        if reason.match?(/\A(?:Green net check rejected image \((?:input|output)\)\z|The request was rejected by the content safety policy(?:\.|\z)|Content violates platform security policy and has been blocked(?:\.|\z))/i)
           result[:failure_reason] = 'moderation'
         end
         result

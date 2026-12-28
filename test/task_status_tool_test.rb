@@ -33,6 +33,9 @@ class TaskStatusToolTest < BotTest
     result = call_result({ 'task_id' => task.id })
     assert_includes result.display_text, 'требует оплаты'
     refute_includes result.user_text, 'secret'
+    task.update!(result: { failure_reason: 'moderation', error: 'secret' }.to_json)
+    assert_includes call_result.display_text, 'фильтром содержимого'
+    refute_includes call_result.user_text, 'secret'
     task.update!(result: 'invalid')
     refute_includes call_result.display_text, 'оплаты'
   end

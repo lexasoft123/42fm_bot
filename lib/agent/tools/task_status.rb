@@ -38,7 +38,7 @@ module Agent
       limit_result = validate_limit(limit)
       return error_snapshot('invalid_limit', 'limit должен быть целым числом') unless limit_result[:valid]
 
-      scope = BackgroundTask.where(chat_id: chat_id).select(*SAFE_COLUMNS, BackgroundTask::PAYMENT_FAILURE)
+      scope = BackgroundTask.where(chat_id: chat_id).select(*SAFE_COLUMNS, BackgroundTask::IMAGE_FAILURE_REASON)
       unless forum_thread_id.equal?(OMITTED)
         # Missing/null topic identifies General on older and current producers.
         scope = scope.where(<<~SQL, forum_thread_id)
@@ -82,7 +82,7 @@ module Agent
         delivery: normalized_delivery(task, phase: phase),
         updated_at: task.updated_at&.utc&.iso8601,
       }
-      data[:failure_reason] = task.payment_failure if task.has_attribute?(:payment_failure) && task.payment_failure
+      data[:failure_reason] = task.image_failure_reason if task.has_attribute?(:image_failure_reason) && task.image_failure_reason
       data
     end
 
@@ -147,6 +147,7 @@ module Agent
       phase = task[:phase]
       delivery = task[:delivery]
       return "Задача ##{id} не выполнена. Сервис генерации требует оплаты." if task[:failure_reason] == 'payment_required'
+      return "Задача ##{id} не выполнена. Запрос отклонён фильтром содержимого." if task[:failure_reason] == 'moderation'
       text = case phase
       when 'queued' then 'стоит в очереди'
       when 'processing' then 'выполняется'
@@ -206,6 +207,7 @@ module Agent
           user_text: JSON.generate(
             status: 'ok', found: true, count: tasks.length,
             task_ids: tasks.map { |task| task[:id] },
+            moderation_task_ids: tasks.filter_map { |task| task[:id] if task[:failure_reason] == 'moderation' },
             payment_required_task_ids: tasks.filter_map { |task| task[:id] if task[:failure_reason] == 'payment_required' },
             note: 'Подробные статусы находятся в структурированном поле items.'
           ),

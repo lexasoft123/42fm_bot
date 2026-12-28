@@ -259,6 +259,8 @@ class SunoHandlerChainTest < BotTest
   end
 
   def test_voice_revision_covers_one_provider_take_and_never_rebills_a_source_rejection
+    missing_settings = !Settings.respond_to?(:suno)
+    Settings.define_singleton_method(:suno) { {} } if missing_settings
     params = { title: 'Night train', prior_lyrics: FULL_SONG, performance_only: true, model: 'V6_1',
       controls: { vocal_gender: 'm', variety: 0 }, source_style: 'organ, snare',
       cover_source: { task_id: 'prior', audio_id: 'second' }, forum_thread_id: 7, prompt_context: '[]' }
@@ -286,6 +288,8 @@ class SunoHandlerChainTest < BotTest
     assert_equal ['failure_notice'], BackgroundTask.where(parent_task_id: task.id).pluck(:task_type)
     assert_equal 'cover-task', task.reload.external_id
     assert_equal 'failed', task.status
+  ensure
+    Settings.singleton_class.send(:remove_method, :suno) if missing_settings
   end
 
   def test_score_cover_sends_original_bytes_and_never_resends_from_receipt

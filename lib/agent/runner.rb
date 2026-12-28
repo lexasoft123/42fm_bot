@@ -42,7 +42,7 @@ module Agent
     EMPTY_REPLY_NUDGE = 'Ответ на запрос пользователя не дошёл — текста не было. Ответь сейчас: ' \
                         'если нужен инструмент, вызови его; иначе дай текстовый ответ по-русски.'.freeze
     SAFE_FAILURE_REPLY = 'Не смог нормально оформить ответ — попробуй ещё раз.'.freeze
-    UNKNOWN_STATUS_REPLY = 'Не могу подтвердить текущий статус задачи — сначала нужно проверить его через task_status.'.freeze
+    UNKNOWN_STATUS_REPLY = 'Не могу подтвердить текущий статус задачи.'.freeze
     PHOTO_MEDIA_TERM = /(?<![[:alpha:]])(?:фотографи(?:я|ю|и|й|ям|ями|ях)|фото|фотк(?:а|и|у|е|ой|ам|ами|ах)|картинк(?:а|и|у|е|ой|ам|ами|ах)|картинок|изображени(?:е|я|ю|ем|и|й|ями|ям|ях)|photos?|images?|pictures?)(?![[:alpha:]])/i
     PHOTO_LOOKUP_PREFIX = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:найди|поищи|погугли|ищи|find|search|google|фото|photos?)(?![[:alpha:]])/i
     PHOTO_FACT_QUESTION = /(?:кто|когда|где|сколько|почему|в\s+како[йем]|who|when|where|how)(?![[:alpha:]])/i
@@ -907,8 +907,17 @@ module Agent
       explicit_status = /(?:статус|состоян|прогресс|очеред|выполня|обрабаты|достав|что\s+(?:там\s+)?с|(?:как|где)\s+(?:там\s+)?(?:задач|генераци|картинк|изображени|видео|песн|трек|кавер|аудио)|\b(?:status|state|progress|queued|running|processing|delivered)\b|\b(?:how|where)\s+is\b|\bwhat(?:'s|\s+is)\s+happening\s+with\b)/i
       completion = /(?:готов|заверш|сделан|закончен|упал|ошибк)\w*|\b(?:done|ready|finished|complete|failed)\b/i
       request_frame = /\?|(?:^|\s)(?:проверь|скажи|покажи|узнай|что|как|где|есть\s+ли|готова?\s+ли)\b|\b(?:check|show|tell|is|are|was|were|what|how|where)\b/i
-      return unless value.match?(subject)
-      return unless value.match?(explicit_status) || (value.match?(completion) && value.match?(request_frame))
+      # Keep scene details and model names out of a separate status question.
+      creation = /#{DRAW_DIRECTIVE}|(?:сгенерируй|создай|draw|generate|create)\b/i
+      parts = [value]
+      if value.match?(creation)
+        parts = value.split(/[\n;]+|(?<=[.!?])\s+|,\s*|\s+(?:и|затем|and|then)\s+/i).select do |part|
+          !part.match?(creation) && (part.match?(request_frame) || part.match?(/\A\s*(?:какой статус|статус|прогресс|status|progress)\b/i))
+        end
+      end
+      return unless parts.any? do |part|
+        part.match?(subject) && (part.match?(explicit_status) || (part.match?(completion) && part.match?(request_frame)))
+      end
 
       ids = value.scan(/(?:задач[[:alpha:]]*|task)\s*#?\s*(\d+)|#\s*(\d+)/i)
                  .flatten.compact.map(&:to_i).select(&:positive?).uniq

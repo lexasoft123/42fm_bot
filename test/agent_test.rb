@@ -4547,6 +4547,30 @@ class RunnerTest < BotTest
     assert_equal [{}, {}], calls
   end
 
+  def test_scene_queue_does_not_fetch_unrelated_jobs
+    calls = []
+    register_watchdog_task_status(calls)
+    Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', effect: :paid, handler: ->(_, ctx) {
+      calls << :draw
+      task = BackgroundTask.enqueue_agent_media!(ctx, task_type: 'image_generate', max_attempts: 6, params: {})
+      Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: task.id,
+                               task_type: 'image_generate', phase: :queued, user_text: 'В очереди')
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'очередь в кино' }),
+                          anthropic_text('Поставил в очередь.'))
+    request = 'Нарисуй заснеженную Москву: у кинотеатра стоит очередь за билетами. Используй GPT Image'
+    runner = build_runner(text: request, user: @user, message_id: 471, telegram_job_status: {})
+    assert_equal '', runner.telegram_answer(runner.run)
+    assert_equal 'image_generate', TelegramJobStatus.for_request(100, 471).jobs.sole.task_type
+    assert_equal [:draw], calls
+    assert_nil build_runner(text: 'Нарисуй картинку. Люди стоят в очереди.', user: @user).send(:task_status_request_args)
+    assert_nil build_runner(text: 'Нарисуй Москву, на картинке очередь за билетами.', user: @user).send(:task_status_request_args)
+    multiple = build_runner(text: 'Нарисуй кота и проверь статус задач #42 и #43', user: @user)
+    assert_nil multiple.send(:task_status_request_args)
+    mixed = build_runner(text: 'Нарисуй очередь и проверь статус задачи #42', user: @user)
+    assert_equal({ 'task_id' => 42 }, mixed.send(:task_status_request_args))
+  end
+
   def test_status_watchdog_checks_explicit_russian_task_id
     calls = []
     register_watchdog_task_status(calls)
