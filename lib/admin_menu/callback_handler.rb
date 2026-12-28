@@ -81,7 +81,7 @@ module AdminMenu
 
     def post_mutation_view(action, api = nil)
       case action.view
-      when :toggle_auth, :toggle_auth_confirm, :toggle_audio
+      when :toggle_auth, :toggle_auth_confirm, :toggle_audio, :set_engine
         Views.chat_detail(chat_id: action.params[:chat_id], api: api)
       when :user_toggle
         Views.user_detail(uid: action.params[:uid])
@@ -116,6 +116,11 @@ module AdminMenu
         return '❌ чат не найден' unless chat
         chat.update!(authorized: !chat.authorized)
         chat.authorized ? '✓ авторизован' : '✓ деавторизован'
+      when :set_engine
+        chat = Chat.find_by(chat_id: action.params[:chat_id])
+        return '❌ чат не найден' unless chat
+        chat.update!(agent_engine: action.params.fetch(:engine))
+        "✓ Движок агента: #{chat.agent_engine == 'v2' ? 'V2' : 'Legacy'}"
       when :toggle_audio
         chat = Chat.find_by(chat_id: action.params[:chat_id])
         return '❌ чат не найден' unless chat

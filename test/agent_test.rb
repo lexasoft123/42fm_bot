@@ -11,6 +11,7 @@ require_relative '../lib/command_result'
 require_relative '../lib/command_context'
 require_relative '../lib/agent/tool_registry'
 require_relative '../lib/agent/runner'
+require_relative 'agent_engine_helper'
 require_relative '../lib/agent/tools/task_status'
 require_relative '../lib/agent/tools/rules'
 require_relative '../lib/rate_limiter'
@@ -105,7 +106,8 @@ module AgentTestHelpers
     { 'content' => [{ 'type' => 'text', 'text' => text }] }
   end
 
-  def anthropic_tool_call(name, input, id: 'call_1')
+  def anthropic_tool_call(name, input, id: nil)
+    id ||= "call_#{@next_call = @next_call.to_i + 1}"
     { 'content' => [{ 'type' => 'tool_use', 'id' => id, 'name' => name, 'input' => input }] }
   end
 
@@ -134,12 +136,42 @@ module AgentTestHelpers
     ImageGen::Catalog.instance_variable_set(:@all, nil)
   end
 
+  # The scripted tools used to accept arguments they never advertised.
+  # Give these doubles contracts without loading network or media handlers.
+  MOCK_FIELDS = {
+    'capture' => %w[query count], 'compose_song' => %w[theme lyrics], 'echo' => %w[msg],
+    'fetch_page' => %w[url], 'google_search' => %w[query media_type],
+    'generate_image' => %w[prompt model edit_source source_message_ids reference_ids request],
+    'hindsight_recall' => %w[target], 'horoscope' => %w[sign], 'knowledge_search' => %w[query],
+    'load_messages' => %w[anchor_id message_id], 'make_award' => %w[recipient reason],
+    'radio_remove' => %w[ids], 'radio_search' => %w[query], 'radio_request' => %w[query],
+    'task_status' => %w[task_id limit], 'view_image' => %w[message_id], 'weather' => %w[city]
+  }.freeze
+
+  def declare_mock_fields
+    Agent::ToolRegistry.tools.each do |tool|
+      next unless tool.parameters.empty? && MOCK_FIELDS.key?(tool.name)
+
+      tool.parameters = MOCK_FIELDS.fetch(tool.name).to_h do |name|
+        spec = case name
+               when 'ids', 'source_message_ids' then { type: 'array', items: { type: 'integer' } }
+               when 'reference_ids' then { type: 'array', items: { type: 'string' } }
+               when 'edit_source' then { type: 'boolean' }
+               when 'count', 'anchor_id', 'task_id', 'message_id', 'limit' then { type: 'integer' }
+               else { type: 'string' }
+               end
+        [name, spec.merge(optional: true)]
+      end
+    end
+  end
+
   def build_runner(text:, user:, **opts)
+    declare_mock_fields
     defaults = {
       context: '[]', knowledge: '', radio: nil,
       chat_id: 100, api: nil, image: nil, phrase: nil
     }
-    Agent::Runner.new(**defaults.merge(opts).merge(text: text, user: user))
+    TEST_ENGINE.new(**defaults.merge(opts).merge(text: text, user: user))
   end
 
   def build_ctx(cmd:, user:, message: nil, bot: nil)
@@ -931,7 +963,7 @@ class RunnerTest < BotTest
   def test_write_runs_with_the_arguments_from_the_original_call
     executed = []
     Agent::ToolRegistry.register(name: 'publish_note', effect: :write, description: 'publish a note',
-      parameters: { 'notify' => { type: 'boolean' } },
+      parameters: { 'notify' => { type: 'boolean' }, 'target' => { type: 'string' } },
       handler: ->(args, _) { executed << [args, FakeGptMaster.calls.size]; 'ok' })
     args = { 'target' => 'club', 'notify' => true }
     FakeGptMaster.enqueue(anthropic_tool_call('publish_note', args), anthropic_text('Готово.'))
@@ -1195,7 +1227,7 @@ class RunnerTest < BotTest
     calls = []
     read = lambda do |query, chat_id:, **|
       calls << [chat_id, query]
-      [OpenStruct.new(id: 101, topic: 'Радио', content: 'На Маяке первый эфир вела Лада.')]
+      [Knowledge.create!(chat_id: chat_id, topic: 'Радио', content: 'На Маяке первый эфир вела Лада.')]
     end
     HindsightMemory.stub(:search_facts, read) { assert_equal 'Вела Лада.', runner.run }
     assert_equal [[100, 'ведущий первого эфира на Маяке']], calls
@@ -1223,10 +1255,12 @@ class RunnerTest < BotTest
   end
 
   def test_offline_parallel_fact_lookup_keeps_synthesis_of_successful_sibling
+    fact = Knowledge.create!(chat_id: 100, topic: 'Эфир', content: 'Мира ведёт утренний эфир.')
+    ref = [fact.id, Digest::SHA256.hexdigest(fact.topic + "\0" + fact.content)]
     Settings._settings.knowledge = { 'hindsight_chat_id' => 100, 'hindsight_fact_search' => true }
     Agent::ToolRegistry.register(name: 'knowledge_search', effect: :external_read, description: 'facts', handler: ->(args, ctx) {
       next HindsightMemory::OFFLINE if args['query'] == 'дата'
-      ctx.fetch(:record_fact_search).call([[1, 'hash']])
+      ctx.fetch(:record_fact_search).call([ref])
       '[Эфир] Мира ведёт утренний эфир.'
     })
     calls = %w[ведущая дата].map { |q| { id: q, name: 'knowledge_search', input: { 'query' => q } } }
@@ -1554,7 +1588,7 @@ class RunnerTest < BotTest
       page
     })
     calls = %w[annual-share alternate-search].map do |query|
-      { id: query, name: 'google_search', input: { 'routing' => { 'single_public_statistic' => true }, 'query' => query, 'media_type' => 'text' } }
+      { id: query.tr(' ', '_'), name: 'google_search', input: { 'routing' => { 'single_public_statistic' => true }, 'query' => query, 'media_type' => 'text' } }
     end
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('fetch_page', { 'url' => url }),
                           anthropic_text(JSON.generate(value: '7.4%', source: url)))
@@ -1590,7 +1624,7 @@ class RunnerTest < BotTest
       'Census population: 125000.'
     })
     calls = ['general overview', 'census population'].map do |query|
-      { id: query, name: 'google_search', input: { 'routing' => { 'single_public_statistic' => query == 'census population' }, 'query' => query, 'media_type' => 'text' } }
+      { id: query.tr(' ', '_'), name: 'google_search', input: { 'routing' => { 'single_public_statistic' => query == 'census population' }, 'query' => query, 'media_type' => 'text' } }
     end
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text(JSON.generate(value: '125000', source: statistic)))
     runner = build_runner(text: 'Какая численность населения по переписи?', user: @user)
@@ -3122,13 +3156,13 @@ class RunnerTest < BotTest
   end
 
   def test_coordinated_photo_subjects_cannot_be_dropped
+    searches = []
+    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(args, _c) { searches << args; 'sent' })
     runner = build_runner(text: 'найди фото Земфиры и Ренаты', user: @user)
     subject = runner.send(:photo_lookup_subject)
     refute runner.send(:photo_query_matches_subject?, subject, 'Земфиры')
     assert runner.send(:photo_query_matches_subject?, subject, 'фото Земфиры и Ренаты')
     assert runner.send(:existing_photo_lookup?)
-    searches = []
-    Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(args, _c) { searches << args; 'sent' })
     FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Земфира', 'media_type' => 'photo' }), anthropic_text('Фото отправил.'))
     assert_match(/Уточни/, runner.run)
     assert_empty searches
@@ -5369,7 +5403,7 @@ class RunnerTest < BotTest
   def test_attached_image_direct_dispatch_error_returns_to_agent_loop
     Agent::ToolRegistry.register(
       name: 'generate_image', description: 'Make a picture',
-      parameters: { 'prompt' => { type: 'string' } },
+      parameters: { 'prompt' => { type: 'string' }, 'edit_source' => { type: 'boolean', optional: true } },
       handler: ->(_args, _ctx) { raise 'image backend exploded' }
     )
     FakeGptMaster.enqueue(
@@ -5788,11 +5822,16 @@ class RunnerTest < BotTest
     end
   end
 
+  def song_input(title)
+    { 'title' => title, 'theme' => title.downcase, 'vocal_timing' => 'standard', 'performance_only' => false,
+      'negative_tags' => '', 'artist' => '', 'genre' => '', 'with_cover_art' => false }
+  end
+
   def test_unscoped_duplicate_song_calls_keep_the_first_receipt
     require_relative '../lib/rate_limiter'
     stub_settings!(auth: {}, suno: { 'model' => 'V6_1_WILD' })
     load File.expand_path('../lib/agent/tools/suno.rb', __dir__)
-    calls = %w[Море Лес].map { |title| { name: 'compose_song', id: title, input: { 'title' => title } } }
+    calls = %w[Море Лес].map { |title| { name: 'compose_song', id: title, input: song_input(title) } }
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), nil)
     runner = build_runner(text: 'Спой две песни про море и лес.', user: @user, message_id: 501)
     reply = runner.run
@@ -5812,7 +5851,7 @@ class RunnerTest < BotTest
     ]
     cases.each_with_index do |(text, requested), index|
       FakeGptMaster.reset!
-      args = { 'title' => 'Маяк', 'theme' => 'маяк', 'model' => 'v6_1', 'max_mode' => requested }.compact
+      args = song_input('Маяк').merge('model' => 'v6_1', 'max_mode' => requested).compact
       FakeGptMaster.enqueue(anthropic_tool_call('compose_song', args))
       reply = build_runner(text: text, user: @user, chat_id: 100 + index, message_id: 501).run
       assert_equal [:call_raw], FakeGptMaster.calls.map { |call| call[:method] }
@@ -6044,6 +6083,7 @@ class GptChatExecuteTest < BotTest
 
   def setup
     super
+    Chat.create!(chat_id: 100, agent_engine: 'v2') if TEST_ENGINE != Agent::Runner
     @saved_tools = Agent::ToolRegistry.instance_variable_get(:@tools)&.dup || []
     Agent::ToolRegistry.instance_variable_set(:@tools, [])
     @original_gpt_master = ::GptMaster
@@ -6117,6 +6157,7 @@ class GptChatExecuteTest < BotTest
     Agent::ToolRegistry.register(name: 'knowledge_search', description: 'chat memory', handler: ->(*) { flunk 'the local lookup already loaded the facts' })
     fact = 'Нанодед — участник чата, который ведёт рубрику про старые синтезаторы.'
     Knowledge.create!(chat_id: 100, topic: 'Нанодед и синтезаторы', content: fact)
+    Message.create!(chat_id: 100, message_id: 10, message_thread_id: 20, user_uid: @user.uid, body: fact) if TEST_ENGINE != Agent::Runner
     ['', ',', ':'].each_with_index do |punctuation, index|
       FakeGptMaster.reset!
       FakeGptMaster.enqueue(
@@ -6175,6 +6216,10 @@ class GptChatExecuteTest < BotTest
     assert_equal ['значение слова прапор'], queries
 
     Knowledge.create!(chat_id: 100, topic: 'local_member aka прапор', content: 'Так зовут участника этого чата.')
+    # The V2 forum lookup needs evidence in this topic. The bank has no topic IDs.
+    if TEST_ENGINE != Agent::Runner
+      Message.create!(chat_id: 100, message_id: 11, message_thread_id: 20, user_uid: @user.uid, body: 'local_member aka прапор')
+    end
     FakeGptMaster.enqueue(anthropic_text('Это прозвище участника.'))
     assert_equal 'Это прозвище участника.', execute_lookup('бот поищи про прапора', message_id: 12, thread_id: 20, forum_chat: true).payload
     assert_equal ['значение слова прапор'], queries
@@ -6357,8 +6402,9 @@ class GptChatExecuteTest < BotTest
   end
 
   def execute_lookup(text, message_id: 11, thread_id: nil, forum_chat: false)
+    declare_mock_fields
     chat = OpenStruct.new(id: 100, type: 'supergroup', is_forum: forum_chat)
-    msg = OpenStruct.new(text: text, message_id: message_id, message_thread_id: thread_id, chat: chat)
+    msg = OpenStruct.new(text: text, message_id: message_id, message_thread_id: thread_id, chat: chat, from: OpenStruct.new(id: @user.uid))
     ctx = CommandContext.new(message: msg, user: @user, chat_id: 100, cmd: text)
     Commands::GptChat.new(ctx).execute
   end

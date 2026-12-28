@@ -8,6 +8,7 @@ require_relative '../lib/settings'
 require_relative '../lib/gpt_master'
 require_relative '../lib/agent/tool_registry'
 require_relative '../lib/agent/runner'
+require_relative 'agent_engine_helper'
 require_relative '../lib/telegram_file'
 require_relative '../lib/chat_context'
 require_relative '../lib/agent/tools/view_image'
@@ -65,7 +66,7 @@ module ViewImageTestHelpers
   def build_runner(text:, user:, **opts)
     defaults = { context: '[]', knowledge: '', radio: nil,
                  chat_id: 100, api: nil, image: nil, phrase: nil }
-    Agent::Runner.new(**defaults.merge(opts).merge(text: text, user: user))
+    TEST_ENGINE.new(**defaults.merge(opts).merge(text: text, user: user))
   end
 end
 
@@ -452,7 +453,7 @@ class RunnerImageInjectionTest < BotTest
 
   def test_question_about_delivered_image_recovers_only_the_replied_pixels
     inspected = []
-    Agent::ToolRegistry.register(name: 'view_image', description: 'view', handler: ->(args, ctx) {
+    Agent::ToolRegistry.register(name: 'view_image', description: 'view', parameters: { 'message_id' => { type: 'integer' } }, handler: ->(args, ctx) {
       inspected << [args['message_id'], ctx[:chat_id], ctx[:forum_thread_id]]
       Agent::ToolResult.image(user_text: 'ok', image: IMG)
     })
@@ -468,7 +469,7 @@ class RunnerImageInjectionTest < BotTest
   end
 
   def test_empty_vision_budget_gets_one_tool_free_retry_without_reasoning
-    Agent::ToolRegistry.register(name: 'view_image', description: 'view',
+    Agent::ToolRegistry.register(name: 'view_image', description: 'view', parameters: { 'message_id' => { type: 'integer' } },
                                  handler: ->(*_args) { flunk 'a recovery must not load another image' })
     exhausted = openai_text('')
     exhausted.fetch('choices').first['finish_reason'] = 'length'
@@ -485,7 +486,7 @@ class RunnerImageInjectionTest < BotTest
 
   def test_linked_photo_can_recover_after_a_successful_scoped_view
     viewed = []
-    Agent::ToolRegistry.register(name: 'view_image', description: 'view', effect: :external_read,
+    Agent::ToolRegistry.register(name: 'view_image', description: 'view', parameters: { 'message_id' => { type: 'integer' } }, effect: :external_read,
                                  handler: ->(args, _) {
                                    viewed << args.fetch('message_id')
                                    Agent::ToolResult.image(user_text: 'ok', image: IMG)

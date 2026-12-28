@@ -290,6 +290,29 @@ class AgentEventDeliverySuppressionTest < BotTest
     assert_equal 'delivered', task.reload.delivery_status
   end
 
+  def test_v2_runtime_error_uses_selected_engine_without_tools_or_retry_on_legacy
+    require_relative '../lib/agent_v2'
+    Chat.create!(chat_id: CHAT, agent_engine: 'v2')
+    [91, nil].each do |topic|
+      api = FakeApi.new
+      event = handler
+      event.define_singleton_method(:get_relevant_knowledge) { |*| raise 'unexpected topic memory lookup' }
+      event.define_singleton_method(:get_chat_context) do |_, thread_id:, forum_chat:|
+        raise 'unscoped context' unless forum_chat && thread_id == topic
+        '[]'
+      end
+      captured = nil
+      factory = ->(**options) { captured = options; OpenStruct.new(run: 'Уже проверяю.') }
+      AgentV2::Engine.stub(:new, factory) do
+        assert_equal :done, event.call(event_task(user_notified: false, forum_thread_id: topic), api)
+      end
+      assert_equal 0, FakeRunner.calls
+      assert_equal [false, false, false, topic, true],
+        captured.values_at(:tools_enabled, :user_initiated, :report_errors, :forum_thread_id, :forum_chat)
+      assert_equal [topic], api.calls.map { |call| call[:message_thread_id] }
+    end
+  end
+
   def test_unnotified_event_reply_stays_in_forum_thread
     task = event_task(user_notified: false, forum_thread_id: 92)
     api = FakeApi.new

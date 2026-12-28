@@ -17,10 +17,6 @@ module Settings
 
     missing = REQUIRED_KEYS - data.keys
     raise "Missing required settings keys: #{missing.join(', ')}" unless missing.empty?
-    ids = data.fetch('chat_gpt').fetch('agent_v2_chat_ids', [])
-    unless ids.is_a?(Array) && ids.all? { |id| id.is_a?(Integer) && !id.zero? }
-      raise 'chat_gpt.agent_v2_chat_ids must be an array of nonzero integer Telegram chat IDs'
-    end
     provider = data.dig('chat_gpt', 'providers', 'refuseless')
     if provider
       key = ENV['REFUSELESS_API_KEY'].to_s.strip

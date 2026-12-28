@@ -28,7 +28,7 @@ module ChatContext
 
     # nil leaves the regular route available. A result keeps the lookup in
     # chat even if memory has no matches.
-    def self.resolve(request, history:, chat_id:, message_id:)
+    def self.resolve(request, history:, chat_id:, message_id:, topic_only: false)
       return if photo_history_request?(request) || video_history_request?(request)
 
       lookup = LOOKUP.match(request.to_s)
@@ -62,19 +62,25 @@ module ChatContext
       token = /(?<![[:alnum:]_])(?:#{Regexp.escape(subject)}|#{Regexp.escape(stem)}(?:#{CYRILLIC_ENDING.source})?)(?![[:alnum:]_])/i
       return unless explicit_memory || recent_mention?(history, token, message_id)
 
-      ranked = HindsightMemory.search_facts(subject, chat_id: chat_id, top_k: MATCH_LIMIT)
-      matching = if ranked
-        ranked.filter_map { |row| [row.topic, row.content] if row.topic.match?(token) || row.content.match?(token) }
-      else
-        matching_facts(chat_id, stem, token)
-      end
       alias_match = /#{ALIAS_LABEL}\s*[:=—–-]?\s*['"«“]?#{token}/i
-      aliases, related = matching.partition do |topic, fact|
-        [topic, fact].any? { |text| text.to_s.match?(alias_match) }
-      end
-      return if !explicit_memory && aliases.empty?
+      if topic_only
+        # History is scoped by Telegram topic. Neither fact store has topic provenance.
+        return unless explicit_memory || recent_mention?(history, alias_match, message_id)
+        facts = []
+      else
+        ranked = HindsightMemory.search_facts(subject, chat_id: chat_id, top_k: MATCH_LIMIT)
+        matching = if ranked
+          ranked.filter_map { |row| [row.topic, row.content] if row.topic.match?(token) || row.content.match?(token) }
+        else
+          matching_facts(chat_id, stem, token)
+        end
+        aliases, related = matching.partition do |topic, fact|
+          [topic, fact].any? { |text| text.to_s.match?(alias_match) }
+        end
+        return if !explicit_memory && aliases.empty?
 
-      facts = (aliases + related).first(FACT_LIMIT).map { |topic, fact| { topic: topic, fact: fact } }
+        facts = (aliases + related).first(FACT_LIMIT).map { |topic, fact| { topic: topic, fact: fact } }
+      end
       public_identifier = !subject.start_with?('@') && subject.match?(/[[:alpha:]]/)
       public_search = if public_identifier && !memory_only && (web_scope || lookup[:verb].match?(/\A#{PUBLIC_LOOKUP_VERB}\z/i))
         # A public lookup may use the nickname the user supplied. It must not

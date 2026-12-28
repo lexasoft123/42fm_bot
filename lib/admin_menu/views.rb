@@ -50,6 +50,7 @@ module AdminMenu
 
       auth_label  = chat.authorized ? '🔒 Деавторизовать' : '🔓 Авторизовать'
       audio_label = chat.audio      ? '🎵 Аудио: вкл'      : '🎵 Аудио: выкл'
+      target = chat.agent_engine == 'v2' ? 'legacy' : 'v2'
 
       buttons = []
       open_btn = chat_open_button(chat, api)
@@ -57,6 +58,7 @@ module AdminMenu
       buttons.concat([
         [btn(auth_label,   "adm:chat_toggle_auth:#{chat_id}")],
         [btn(audio_label,  "adm:chat_toggle_audio:#{chat_id}")],
+        [btn("🤖 Переключить на #{target == 'v2' ? 'V2' : 'Legacy'}", "adm:chat_engine:#{chat_id}:#{target}")],
         [btn('⚙️ Лимиты',  "adm:chat_limits:#{chat_id}")],
         [btn('⬅️ Назад',   'adm:chats:0')],
       ])
@@ -66,6 +68,7 @@ module AdminMenu
         "type: #{chat.chat_type}",
         "authorized: #{chat.authorized ? '✓' : '✗'}",
         "audio: #{chat.audio ? '✓' : '✗'}",
+        "Движок агента: #{chat.agent_engine == 'v2' ? 'V2' : 'Legacy'}",
         "rate_limits: #{chat.rate_limits.to_s.empty? ? '(default)' : chat.rate_limits}",
       ]
       { text: lines.join("\n"), reply_markup: inline(buttons) }

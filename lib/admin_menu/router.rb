@@ -31,6 +31,12 @@ module AdminMenu
         Action.new(kind: :mutate, view: :toggle_auth_confirm, params: { chat_id: args[0].to_i })
       when 'chat_toggle_audio'
         Action.new(kind: :mutate, view: :toggle_audio, params: { chat_id: args[0].to_i })
+      when 'chat_engine'
+        id, engine = args
+        unless args.size == 2 && id.match?(/\A-?[1-9]\d{0,15}\z/) && Chat::AGENT_ENGINES.include?(engine)
+          return Action.new(kind: :unknown, answer: '🚫 unknown')
+        end
+        Action.new(kind: :mutate, view: :set_engine, params: { chat_id: id.to_i, engine: engine })
       when 'chat_limits'
         Action.new(kind: :render, view: :chat_limits, params: { chat_id: args[0].to_i })
       when 'chat_limit_edit'

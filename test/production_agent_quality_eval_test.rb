@@ -61,8 +61,11 @@ when 'agent'
       sent = []
       api.define_singleton_method(:sendMessage) { |params| sent << params; { 'message_id' => 508 } }
       bot = OpenStruct.new(api: api)
-      msg = OpenStruct.new(message_id: 507, message_thread_id: 40, text: text, date: Time.now.to_i,
-        chat: OpenStruct.new(id: 100, type: 'supergroup', is_forum: true, title: 'Test'),
+      # V2 permits bank reads only where all members share the same history.
+      Chat.create!(chat_id: 100, agent_engine: 'v2') if TEST_ENGINE != Agent::Runner
+      topic = 40 if TEST_ENGINE == Agent::Runner
+      msg = OpenStruct.new(message_id: 507, message_thread_id: topic, text: text, date: Time.now.to_i,
+        chat: OpenStruct.new(id: 100, type: 'supergroup', is_forum: !topic.nil?, title: 'Test'),
         from: OpenStruct.new(id: @user.uid, username: @user.name))
       responder = MessageResponder.new(bot: bot, message: msg, retrying: true)
       Dir.mktmpdir do |dir|
@@ -72,7 +75,7 @@ when 'agent'
             reader = Thread.new do
               server.accept.tap do |socket|
                 request = JSON.parse(socket.gets)
-                raise 'wrong chat or topic' unless request.values_at('chat_id','forum_thread_id','origin') == [100,40,507]
+                raise 'wrong chat or topic' unless request.values_at('chat_id','forum_thread_id','origin') == [100, topic, 507]
                 events << :memory
                 memory_started << true
                 raise 'missing concurrent web search' unless web_started.pop(timeout: 3)
@@ -93,7 +96,7 @@ when 'agent'
           end
         end
       end
-      assert_equal [[507, 40]], sent.map { |r| r.values_at(:reply_to_message_id, :message_thread_id) }
+      assert_equal [[507, topic]], sent.map { |r| r.values_at(:reply_to_message_id, :message_thread_id) }
       reply = sent.first.fetch(:text)
       assert_match(/янтарн.+барсук/i, reply)
       assert_match(/медн.+сфер/i, reply)
@@ -105,6 +108,7 @@ when 'agent'
     def test_parallel_page_reads_overlap_and_deliver_one_telegram_reply
       require_relative '../lib/message_responder'
       load File.expand_path('../lib/agent/tools/fetch_page.rb', __dir__) unless Agent::ToolRegistry.find('fetch_page')
+      Chat.create!(chat_id: 100, agent_engine: 'v2') if TEST_ENGINE != Agent::Runner
       first = 'https://example.org/east'
       second = 'https://example.org/west'
       started = Queue.new
@@ -316,7 +320,7 @@ when 'agent'
       calls = []
       Agent::ToolRegistry.tools.reject! { |tool| tool.name == operation }
       Agent::ToolRegistry.register(name: operation, description: 'paid audio', uses_audio: true,
-        parameters: { 'with_cover_art' => { type: 'boolean' } }, handler: lambda do |args, _ctx|
+        parameters: { 'with_cover_art' => { type: 'boolean', optional: true } }, handler: lambda do |args, _ctx|
         calls << args
         'Принято.'
       end)

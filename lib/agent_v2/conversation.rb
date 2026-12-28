@@ -1,25 +1,15 @@
 require 'json'
 
 module AgentV2
-  # Only this adapter knows the two providers' message formats.
+  # Validate provider envelopes before dispatching any proposed calls.
   class Conversation
     Call = Data.define(:id, :name, :args)
     Reply = Data.define(:text, :calls, :assistant)
     class Invalid < StandardError; end
 
-    attr_reader :messages
-
-    def initialize(api_type, request, image: nil)
-      @anthropic = api_type == 'anthropic'
+    def initialize(api_type)
       @ids = {}
-      content = request.to_json
-      if image
-        content = [
-          { type: 'image', source: { type: 'base64', media_type: image.fetch(:media_type), data: image.fetch(:data) } },
-          { type: 'text', text: content }
-        ]
-      end
-      @messages = [{ role: 'user', content: content }]
+      @anthropic = api_type == 'anthropic'
     end
 
     def definition(name, description, schema)
@@ -35,32 +25,24 @@ module AgentV2
       reply = @anthropic ? anthropic_reply(raw) : openai_reply(raw)
       # Reject the entire envelope before any handler sees a partial batch.
       reply.calls.each do |call|
-        raise Invalid unless call.id.is_a?(String) && call.id.match?(/\A[\w.:-]{1,200}\z/) && !@ids[call.id]
+        raise Invalid unless call.id.is_a?(String) && call.id.match?(/\A[^\s[:cntrl:]]{1,200}\z/) && !@ids[call.id]
         raise Invalid unless call.name.is_a?(String) && call.name.match?(/\A[\w-]{1,80}\z/)
         raise Invalid unless call.args.is_a?(Hash)
 
         @ids[call.id] = true
       end
       raise Invalid unless reply.text.nil? || reply.text.is_a?(String)
-      reply
+      calls = reply.calls.map { |c| { id: c.id, name: c.name, input: c.args } }
+      Reply.new(reply.text, calls, reply.assistant)
     rescue JSON::ParserError, KeyError, IndexError, TypeError, NoMethodError
       raise Invalid
     end
 
-    def append(reply, observations)
-      @messages << reply.assistant
-      results = reply.calls.zip(observations).map do |call, result|
-        if @anthropic
-          { type: 'tool_result', tool_use_id: call.id, content: result.to_json }
-        else
-          { role: 'tool', tool_call_id: call.id, content: result.to_json }
-        end
-      end
-      if @anthropic
-        @messages << { role: 'user', content: results }
-      else
-        @messages.concat(results)
-      end
+    def group_results(messages, start)
+      return unless @anthropic && messages.size > start + 1
+
+      blocks = messages.slice!(start..).flat_map { |result| result.fetch(:content) }
+      messages << { role: 'user', content: blocks }
     end
 
     private
@@ -73,7 +55,7 @@ module AgentV2
         next unless block['type'] == 'tool_use'
         Call.new(block.fetch('id'), block.fetch('name'), block.fetch('input'))
       end
-      raise Invalid if raw['stop_reason'] && raw['stop_reason'] != (calls.empty? ? 'end_turn' : 'tool_use')
+      raise Invalid if calls.any? && raw['stop_reason'] && raw['stop_reason'] != 'tool_use'
       text = blocks.filter_map { |block| block['text'] if block['type'] == 'text' }.join("\n")
       Reply.new(text, calls, { role: 'assistant', content: blocks })
     end
@@ -91,7 +73,7 @@ module AgentV2
         function = entry.fetch('function')
         Call.new(entry.fetch('id'), function.fetch('name'), JSON.parse(function.fetch('arguments')))
       end
-      raise Invalid if choice['finish_reason'] && choice['finish_reason'] != (calls.empty? ? 'stop' : 'tool_calls')
+      raise Invalid if calls.any? && choice['finish_reason'] && choice['finish_reason'] != 'tool_calls'
       Reply.new(message['content'], calls, message.slice('role', 'content', 'reasoning_content', 'tool_calls'))
     end
   end

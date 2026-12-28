@@ -7,7 +7,7 @@ require_relative '../pending_audio_request'
 require_relative '../chat_history_window'
 require_relative '../hindsight_memory'
 require_relative '../chat_context/local_lookup'
-require_relative '../agent_v2/telegram'
+require_relative '../agent/engine'
 
 module Commands
   class GptChat < Base
@@ -97,25 +97,26 @@ module Commands
         history = context_with_reply_chain(history, reply_source, thread_id, forum_chat: forum_chat,
                                            link_photo: !(photo_message || visual_message))
       end
-      if AgentV2.enabled?(chat_id)
-        return with_reply_progress(forum_chat: forum_chat, turn: turn) do |progress|
-          AgentV2::Telegram.run(@ctx, text: text, history: history, image: replied_image || visual_preview,
-                                reply_id: reply_source&.fetch('id'), progress: progress)
-        end
-      end
-
+      engine = Agent.engine_for(chat_id)
+      v2 = engine != Agent::Runner
       audio = attached_audio
-      local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
+      local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id,
+                                                       message_id: message.message_id, topic_only: v2 && forum_chat)
       if local_lookup&.clarify
         return CommandResult.text('Раздели запрос на то, что искать в истории и фактах чата, и отдельный запрос для интернета.',
                                   reply_to_message_id: message.message_id)
       end
-      lookup = knowledge_query(text, reply_source) unless local_lookup || HindsightMemory.fact_search?(chat_id)
+      lookup = knowledge_query(text, reply_source) unless local_lookup || (v2 && forum_chat) || HindsightMemory.fact_search?(chat_id)
 
       with_reply_progress(forum_chat: forum_chat, turn: turn) do |progress|
-        runner = Agent::Runner.new(
+        if v2
+          result = AgentV2::Telegram.cancel(@ctx, progress)
+          return result if result
+        end
+        runner = engine.new(
           text: text, original_request_text: original, memory_question: text, context: history,
           knowledge: local_lookup ? local_lookup.facts.to_json : (lookup ? get_relevant_knowledge(lookup) : ''),
+          excluded_tools: v2 ? AgentV2::Telegram.excluded_tools(@ctx) : [],
           local_chat_lookup: !local_lookup.nil?,
           public_nickname_search: local_lookup&.public_search,
           radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,

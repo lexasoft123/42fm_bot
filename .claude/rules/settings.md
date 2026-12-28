@@ -7,7 +7,7 @@ paths:
 
 # Settings / rate limits gotchas
 
-- `chat_gpt.agent_v2_chat_ids` enrolls interactive test chats only. Use numeric, nonzero Telegram IDs. The default empty list keeps the original runner. Restart after a change. Check [interactive V2](../../docs/architecture.md#interactive-engine-v2) for supported operations.
+- Engine choice is stored on `chats.agent_engine` and managed in the private admin menu. Leave the database default at `legacy` and preserve existing choices during chat sync.
 
 Reference: `docs/architecture.md` § Settings / § Configuration.
 

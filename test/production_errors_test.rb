@@ -10,6 +10,7 @@ require_relative '../lib/command_result'
 require_relative '../lib/command_context'
 require_relative '../lib/agent/tool_registry'
 require_relative '../lib/agent/runner'
+require_relative 'agent_engine_helper'
 require_relative '../lib/commands/base'
 require_relative '../lib/chat_context'
 require_relative '../lib/commands/gpt_helpers'
@@ -611,7 +612,7 @@ class RunnerContentFilterTest < BotTest
   # (production: Apr 12 "400 Output blocked by content filtering policy" x6)
   def test_content_filter_nil_returns_fallback
     FakeGptMaster.enqueue(nil)
-    runner = Agent::Runner.new(
+    runner = TEST_ENGINE.new(
       text: 'something inappropriate', context: '[]', knowledge: '',
       radio: nil, chat_id: 100, user: @user
     )
@@ -622,7 +623,7 @@ class RunnerContentFilterTest < BotTest
   # (production: Apr 8 "529 Overloaded" x3, each exhausting 3 retries)
   def test_overloaded_nil_returns_fallback
     FakeGptMaster.enqueue(nil)
-    runner = Agent::Runner.new(
+    runner = TEST_ENGINE.new(
       text: 'hi', context: '[]', knowledge: '',
       radio: nil, chat_id: 100, user: @user
     )
@@ -636,7 +637,7 @@ class RunnerContentFilterTest < BotTest
       { 'content' => [{ 'type' => 'tool_use', 'id' => 'c1', 'name' => 'test', 'input' => {} }] },
       nil  # content filter on second call
     )
-    runner = Agent::Runner.new(
+    runner = TEST_ENGINE.new(
       text: 'go', context: '[]', knowledge: '',
       radio: nil, chat_id: 100, user: @user
     )

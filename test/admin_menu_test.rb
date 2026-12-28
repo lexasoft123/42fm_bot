@@ -420,6 +420,41 @@ class AdminMenuCallbackHandlerTest < BotTest
     assert Chat.find_by(chat_id: CHAT).audio
   end
 
+  def test_engine_button_selects_one_chat_and_survives_startup_sync
+    chat = Chat.create!(chat_id: CHAT, authorized: true)
+    other = Chat.create!(chat_id: ME)
+    assert_equal 'legacy', chat.agent_engine
+    refute chat.update(agent_engine: 'unknown')
+    chat.reload
+    bot = FakeBot.new
+    detail = AdminMenu::Views.chat_detail(chat_id: CHAT)
+    assert_includes detail[:text], 'Legacy'
+    button = detail[:reply_markup].inline_keyboard.flatten.find { |b| b.callback_data&.include?('chat_engine') }
+    data = button.callback_data
+    AdminMenu::CallbackHandler.handle(bot, make_query(uid: 999, data: data))
+    assert_equal 'legacy', chat.reload.agent_engine
+    2.times { AdminMenu::CallbackHandler.handle(bot, make_query(uid: ME, data: data)) }
+    Settings.auth['chats'] = [{ 'id' => CHAT, 'name' => 'station' }]
+    Chat.sync_from_config!
+    assert_equal 'v2', chat.reload.agent_engine
+    assert_equal 'legacy', other.reload.agent_engine
+    detail = bot.api.calls.reverse.find { |name, _| name == :editMessageText }.last
+    assert_includes detail[:text], 'Движок агента: V2'
+    back = detail[:reply_markup].inline_keyboard.flatten.find { |b| b.callback_data&.include?('chat_engine') }
+    AdminMenu::CallbackHandler.handle(bot, make_query(uid: ME, data: back.callback_data))
+    assert_equal 'legacy', chat.reload.agent_engine
+  end
+
+  def test_invalid_engine_callbacks_are_rejected
+    ["#{CHAT}:unknown", "#{CHAT}abc:v2", "#{CHAT}:v2:extra", "#{CHAT}", '0:v2'].each do |args|
+      assert AdminMenu::Router.parse("adm:chat_engine:#{args}").unknown?
+    end
+    bot = FakeBot.new
+    AdminMenu::CallbackHandler.handle(bot, make_query(uid: ME, data: "adm:chat_engine:#{CHAT}:v2"))
+    refute Chat.exists?(CHAT)
+    assert_includes bot.api.calls.last.last[:text], 'не найден'
+  end
+
   def test_toggle_auth_on_last_authorized_shows_confirmation
     # Only one authorized chat; tapping deauth must NOT flip.
     Chat.create!(chat_id: CHAT, title: 't', chat_type: 'group', authorized: true, audio: false)

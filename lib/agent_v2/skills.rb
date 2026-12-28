@@ -15,5 +15,18 @@ module AgentV2
               'Отделяй мнения от проверяемых утверждений. Если сведения расходятся или отсутствуют, скажи об этом.'
       }
     }.freeze
+
+    module_function
+
+    def definition(conversation)
+      descriptions = CATALOG.map { |id, skill| "#{id}: #{skill[:description]}" }
+      schema = { type: 'object', properties: { 'id' => { type: 'string', enum: CATALOG.keys } },
+                 required: ['id'], additionalProperties: false }
+      conversation.definition('load_skill', "Загрузи подходящую инструкцию перед выполнением. #{descriptions.join(' ')}", schema)
+    end
+
+    def load(input)
+      { status: 'ok', result: CATALOG.fetch(input.fetch('id')).fetch(:body) }
+    end
   end
 end

@@ -3,7 +3,7 @@ export
 
 BACKUP_KEEP ?= 5
 
-.PHONY: test deploy backup
+.PHONY: test test-engine-parity deploy backup
 
 TEST_FILES := \
 	test/song_search_test.rb \
@@ -89,6 +89,15 @@ test:
 		echo "===== $$f ====="; \
 		bundle exec ruby $$f || exit $$?; \
 	done
+	@$(MAKE) test-engine-parity
+
+test-engine-parity:
+	@for f in test/agent_test.rb test/view_image_test.rb test/production_errors_test.rb test/e2e_telemetry_test.rb; do \
+		echo "===== V2 $$f ====="; \
+		TEST_AGENT_ENGINE=v2 bundle exec ruby $$f || exit $$?; \
+	done
+	@BOT_QUALITY_EVAL_FIXTURES=agent TEST_AGENT_ENGINE=v2 bundle exec ruby test/production_agent_quality_eval_test.rb \
+		--name '/^test_(quality_|parallel_web_and_recall_answer_together|parallel_page_reads_overlap_and_deliver_one_telegram_reply)/'
 
 deploy:
 	ssh $(DEPLOY_HOST) 'cd ~/bot && git pull && docker compose up -d --build'

@@ -13,8 +13,6 @@ web_search:
   enabled: false
 
 chat_gpt:
-  # Interactive test chats only. Empty keeps every chat on the original engine.
-  agent_v2_chat_ids: []
   parallel_reads: true
   context_messages_size: 30
   providers:

@@ -29,6 +29,7 @@ require_relative '../models/api_usage'
 require_relative '../lib/gpt_master'
 require_relative '../lib/agent/tool_registry'
 require_relative '../lib/agent/runner'
+require_relative 'agent_engine_helper'
 
 class FakeResponse2
   def initialize(body)
@@ -63,7 +64,7 @@ class E2EAgentCachingTest < BotTest
   end
 
   def run_agent(knowledge: '', context: '')
-    Agent::Runner.new(
+    TEST_ENGINE.new(
       text: 'hi', context: context, knowledge: knowledge,
       radio: nil, chat_id: -555, user: @user, api: nil,
       image: nil, phrase: nil

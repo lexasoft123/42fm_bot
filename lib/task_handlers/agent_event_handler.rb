@@ -1,3 +1,4 @@
+require_relative '../agent/engine'
 require 'cgi'
 require_relative '../agent/scratchpad'
 require_relative 'image_failure_notice'
@@ -159,10 +160,18 @@ class AgentEventHandler
     end
 
     user_text = build_event_prompt(event_type, summary, parent_task_type: p['parent_task_type'])
-    runner = Agent::Runner.new(
+    engine = Agent.engine_for(task.chat_id)
+    # A missing topic ID may mean General. Older event payloads don't say which.
+    scoped = engine != Agent::Runner && (forum_thread_id.present? || !%w[private group].include?(Chat.find(task.chat_id).chat_type))
+    context = if scoped
+      get_chat_context(task.chat_id, thread_id: forum_thread_id, forum_chat: true)
+    else
+      get_chat_context(task.chat_id, thread_id: forum_thread_id)
+    end
+    runner = engine.new(
       text: user_text,
-      context: get_chat_context(task.chat_id, thread_id: forum_thread_id),
-      knowledge: get_relevant_knowledge(summary, task.chat_id),
+      context: context, forum_chat: scoped,
+      knowledge: scoped ? '' : get_relevant_knowledge(summary, task.chat_id),
       radio: nil,
       chat_id: task.chat_id,
       user: synthetic_event_user,

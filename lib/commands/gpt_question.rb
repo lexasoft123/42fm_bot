@@ -1,3 +1,4 @@
+require_relative '../agent/engine'
 require_relative '../hindsight_memory'
 require_relative '../audio_attachment'
 
@@ -13,12 +14,16 @@ module Commands
 
     def execute
       text = cmd.match(PATTERN)[:text]
-      with_reply_progress(forum_chat: AudioAttachment.forum?(message)) do |progress|
-        runner = Agent::Runner.new(
+      forum = AudioAttachment.forum?(message)
+      engine = Agent.engine_for(chat_id)
+      v2 = engine != Agent::Runner
+      with_reply_progress(forum_chat: forum) do |progress|
+        runner = engine.new(
+          excluded_tools: v2 ? AgentV2::Telegram.excluded_tools(@ctx) : [],
           text: text, context: get_chat_context,
-          knowledge: HindsightMemory.fact_search?(chat_id) ? '' : get_relevant_knowledge(text),
+          knowledge: (v2 && forum) || HindsightMemory.fact_search?(chat_id) ? '' : get_relevant_knowledge(text),
           radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,
-          message_id: message.message_id, forum_thread_id: (message.message_thread_id if AudioAttachment.forum?(message)),
+          message_id: message.message_id, forum_chat: forum, forum_thread_id: (message.message_thread_id if forum),
           progress: progress, telegram_job_status: { thread_id: TelegramReplyControls.topic(message) }
         )
         reply = runner.run
