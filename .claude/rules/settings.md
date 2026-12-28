@@ -7,6 +7,8 @@ paths:
 
 # Settings / rate limits gotchas
 
+- `chat_gpt.agent_v2_chat_ids` enrolls interactive test chats only. Use numeric, nonzero Telegram IDs. The default empty list keeps the original runner. Restart after a change. Check [interactive V2](../../docs/architecture.md#interactive-engine-v2) for supported operations.
+
 Reference: `docs/architecture.md` § Settings / § Configuration.
 
 - `Settings` add-new-group note: top-level groups must be added to `REQUIRED_KEYS` in `lib/settings.rb` for the deep-merge validator to accept them. Settings file roles: `config/settings.common.yml` — non-secret defaults (prompts, models, URLs), committed; `config/settings.yml` — secrets & overrides, gitignored, deep-merged on top. Optional groups (e.g. `digests`) are deliberately NOT in `REQUIRED_KEYS` — see `.claude/rules/agent-games.md`. Nested keys under an existing group don't need a `REQUIRED_KEYS` entry either — e.g. `image_gen.models` / `image_gen.default_model` (the agent-selectable image-model catalog); adding or switching an image model is a config-only edit.

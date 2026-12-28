@@ -7,6 +7,7 @@ require_relative '../pending_audio_request'
 require_relative '../chat_history_window'
 require_relative '../hindsight_memory'
 require_relative '../chat_context/local_lookup'
+require_relative '../agent_v2/telegram'
 
 module Commands
   class GptChat < Base
@@ -90,13 +91,20 @@ module Commands
           return CommandResult.text(TelegramVisualAttachment::UNAVAILABLE_REPLY, reply_to_message_id: message.message_id)
         end
       end
-      audio = attached_audio
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
       history = context_with_live_reply(get_chat_context, reply_source)
       if HindsightMemory.fact_search?(chat_id) || !(photo_message || visual_message)
         history = context_with_reply_chain(history, reply_source, thread_id, forum_chat: forum_chat,
                                            link_photo: !(photo_message || visual_message))
       end
+      if AgentV2.enabled?(chat_id)
+        return with_reply_progress(forum_chat: forum_chat, turn: turn) do |progress|
+          AgentV2::Telegram.run(@ctx, text: text, history: history, image: replied_image || visual_preview,
+                                reply_id: reply_source&.fetch('id'), progress: progress)
+        end
+      end
+
+      audio = attached_audio
       local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id, message_id: message.message_id)
       if local_lookup&.clarify
         return CommandResult.text('Раздели запрос на то, что искать в истории и фактах чата, и отдельный запрос для интернета.',

@@ -299,7 +299,7 @@ HTTP client (HTTParty) supporting both Anthropic and OpenAI-compatible APIs. Eac
 
 - `GptMaster.ask(text, prompt:, setting:, chat_id:, purpose:)` — caller supplies prompt template (`{REQUEST}` only). Used for one-off tasks like translation, knowledge extraction/compaction, suno lyrics/tags/parse, and image prompt generation. No context, no cache split.
 
-Chat commands go through `Agent::Runner` directly (which instantiates `GptMaster` with `setting: 'agent'`, `system_prompt:`, and tools); there is no `GptMaster.chat` class method anymore.
+Interactive chat defaults to `Agent::Runner`. Selected test chats can use the [V2 engine](#interactive-engine-v2). Both use `GptMaster#call_raw`.
 
 **Anthropic specifics:** uses `x-api-key` + `anthropic-version` headers, requires `max_tokens`, optionally enables extended thinking via `thinking_budget`. Extracts the `text` block from the `content` array (skipping thinking blocks). When a `system_prompt:` is supplied, it is sent as a `system` array with `cache_control: { type: 'ephemeral' }` on its single text block. When `call_raw(tools:)` is invoked, `cache_control` is attached to the **last** tool definition — caching the entire tools array as one prefix segment.
 **OpenAI/DeepSeek specifics:** uses `Authorization: Bearer` and sends the configured `thinking` shape. `system_prompt:` is converted into a leading `{role: 'system'}` message. No explicit cache markers (these providers auto-cache). The active provider can opt into `max_completion_tokens` and `reasoning_effort` through `completion_options.<provider>`. Other providers use their own settings and legacy `max_tokens`. For media workers, `call_with_outcome` reports model and stop reason with typed success, refusal, blank, invalid, provider error, or transport error. The worker owns fallback and retry policy. The default `agent` and `agent_vision` roles use Refuseless `deepseek-v4.1-flash-abliterated` with a 4096-token limit. [Refuseless chat completions](https://docs.refuseless.com/api/chat-completions) accept OpenAI tools, SSE, and inline base64 images. Omit `tools` on turns without tools. Refuseless can reject an empty array with HTTP 400. GptMaster sends `reasoning_effort: off` for disabled thinking (including bounded follow-ups) and defaults to `low` for enabled thinking unless `completion_options.refuseless.reasoning_effort` specifies another level. Background knowledge defaults to direct DeepSeek `deepseek-flash` with a 32000-token extraction limit. `lyrics` and `image_prompt` use GPT-6.2 Sol with low reasoning effort and completion caps of 16000 and 2048 respectively. The still-available text-only V4-Pro remains priced in config as an optional fallback. On any setting that enables DeepSeek thinking, reasoning counts toward the output cap. Every successful and unusable-200 NDJSON record includes a top-level `took_ms` (unusable bodies remain truncated).
@@ -416,6 +416,33 @@ Per-chat working memory distinct from the knowledge base — knowledge = facts a
 
 **`Agent::ErrorReporter`** (`lib/agent/error_reporter.rb`) is the centralized error bridge back into the agent loop. A tool exception is converted to compact `{status:"error", source, error_class, message}` JSON and appended as that tool call's result, so the same turn can explain, retry, or choose another tool. Terminal background-task failures plus `MessageResponder`, dispatcher, TaskRunner-poller, and provider-response failures are converted to sanitized `agent_event(runtime_error)` tasks. URLs, authorization headers (including quoted JSON/hash keys), JSON/assignment credentials, JWTs, data URIs, and token-shaped strings are redacted; `inspect_bot_state` uses the same sanitizer. Task failures are deduplicated by `parent_task_id`: an existing tailored image/Suno event wins; otherwise TaskRunner creates one generic fallback event. Parentless errors are fingerprint-coalesced for five minutes and retain the 10/hour/chat cap. `agent_event` failures never emit another event, and the runtime-error Runner disables `GptMaster` provider-error reporting for its own explanation call, preventing recursion.
 
+### Interactive engine V2
+
+The pilot replaces the interactive model loop for **selected chats only**. All chats default to the original engine. Use the existing `chat_gpt` mapping in the host's untracked `config/settings.yml` to enroll a private test chat. Replace the example with a numeric Telegram chat ID.
+
+```yaml
+chat_gpt:
+  agent_v2_chat_ids: [123456789]
+```
+
+Restart the bot after editing the setting. To roll back, set the list to `[]` and restart. Invalid or zero IDs fail validation at startup. There is no schema change and no data to move. Keep real group chats off the list during feature testing. A test chat still uses the configured model and the normal Telegram delivery path.
+
+**Routing.** The command registry and addressing rules run first. Direct commands such as `!заказ`, admin operations and explicit task commands retain their normal effects. Phrase capture, pending audio cleanup, history shortcuts, scoped reply context, attached image selection and delivery remain shared. `Commands::GptChat` selects once before legacy retrieval. V2 never calls Runner, including on failure. Scheduled events, existing jobs and automatic knowledge extraction are separate and unchanged. Enrollment is not a sandbox.
+
+| File | Responsibility |
+|---|---|
+| `lib/agent_v2/telegram.rb` | Bind the turn to Telegram actor, chat, forum topic and reply. Forward exact owner cancellation requests through the existing authorization and atomic cancellation path. Return one CommandResult. |
+| `lib/agent_v2.rb` | Orchestrate one turn with the configured agent or vision model. Limit ordinary turns to five model rounds and ten proposed calls. Corrections restart with updated input and no tools. The shared Telegram turn caps accepted corrections at five. |
+| `lib/agent_v2/conversation.rb` | Normalize and validate OpenAI-compatible and Anthropic batches before execution. Preserve call IDs and group Anthropic results in one user message. |
+| `lib/agent_v2/tools.rb` | Offer only explicit read capabilities, validate arguments and execute the same per-turn catalog. No model authority to call write, admin or paid tools. |
+| `lib/agent_v2/skills.rb` | Pin two reviewed procedures for show announcements and community history in the release. Initially expose descriptions only. Load the selected text by a fixed ID. |
+| `lib/agent_v2/memory.rb` | Use the existing Hindsight fact worker only for an enrolled non-forum chat. Allow one refinement. Distinguish outage from no match and recheck live source digests before reuse and rendering. |
+| `lib/agent_v2/answer.rb` | Compose native status receipts with independent prose. Filter tool syntax and unsupported status claims. Filtering is heuristic and cannot guarantee factual accuracy. |
+
+**Pilot limits.** V2 supports conversation, current image analysis, calculations, scoped message history, station reads, task status, and enrolled Hindsight reads. It cannot perform agent-driven search on the public web, generate media, change station state, write memory, schedule reminders or manage games. Only the exact native cancellation path can change an owned, queued image job. Skill bodies remain in the release until the dedicated Hindsight skill bank supports verified version reads. Leave native fact banks separate. Keep Runner until these gaps, event handling and real-chat quality have been evaluated.
+
+**Verification.** Run `bundle exec ruby test/agent_v2_test.rb` for offline regression tests. `bundle exec ruby bin/agent-v2-canary` uses the configured chat model and incurs inference cost. It selects a synthetic chat in process, uses an in-memory database, disables Hindsight, supplies no Telegram API or radio, and checks tool observations and results for status, arithmetic and a draft announcement. Its configuration changes disappear on exit. For real tests, look for `agent_v2` in bot.log and check for a single reply to the triggering message. Include a correction, an unavailable memory lookup and a question that must never produce a job. Compare against the same scenarios after rollback. Never replay a mutating production request for comparison.
+
 ### Agent Mode — `lib/agent/`
 
 Agent tools declare their effect at registration. The agent chooses the action, target and optional settings in its original tool call. The runner dispatches directly without a separate model call for permission. Role checks, topic boundaries, argument validation, rate limits and job keys still apply. Page reads accept URLs from the request, its reply target or links discovered during this turn.
@@ -430,7 +457,7 @@ The agent can inspect a photo supplied by the request or its same-topic reply ch
 
 Interactive turns with reply progress use SSE for ordinary tool-loop calls and integrity corrections. `GptResponseStream` assembles OpenAI-compatible and Anthropic events into the usual response shape, including tool arguments, reasoning blocks required for tool continuations, finish reason, and usage. The typing heartbeat runs independently, and eligible answer text can appear while it streams. Tool execution requires a complete response. A completed tool turn with malformed JSON arguments gets one fresh stream before dispatch. Reported token usage counts for both attempts. A second malformed call returns the normal fallback without another chat event. A provider that explicitly rejects stream parameters gets one buffered request. If a text-only stream returns a recognized transient server error before answer text or tool output arrives, `GptMaster` can make one buffered request with the same model and messages. Refusals, client errors, and rate limits take their regular error paths. Background turns use the buffered path. If Telegram rejects the final formatting, retry the same message ID with the complete literal text concealed as a spoiler. A confirmed uneditable preview can receive one replacement reply. If its Markdown is rejected, the replacement uses the same protected literal format. Both confirmed IDs are journaled together under `db/telegram-reply-receipts/` before writing chat history. Pending receipts suppress unedited replays while edits still update the original history row. The scheduler retries the receipt transaction. An ambiguous final edit permits only an identical same-ID retry.
 
-`GptChat` and `GptQuestion` always route through `Agent::Runner`. The runner implements an agentic tool-use loop:
+The default `GptChat` path and the unregistered `GptQuestion` class use `Agent::Runner`. Its loop works as follows.
 
 1. Send user message + tools definitions to LLM
 2. If LLM returns tool calls → execute them, append results, repeat
@@ -1000,7 +1027,7 @@ bot        # Telegram bot client
 reply_master  # ReplyMaster instance
 ```
 
-**Chat commands route through the agent.** `GptChat` / `GptQuestion` always call `Agent::Runner.new(...).run` — there is no non-agent path. Triggers: `бот …` / `жпт …` / `балаболь …` prefixes, a Telegram reply to a bot message, or — in **private chats** — any non-slash text (`GptChat#private_no_prefix?`). The Phrase-collection egg (`maybe_save_phrase`) only fires on explicitly-addressed messages (prefix/reply), never on bare DM text.
+**Chat commands route through the selected agent.** `GptChat` uses the default runner or [V2](#interactive-engine-v2) according to chat enrollment. Triggers include `бот …`, `жпт …`, `балаболь …`, a Telegram reply to a bot message or non-slash text in **private chats** (`GptChat#private_no_prefix?`). Phrase collection (`maybe_save_phrase`) only fires on explicitly addressed messages.
 
 **Calling GPT for a one-off task (no chat context):**
 ```ruby

@@ -1,0 +1,48 @@
+#!/usr/bin/env ruby
+# One configured model, synthetic chats, no Telegram API or station, temporary in-memory state.
+require 'bundler/setup'
+require_relative '../config/boot'
+
+LOGGER = Logger.new(File::NULL)
+ActiveRecord::Base.establish_connection(adapter: 'sqlite3', database: ':memory:')
+ActiveRecord::Migration.verbose = false
+ActiveRecord::MigrationContext.new('db/migrate').migrate
+
+chat_id = -123_456_789
+Settings.load!(ENV.fetch('CANARY_SETTINGS')) if ENV.key?('CANARY_SETTINGS')
+Settings.chat_gpt['agent_v2_chat_ids'] = [chat_id]
+Settings.knowledge&.delete('hindsight_chat_id') if Settings.respond_to?(:knowledge)
+user = User.create!(uid: 42, name: 'Test', role: 'member')
+cases = [
+  ['Проверь инструментом статус задачи #42.', 'task_status', /#42 в этом чате не нашёл/],
+  ['Используй калькулятор. Сколько будет 157 умножить на 43?', 'calculate', /6[[:space:]_,]?751/],
+  ['Используй навык анонса. Подготовь черновик анонса передачи «Маяк» на радио 42FM. Ведущий Иван, 5 мая в 19:00 МСК.',
+   'load_skill', /Маяк/i]
+]
+
+module TraceReads
+  OBSERVATIONS = []
+
+  def execute(call, request)
+    super.tap { |result| OBSERVATIONS << [call.name, result[:status]] }
+  end
+end
+AgentV2::Tools.prepend(TraceReads)
+
+failed = 0
+cases.each_with_index do |(text, tool, expected), index|
+  reads = TraceReads::OBSERVATIONS.clear
+  message = OpenStruct.new(text: "бот #{text}", message_id: index + 1, photo: [], from: OpenStruct.new(id: user.uid),
+                           chat: OpenStruct.new(id: chat_id, type: 'supergroup'))
+  ctx = CommandContext.new(chat_id: chat_id, user: user, message: message, cmd: message.text.downcase)
+  command = Commands::REGISTRY.lazy.map { |klass| klass.new(ctx) }.find(&:match?)
+  abort 'Unexpected route' unless command.is_a?(Commands::GptChat) && AgentV2.enabled?(chat_id)
+
+  reply = command.execute
+  pass = reply.type == :text && reply.payload.match?(expected) && reads.any? { |name, status|
+    name == tool && %w[ok displayed_separately].include?(status)
+  } && BackgroundTask.count.zero?
+  puts JSON.generate(tool: tool, observations: reads, pass: pass)
+  failed += 1 unless pass
+end
+exit(failed.zero? ? 0 : 1)
