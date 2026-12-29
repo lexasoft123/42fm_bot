@@ -295,7 +295,7 @@ module Agent
               input = input.merge('source_message_ids' => [original_photo['id']], 'edit_source' => true)
             end
           end
-          effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}")
+          effective_ctx = effective_ctx.merge(request_text: "#{source['msg']}\n#{@text}", adopted_image_origin: source['id'])
         end
         if image_operation(input, effective_ctx) == 'edit' && input['edit_source'] == true &&
            !effective_ctx[:photo_source_present] && !effective_ctx[:image] && input['source_message_ids'].blank? &&

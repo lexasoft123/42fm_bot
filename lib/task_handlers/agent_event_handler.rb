@@ -20,6 +20,7 @@ class AgentEventHandler
     event_type = p['event_type'].to_s
     summary    = p['summary'].to_s
     forum_thread_id = p['forum_thread_id']
+    reply_to = p['origin_message_id'] if task.task_type == 'agent_wakeup'
 
     LOGGER.info "[chat=#{task.chat_id}] AgentEventHandler[#{task.id}]: event=#{Agent::ErrorReporter.sanitize(event_type)} parent=#{p['parent_task_id'].to_i}"
 
@@ -51,7 +52,7 @@ class AgentEventHandler
 
     receipt = p['reply_receipt']
     unless receipt
-      if Agent::ErrorReporter::REPLY_DELIVERY_NOTICE_TYPES.include?(event_type)
+      if delivery_checkpoint?(task, event_type)
         if p['notice_started']
           task.mark_failed!('delivery notice unconfirmed', delivery_status: 'unknown')
           return :failed
@@ -61,6 +62,7 @@ class AgentEventHandler
         p = started
       end
       send_params = { chat_id: task.chat_id, text: text }
+      send_params[:reply_to_message_id] = reply_to if reply_to
       send_params[:message_thread_id] = forum_thread_id if forum_thread_id
       resp = api.sendMessage(**send_params)
       receipt = serialize_message_receipt(resp, forum_thread_id)
@@ -78,6 +80,7 @@ class AgentEventHandler
                                 message_id: receipt['message_id']) ||
       Message.persist_bot_reply(chat_id: task.chat_id, body: text,
                                 response: { 'result' => receipt },
+                                reply_to: reply_to,
                                 message_thread_id: forum_thread_id)
     raise NotificationDeliveryError, 'agent event reply receipt was not persisted' unless persisted
 
@@ -115,10 +118,14 @@ class AgentEventHandler
 
   private
 
+  def delivery_checkpoint?(task, event_type)
+    task.task_type == 'agent_wakeup' || Agent::ErrorReporter::REPLY_DELIVERY_NOTICE_TYPES.include?(event_type)
+  end
+
   def retry_notice_delivery(task, receipt:, before_send: false)
     ActiveRecord::Base.connection_pool.with_connection do
       params = task.params_hash
-      delivery_notice = Agent::ErrorReporter::REPLY_DELIVERY_NOTICE_TYPES.include?(params['event_type'])
+      delivery_notice = delivery_checkpoint?(task, params['event_type'])
       if delivery_notice
         params = BackgroundTask.find(task.id).params_hash
         if receipt.is_a?(Hash) && valid_message_id?(receipt['message_id'])

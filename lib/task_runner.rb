@@ -126,7 +126,7 @@ class TaskRunner
 
   def dispatch_pending
     tasks = ActiveRecord::Base.connection_pool.with_connection do
-      BackgroundTask.pending.to_a
+      BackgroundTask.pending.where('run_at IS NULL OR run_at <= ?', Time.now).to_a
     end
 
     tasks.each do |task|
@@ -145,6 +145,7 @@ class TaskRunner
     task = nil
     task = BackgroundTask.find_by(id: dispatch_id)
     return unless task && task.status == 'pending'
+    return if task.run_at && task.run_at > Time.now
 
     if task.task_type == 'image_generate' && task.telegram_status_message_id == 0
       ImageJobStatus.publish(task, @api)
@@ -241,6 +242,7 @@ class TaskRunner
   end
 
   def deterministic_failure_event?(task)
+    return true if task.task_type == 'agent_wakeup'
     return false unless task.task_type == 'agent_event'
 
     type = task.params_hash['event_type'].to_s

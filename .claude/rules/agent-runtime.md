@@ -14,6 +14,7 @@ paths:
   - "lib/agent/tools/*.rb"
   - "lib/cron_scheduler.rb"
   - "lib/task_handlers/agent_event_handler.rb"
+  - "lib/task_handlers/agent_wakeup_handler.rb"
   - "lib/task_handlers/agent_event_emitter.rb"
   - "lib/task_handlers/failure_notice_handler.rb"
   - "lib/commands/gpt_chat.rb"
@@ -76,3 +77,6 @@ Trap knowledge for the agent loop, tools, scratchpad, event loop, and cron. Refe
 - The original tool call can declare `routing.prerequisite` as `web`, `read` or `mixed` for actions that depend on a lookup. Missing values default to `none`. Keep a declared dependency across retries and check evidence before dispatch.
 - Keep requested outputs distinct by anchoring each dependent action to its wording. Allow independent actions to proceed and keep confirmed receipts. Verify only the arguments the handler will consume against completed reads. A mixed prerequisite needs citations from both kinds, and only opened pages support web evidence.
 - Pass approved passages into researched song composition, verify the exact final Suno submission, and send an approved image brief verbatim. Revalidate cited Hindsight fact IDs and digests before paying for either job.
+
+- V2 `schedule_wakeup` takes only a delay and a note on a verified user turn. Preserve original user, request, thread and media references server-side. The note cannot grant paid authority. A resumed turn may read and answer, with one exception for a matching pre-submit image cooldown. Never re-arm or start a second deferred path from a wake.
+- V2 must not attach recent job IDs to complaints about the queue. Require a status request for an untargeted task list. Preserve explicit task and topic checks.

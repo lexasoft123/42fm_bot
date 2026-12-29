@@ -20,7 +20,7 @@ module Commands
       with_reply_progress(forum_chat: forum) do |progress|
         runner = engine.new(
           excluded_tools: v2 ? AgentV2::Telegram.excluded_tools(@ctx) : [],
-          text: text, context: get_chat_context,
+          text: text, original_request_text: message.text || message.try(:caption), context: get_chat_context,
           knowledge: v2 || HindsightMemory.fact_search?(chat_id) ? '' : get_relevant_knowledge(text),
           radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,
           message_id: message.message_id, forum_chat: forum, forum_thread_id: (message.message_thread_id if forum),

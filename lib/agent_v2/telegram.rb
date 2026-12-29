@@ -8,10 +8,10 @@ module AgentV2
     end
 
     def excluded_tools(ctx)
-      return [] if verified_sender?(ctx)
+      return ctx.message.try(:forward_origin) ? ['schedule_wakeup'] : [] if verified_sender?(ctx)
 
       # External reads can also send Telegram media.
-      Agent::ToolRegistry.tools.reject { |tool| !tool.admin_only && tool.effect == :read }.map(&:name)
+      Agent::ToolRegistry.tools.reject { |tool| !tool.admin_only && tool.effect == :read }.map(&:name) + ['schedule_wakeup']
     end
 
     def cancel(ctx, progress)

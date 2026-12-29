@@ -25,7 +25,10 @@ module Agent
         .gsub('{CONTEXT}')    { prompt_context }
         .gsub('{KNOWLEDGE}')  { @knowledge.to_s }
         .gsub('{SCRATCHPAD}') { scratchpad }
-      content += "\nСегодня #{Date.today.iso8601}. Относительные даты в запросе отсчитывай от этой даты." if @user_initiated
+      if @user_initiated
+        base = @tool_ctx[:request_date] || 'этой даты'
+        content += "\nСегодня #{Date.today.iso8601}. Относительные даты в запросе отсчитывай от #{base}."
+      end
       if @user_initiated && @requester_uid.is_a?(Integer) && @requester_uid.positive? && @requester_uid == @user&.uid
         content += "\nАвтор текущего запроса: who.uid=#{@requester_uid}. В истории who.uid обозначает аккаунт, id — сообщение."
       end

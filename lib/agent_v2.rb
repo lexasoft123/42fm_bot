@@ -9,6 +9,7 @@ require_relative 'agent_v2/discovery'
 require_relative 'agent_v2/memory'
 require_relative 'agent_v2/skills'
 require_relative 'agent_v2/telegram'
+require_relative 'agent_v2/wakeup'
 
 module AgentV2
   class Engine < Agent::Turn
@@ -17,8 +18,21 @@ module AgentV2
 
     MAX_CALLS = 32
 
-    def initialize(**options)
+    def initialize(wakeup: nil, **options)
       super(**options, report_errors: false)
+      @wakeup = wakeup
+      if wakeup
+        allowed = wakeup.image_retry_key ? ['generate_image'] : []
+        @excluded_tools |= Agent::ToolRegistry.tools.filter_map do |tool|
+          tool.name unless %i[read external_read].include?(tool.effect) || allowed.include?(tool.name)
+        end
+        @tool_ctx[:wakeup] = wakeup
+        @tool_ctx[:request_date] = wakeup.params_hash['request_date']
+      elsif @user_initiated && @message_id.to_i.positive? && @requester_uid.to_i.positive? &&
+            @requester_uid == @user.uid && !@excluded_tools.include?(Wakeup::NAME)
+        @wakeup_options = options
+        @tool_ctx[:image_cooldown] = ->(retry_info) { @retry_image = retry_info }
+      end
       @conversation = Conversation.new(@api_type)
       @memory = Memory.new(@chat_id, @fact_lookup_refs)
       @excluded_tools |= Memory::LOOKUPS if @memory.restricted?(@tool_ctx)
@@ -55,6 +69,10 @@ module AgentV2
                                  raw: raw, correction_allowed: false)
         end
         reply = @conversation.decode(raw)
+        if reply.calls.any? { |call| call[:name] == Wakeup::NAME } &&
+           !(reply.calls.one? && @discovery.pending?(Wakeup::NAME))
+          return schedule_wakeup(reply.calls)
+        end
         if reply.calls.any? { |call| call[:name] == Discovery::NAME }
           raise Conversation::Invalid if @discovery.rounds >= Discovery::MAX_ROUNDS
           discover_tools(reply, messages)
@@ -77,6 +95,21 @@ module AgentV2
 
     private
 
+    def schedule_wakeup(calls)
+      return unavailable unless calls.one? && @wakeup_options && @memory.current?
+
+      input = calls.first.fetch(:input)
+      @attempted_tools[Wakeup::NAME] += 1
+      return unavailable if @catalog.reject_reason(Wakeup::NAME, input)
+      interrupt_for_correction!
+      task = Wakeup.schedule(@wakeup_options, input, @retry_image)
+      return 'Не удалось поставить таймер.' unless task&.run_at
+
+      @turn_tool_calls += 1
+      record_tool_dispatch(Wakeup::NAME, input)
+      "Таймер установлен. Вернусь к запросу через #{[(task.run_at - Time.now).ceil, 1].max} сек."
+    end
+
     def image_refused?(raw)
       image_provider_refusal?(raw, extract_stop_reason(raw))
     rescue TypeError
@@ -95,6 +128,7 @@ module AgentV2
       return tools.slice('task_status') if status_only_request?
 
       tools.delete('cancel_task')
+      tools[Wakeup::NAME] = Wakeup if @wakeup_options && !local_search_only? && !personal_event_context?
       tools['load_skill'] = Skills if @user_initiated && !local_search_only? && !@excluded_tools.include?('load_skill')
       tools
     end
@@ -102,8 +136,8 @@ module AgentV2
     def tool_definitions
       allowed = eligible_tools
       @discovery = Discovery.new(@conversation, allowed.keys, @route&.selected || []) do |name|
-        if name == 'load_skill'
-          Skills.definition(@conversation)
+        if %w[load_skill schedule_wakeup].include?(name)
+          allowed.fetch(name).definition(@conversation)
         else
           definition = Agent::ToolRegistry.definition_for(allowed.fetch(name), api_type: @api_type)
           if name == 'google_search' && @route && !@route.domains.include?('image')
@@ -152,6 +186,10 @@ module AgentV2
         return receipt if receipt
       end
       @conversation.group_results(messages, start)
+      if @retry_image && !@retry_suggested
+        @retry_suggested = true
+        append_user_nudge(messages, "Лимит до отправки. Для одного повтора выбери schedule_wakeup через load_tools, затем вызови отдельно с delay_seconds=#{@retry_image[:delay]}.")
+      end
       unless @tools_enabled
         append_user_nudge(messages, 'Инструменты недоступны в этом служебном ходе. Ответь только текстом или (skip).')
       end
@@ -203,7 +241,7 @@ module AgentV2
           'Сначала выбери инструмент через load_tools.'
         elsif tool&.admin_only && @user.role != 'admin'
           'Ошибка: недостаточно прав'
-        elsif !tool && name != 'load_skill'
+        elsif !tool && !%w[load_skill schedule_wakeup].include?(name)
           'Ошибка: неизвестный инструмент'
         end
         return JSON.generate({ status: error, source: "tool.#{name}", message: message }.compact)
@@ -216,13 +254,35 @@ module AgentV2
       if name == 'task_status' && (id = task_status_request_args&.dig('task_id')) && input['task_id'] != id
         return JSON.generate(status: 'invalid_target')
       end
+      if name == 'task_status' && @user_initiated && !input['task_id'] && !task_status_request_args &&
+         !status_request_prose(routing_text).match?(STATUS_LIST_REQUEST)
+        return JSON.generate(status: 'missing_target', message: 'Не запрошен список задач. Не приписывай этому запросу чужие задания.')
+      end
       return Memory::STALE unless @memory.current?
 
       super
     end
 
+    STATUS_LIST_REQUEST = /\A(?:
+      статус|status|очередь|
+      (?:(?:где|покажи|проверь)\s+)?(?:мои\s+)?задачи|
+      где\s+(?:мо[ияйё]\s+)?(?:картинк[аи]|изображени[ея]|видео|песн[ия]|треки?|каверы?|аудио|обложк[аи])|
+      (?:(?:show|list|check)\s+)?(?:my\s+)?(?:tasks|jobs)|
+      where\s+are\s+(?:my\s+)?(?:tasks|jobs|images|videos|songs|tracks)
+    )[?!.\s]*\z/ix
+
+    # Only the scheduler returns a timer receipt. Model drafts have no such authority.
+    TIMER_CLAIM = /
+      (?:таймер|будильник)\s+(?:установлен|поставлен)|(?:поставил|установил)а?\s+(?:таймер|будильник)|
+      (?:напомню|перезапущу|повторю|вернусь)\s+(?:позже|через\s+(?:\d+|минуту|час))|
+      через\s+(?:\d+\s+\p{L}+|минуту|час)\s+(?:напомню|перезапущу|повторю|вернусь)|
+      как\s+(?:только|появится|подключится)[^.!?]{0,80}(?:запущу|перезапущу|повторю)|
+      \btimer\s+(?:set|scheduled)\b
+    /ix
+
     def integrity_violation?(text)
-      return true if text.to_s.match?(/<\/?analysis\b|\b(?:load_skill|load_tools)\s*\(|"(?:action_status|task_id|input_schema)"\s*:/i)
+      return true if text.to_s.match?(TIMER_CLAIM)
+      return true if text.to_s.match?(/<\/?analysis\b|\b(?:load_skill|load_tools|schedule_wakeup)\s*\(|"(?:action_status|task_id|input_schema)"\s*:/i)
       return true if @user_initiated && !@shared_job_status && text.to_s.strip == '(skip)'
 
       super

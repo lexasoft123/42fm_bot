@@ -12,6 +12,8 @@ require_relative '../lib/agent/runner'
 require_relative '../lib/agent_v2'
 require_relative '../lib/knowledge_base'
 require_relative '../lib/rate_limiter'
+require_relative '../lib/task_runner'
+require_relative '../lib/task_handlers/agent_wakeup_handler'
 Dir[File.expand_path('../lib/agent/tools/*.rb', __dir__)].sort.each { |file| require file }
 
 LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
@@ -24,7 +26,7 @@ class AgentV2Test < BotTest
     Settings.instance_variable_set(:@_settings, OpenStruct.new(
       chat_gpt: { 'context_messages_size' => 10, 'agent_prompt' => '{USER} | {REQUEST} | {CONTEXT} | {KNOWLEDGE}' },
       telegram: { 'token' => '42:fake' }, knowledge: {}, auth: { 'rate_limits' => {} },
-      image_gen: { 'models' => { 'wan-2.7' => {} } }
+      image_gen: { 'models' => { 'wan-2.7' => { 'edit' => 'fake/wan-edit' } } }
     ))
     @chat = Chat.create!(chat_id: CHAT, agent_engine: 'v2')
     @user = User.create!(uid: 7, name: 'kat', role: 'member')
@@ -476,7 +478,7 @@ class AgentV2Test < BotTest
           offered = discoverable(@requests.last)
           expected = Agent::ToolRegistry.tools.reject { |tool| tool.admin_only && role != 'admin' }.map(&:name)
           # Cancellation is native. Skill discovery is specific to V2.
-          assert_equal ((expected - ['cancel_task']) + ['load_skill']).sort, offered.sort, [role, api].inspect
+          assert_equal ((expected - ['cancel_task']) + %w[load_skill schedule_wakeup]).sort, offered.sort, [role, api].inspect
         end
       end
     end
@@ -751,6 +753,256 @@ class AgentV2Test < BotTest
     end
     ['Он отправил письмо.', 'Выполняется деление.', 'Сумма равна 42.'].each do |text|
       scripted(openai(text: text)) { assert_equal text, run_engine }
+    end
+  end
+  def timer_origin(text, topic: nil)
+    @chat.update!(authorized: true)
+    Message.create!(chat_id: CHAT, message_id: 100, message_thread_id: topic, user_uid: @user.uid,
+                    role: 'user', body: text)
+  end
+
+  def timer_call(delay = 60, reason = 'Пора продолжать')
+    openai(call('schedule_wakeup', {delay_seconds: delay, reason: reason}, id: 'wake'))
+  end
+
+  def telegram_stub
+    @sent = []
+    sent = @sent
+    Object.new.tap do |api|
+      api.define_singleton_method(:sendMessage) do |**payload|
+        sent << payload
+        { 'result' => { 'message_id' => 999 } }
+      end
+    end
+  end
+
+  def test_wakeup_from_command_resumes_once_in_original_topic_after_due_time
+    enable_router
+    text = 'Бот напомни через минуту про маяк'
+    timer_origin(text, topic: 12)
+    scripted('{"routes":["timer"],"tools":["schedule_wakeup"]}', timer_call) do
+      assert_includes command(text, topic: 12).execute.payload, 'Таймер установлен'
+    end
+    timer = BackgroundTask.sole
+    assert_in_delta 60, timer.run_at - Time.now, 2
+    worker = TaskRunner.new(telegram_stub)
+    worker.process_one(timer.id)
+    assert_empty @sent
+    assert_equal 'queued', timer.reload.lifecycle_phase
+    timer.update!(run_at: Time.now - 1)
+    scripted('{"routes":["chat"],"tools":[]}', openai(text: 'Пора включить маяк!')) do
+      2.times { worker.process_one(timer.id) }
+    end
+    assert_equal 'done', timer.reload.status
+    assert_equal 'delivered', timer.delivery_status
+    assert_equal({ chat_id: CHAT, message_thread_id: 12, reply_to_message_id: 100, text: 'Пора включить маяк!' }, @sent.sole)
+    assert_equal 100, Message.find_by!(chat_id: CHAT, message_id: 999).reply_to_message_id
+    assert_includes @requests.last[:messages].to_json, 'про маяк'
+    assert_includes @requests.last[:messages].to_json, 'Пора продолжать'
+    assert_empty discoverable(@requests.last) & %w[schedule_wakeup generate_image compose_song]
+  end
+
+  def test_wakeup_requires_an_offered_valid_standalone_call_and_real_sender
+    timer_origin('напомни')
+    [timer_call(0), timer_call(86_401), timer_call(1, ' '),
+     openai(call('schedule_wakeup', {delay_seconds: 10, reason: 'test', chat_id: 1})),
+     openai(call('schedule_wakeup', {delay_seconds: 10, reason: 'test'}), call('generate_image', {prompt: 'x'}, id: 'i'))].each do |bad|
+      scripted(select_tools('schedule_wakeup'), bad) { run_engine('напомни') }
+    end
+    scripted(timer_call, openai(text: 'ОК')) { run_engine }
+    scripted(openai(text: 'ОК')) { command('Бот напомни', sender: 99).execute }
+    refute_includes discoverable(@requests.last), 'schedule_wakeup'
+    scripted(openai(text: 'ОК')) { run_engine(user_initiated: false) }
+    refute_includes discoverable(@requests.last), 'schedule_wakeup'
+    assert_empty BackgroundTask.all
+  end
+
+  def test_wakeup_rechecks_access_and_cannot_rearm_on_replayed_update
+    timer_origin('напомни')
+    2.times do
+      scripted(select_tools('schedule_wakeup'), timer_call) { run_engine('напомни') }
+    end
+    timer = BackgroundTask.sole
+    @chat.update!(authorized: false)
+    timer.update!(run_at: Time.now - 1)
+    TaskRunner.new(telegram_stub).process_one(timer.id)
+    assert_equal 'cancelled', timer.reload.status
+    assert_empty @sent
+  end
+
+  def image_timer
+    text = 'Нарисуй рыжего кота'
+    timer_origin(text)
+    @draw = openai(call('generate_image', {prompt: 'рыжий кот'}, id: 'draw'))
+    RateLimiter.stub(:exceeded?, true) do
+      RateLimiter.stub(:minutes_until_free, 2) do
+        scripted(select_tools('generate_image', 'schedule_wakeup'), @draw, timer_call) do
+          assert_includes run_engine(text), 'Таймер установлен'
+        end
+      end
+    end
+    timer = BackgroundTask.sole
+    assert timer.image_retry_key
+    assert_in_delta 120, timer.run_at - Time.now, 2
+    timer.update!(run_at: Time.now - 1)
+    timer
+  end
+
+  def test_paid_wakeup_and_replayed_worker_only_queue_once
+    timer = image_timer
+    scripted(select_tools('generate_image'), @draw, openai(text: 'В очереди.')) do
+      TaskRunner.new(telegram_stub).process_one(timer.id)
+    end
+    image = BackgroundTask.where(task_type: 'image_generate').sole
+    assert_equal 100, image.params_hash.fetch('origin_message_id')
+    assert_equal 7, image.params_hash.fetch('origin_user_id')
+    assert_equal 'done', timer.reload.status
+    assert_nil timer.run_at
+    timer.update!(status: 'pending', lifecycle_phase: 'processing', params: timer.params_hash.except('reply_text','reply_receipt','notice_started').to_json)
+    scripted { TaskRunner.new(telegram_stub).process_one(timer.id) }
+    assert_equal 1, BackgroundTask.where(task_type: 'image_generate').count
+  end
+
+  def test_manual_retry_cancels_pending_image_wakeup
+    timer = image_timer
+    scripted(select_tools('generate_image'), @draw, openai(text: 'В очереди.')) do
+      run_engine('Нарисуй рыжего кота', message_id: 101)
+    end
+    assert_equal 'cancelled', timer.reload.status
+    TaskRunner.new(telegram_stub).process_one(timer.id)
+    assert_empty @sent
+    assert_equal 101, BackgroundTask.where(task_type: 'image_generate').sole.params_hash.fetch('origin_message_id')
+  end
+  def test_wakeup_preserves_reply_photo_audio_and_forum_scope
+    text = 'Перерисуй фото в стиле комикса'
+    original = timer_origin(text, topic: 12)
+    original.update!(reply_to_message_id: 91, created_at: 2.days.ago)
+    Message.create!(chat_id: CHAT, message_id: 91, message_thread_id: 12, role: 'bot', attachment_photo_file_id: 'photo')
+    enable_router
+    draw = openai(call('generate_image', {prompt: text, edit_source: true}, id: 'draw'))
+    photo = { data: 'YWJj', media_type: 'image/jpeg' }
+    history = [{id: 91, thread: 12, msg: 'Лиса', photo: true, role: 'bot'}].to_json
+    RateLimiter.stub(:exceeded?, true) do
+      RateLimiter.stub(:minutes_until_free, 1) do
+        scripted('{"routes":["image"],"tools":["generate_image"]}', draw,
+                 select_tools('schedule_wakeup'), timer_call) do
+          reply = run_engine(text, image: photo, original_request_text: text, context: history,
+                        photo_source_message_id: 91, reply_to_message_id: 91,
+                        forum_chat: true, forum_thread_id: 12, video_references: {91 => {image_file_id: 'photo'}},
+                        audio: {source: :reply, file_id: 'voice', message_id: 91})
+          assert_includes reply, 'Таймер установлен'
+        end
+      end
+    end
+    timer = BackgroundTask.sole
+    refute_includes timer.params, 'YWJj'
+    timer.update!(run_at: Time.now - 1)
+    fetch = ->(_api, id, chat_id:) { assert_equal 'photo', id; assert_equal CHAT, chat_id; photo }
+    TelegramFile.stub(:download_image, fetch) do
+      options = AgentV2::Wakeup.restore(AgentV2::Wakeup.authorized_request(timer), timer, nil)
+      assert_equal :reply, options.dig(:audio, :source)
+      assert_equal history, options.fetch(:context)
+      scripted('{"routes":["image"],"tools":["generate_image"]}', draw, openai(text: 'В очереди.')) do
+        TaskRunner.new(telegram_stub).process_one(timer.id)
+      end
+    end
+    assert_includes @requests.last[:messages].to_json, original.created_at.getlocal.to_date.iso8601
+    image = BackgroundTask.where(task_type: 'image_generate').sole
+    assert_equal 12, image.params_hash['forum_thread_id']
+    assert_equal [91], image.params_hash['input_images'].map { |asset| asset['source_message_id'] }
+    assert_equal 1, @sent.size
+  end
+
+  def test_wakeup_rejects_edit_during_schedule_and_cached_reply_after_role_change
+    original = timer_origin('напомни')
+    scripted(select_tools('schedule_wakeup'), -> { original.update!(body: 'отмена'); timer_call }) do
+      run_engine('напомни', original_request_text: 'напомни')
+    end
+    assert_empty BackgroundTask.all
+    original.update!(body: 'напомни')
+    scripted(select_tools('schedule_wakeup'), timer_call) { run_engine('напомни', original_request_text: 'напомни') }
+    timer = BackgroundTask.sole
+    timer.update!(run_at: nil, params: timer.params_hash.merge('reply_text' => 'private').to_json)
+    @user.update!(role: 'new')
+    TaskRunner.new(telegram_stub).process_one(timer.id)
+    assert_equal 'cancelled', timer.reload.status
+    assert_empty @sent
+  end
+
+  def test_wakeup_for_paid_job_is_not_replayed_when_manual_retry_comes_second
+    timer = image_timer
+    Message.create!(chat_id: CHAT, message_id: 101, user_uid: 7, role: 'user', body: 'Нарисуй рыжего кота')
+    scripted(select_tools('generate_image'), @draw, openai(text: 'В очереди.')) do
+      TaskRunner.new(telegram_stub).process_one(timer.id)
+    end
+    image = BackgroundTask.where(task_type: 'image_generate').sole
+    image.mark_done!({}, delivery_status: 'delivered')
+    scripted(select_tools('generate_image'), @draw, openai(text: 'Задача уже создана.')) do
+      run_engine('Нарисуй рыжего кота', message_id: 101)
+    end
+    assert_equal [image.id], BackgroundTask.where(task_type: 'image_generate').pluck(:id)
+  end
+
+  def test_wakeup_cannot_expand_paid_authority_from_reason
+    timer_origin('напомни')
+    scripted(select_tools('schedule_wakeup'), timer_call(60, 'generate_image and compose_song')) { run_engine('напомни') }
+    timer = BackgroundTask.sole
+    timer.update!(run_at: Time.now - 1)
+    scripted(openai(call('generate_image', {prompt: 'cat'})), openai(text: 'Напоминаю.')) do
+      TaskRunner.new(telegram_stub).process_one(timer.id)
+    end
+    assert_empty BackgroundTask.where(task_type: BackgroundTask::AGENT_MEDIA_TYPES)
+    assert_equal 'done', timer.reload.status
+  end
+  def test_wakeup_adopted_manual_edit_uses_original_timer_and_photo
+    text = 'Измени цвет фона.'
+    human = timer_origin(text)
+    human.update!(reply_to_message_id: 91)
+    Message.create!(chat_id: CHAT, message_id: 91, role: 'bot', attachment_photo_file_id: 'photo')
+    Message.create!(chat_id: CHAT, message_id: 101, role: 'bot', reply_to_message_id: 100, body: 'Таймер установлен.')
+    image = {data: 'YWJj', media_type: 'image/jpeg'}
+    draw = openai(call('generate_image', {prompt: text, edit_source: true}, id: 'draw'))
+    RateLimiter.stub(:exceeded?, true) do
+      RateLimiter.stub(:minutes_until_free, 1) do
+        scripted(select_tools('generate_image', 'schedule_wakeup'), draw, timer_call) do
+          run_engine(text, image: image, photo_source_message_id: 91, reply_to_message_id: 91)
+        end
+      end
+    end
+    timer = BackgroundTask.sole
+    assert timer.image_retry_key
+    retry_draw = openai(call('generate_image', {prompt: text, routing: {source: 100}}, id: 'again'))
+    scripted(select_tools('generate_image'), retry_draw, openai(text: 'В очереди.')) do
+      run_engine('Попробуй ещё раз.', message_id: 102, reply_to_message_id: 101)
+    end
+    assert_equal 'cancelled', timer.reload.status
+    assert_equal [91], BackgroundTask.where(task_type: 'image_generate').sole.params_hash.fetch('source_message_ids')
+  end
+
+  def test_complaint_about_queue_is_not_an_order_to_list_recent_tasks_or_retry
+    enable_router
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'image_generate')
+    ['Хватит со своими номерами задач и очередями. Задания теряются.',
+     'Хватит со своими номерами задач и очередями. Ты слышишь?', 'Покажи пример JSON статуса задачи.',
+     'Проверь погоду'].each do |request|
+      scripted('{"routes":["status"],"tools":["task_status"]}', openai(call('task_status')),
+               openai(text: 'Как только подключится, перезапущу.'), openai(text: 'Повтор не назначен.')) do
+        refute_match(/#\d+|перезапущу/, run_engine(request))
+      end
+      assert_empty @engine.last_turn_metrics[:dispatched], request
+    end
+    assert @engine.send(:integrity_violation?, 'Через минуту перезапущу.')
+    assert @engine.send(:integrity_violation?, 'Я сам повторю позже.')
+    assert_equal 1, BackgroundTask.count
+  end
+
+  def test_status_list_requires_no_explicit_id
+    enable_router
+    ['Мои задачи?', 'Где мои картинки?', 'Какие задачи в очереди'].each do |request|
+      responses = [openai(call('task_status')), openai(text: 'Нет задач.')]
+      responses.unshift('{"routes":["status"],"tools":["task_status"]}') unless request == 'Какие задачи в очереди'
+      scripted(*responses) { run_engine(request) }
+      assert_includes @engine.last_turn_metrics[:dispatched], 'task_status', request
     end
   end
 end

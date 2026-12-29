@@ -136,19 +136,20 @@ module Agent
       return if value.match?(/(?:\b(?:example|quote|quoted|translate|git|http)\b|пример|цитат|перевед|что\s+значит|объясни|в\s+истори|из\s+истори|history\s+(?:says|said)|previous\s+message)/i)
 
       subject = /(?:задач|генераци|картинк|изображени|видео|песн|трек|кавер|аудио)\w*|\b(?:task|job|generation|image|video|song|track|cover|audio)\b/i
-      explicit_status = /(?:статус|состоян|прогресс|очеред|выполня|обрабаты|достав|что\s+(?:там\s+)?с|(?:как|где)\s+(?:там\s+)?(?:задач|генераци|картинк|изображени|видео|песн|трек|кавер|аудио)|\b(?:status|state|progress|queued|running|processing|delivered)\b|\b(?:how|where)\s+is\b|\bwhat(?:'s|\s+is)\s+happening\s+with\b)/i
+      explicit_status = /(?:статус|состоян|прогресс|выполня|обрабаты|достав|что\s+(?:там\s+)?с|(?:как|где)\s+(?:там\s+)?(?:задач|генераци|картинк|изображени|видео|песн|трек|кавер|аудио)|\b(?:status|state|progress|queued|running|processing|delivered)\b|\b(?:how|where)\s+is\b|\bwhat(?:'s|\s+is)\s+happening\s+with\b)/i
       completion = /(?:готов|заверш|сделан|закончен|упал|ошибк)\w*|\b(?:done|ready|finished|complete|failed)\b/i
-      request_frame = /\?|(?:^|\s)(?:проверь|скажи|покажи|узнай|что|как|где|есть\s+ли|готова?\s+ли)\b|\b(?:check|show|tell|is|are|was|were|what|how|where)\b/i
+      request_frame = /\?|(?:^|\s)(?:проверь|скажи|покажи|узнай|что|как|какие|где|есть\s+ли|готова?\s+ли)\b|\b(?:check|show|tell|is|are|was|were|what|how|where)\b/i
       # Keep scene details and model names out of a separate status question.
       creation = /#{DRAW_DIRECTIVE}|(?:сгенерируй|создай|draw|generate|create)\b/i
-      parts = [value]
+      parts = value.split(/[\n;]+|(?<=[.!?])\s+/)
       if value.match?(creation)
-        parts = value.split(/[\n;]+|(?<=[.!?])\s+|,\s*|\s+(?:и|затем|and|then)\s+/i).select do |part|
+        parts = parts.flat_map { |part| part.split(/,\s*|\s+(?:и|затем|and|then)\s+/i) }.select do |part|
           !part.match?(creation) && (part.match?(request_frame) || part.match?(/\A\s*(?:какой статус|статус|прогресс|status|progress)\b/i))
         end
       end
       return unless parts.any? do |part|
-        part.match?(subject) && (part.match?(explicit_status) || (part.match?(completion) && part.match?(request_frame)))
+        part.match?(subject) && (part.match?(explicit_status) || part.match?(/\A\s*(?:очередь задач|список задач|последние задачи)/i) ||
+          ((part.match?(completion) || part.match?(/очеред/i)) && part.match?(request_frame)))
       end
 
       ids = value.scan(/(?:задач[[:alpha:]]*|task)\s*#?\s*(\d+)|#\s*(\d+)/i)

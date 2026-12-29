@@ -34,7 +34,7 @@ module Agent
 
     def report(chat_id:, source:, error:, parent_task: nil, context: nil, forum_thread_id: nil)
       return nil if chat_id.nil?
-      return nil if parent_task&.task_type == 'agent_event'
+      return nil if %w[agent_event agent_wakeup].include?(parent_task&.task_type)
 
       text_delivery = source == 'message_responder.deliver.text'
       event_type = text_delivery ? 'telegram_reply_delivery' : 'runtime_error'
@@ -79,7 +79,7 @@ module Agent
 
     def report_task_failure(task, source: 'background_task')
       return nil unless task
-      return nil if %w[agent_event failure_notice].include?(task.task_type)
+      return nil if %w[agent_event agent_wakeup failure_notice].include?(task.task_type)
       return nil if %w[knowledge_review knowledge_compact].include?(task.task_type) && !task.params_hash['notify']
       existing = existing_event_for(task)
       return existing if existing

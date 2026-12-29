@@ -8,6 +8,7 @@ module AgentV2
 
     TOOLS = {
       'chat' => %w[calculate get_random_phrase load_skill],
+      'timer' => %w[schedule_wakeup],
       'web' => %w[google_search fetch_page calculate weather],
       'page' => %w[fetch_page],
       'memory' => %w[load_messages knowledge_search hindsight_recall hindsight_reflect knowledge_add knowledge_delete remember forget load_skill],
@@ -29,10 +30,12 @@ module AgentV2
       memory — факты и шутки этого чата (knowledge_search), точная переписка (load_messages). Упоминание
       публичного имени, цитаты или ответ на реплику сами по себе не требуют памяти. Для двух независимых вопросов выбери оба.
       chat — беседа, перевод, пересказ, арифметика, создание текста, ответ без поиска, навыки.
+      timer — напоминание или отложенный ответ. Выбери schedule_wakeup, если нужно вернуться позже.
       page — чтение данной ссылки. vision — посмотреть или описать изображения, в том числе старые картинки из переписки (это vision, не memory). image — поиск или создание фото, GIF, рисунок, правка.
       video — создание видео. music — песня или запись с нуля (compose_song), обработка готового аудио,
       стемы и обложки. Обсуждение возможностей или стоимости — без вызова. radio — эфир, библиотека и заказы.
-      games — правила, награды, гороскоп. status — состояние заданий или бота. Для неясной задачи верни general.
+      games — правила, награды, гороскоп. status — запрос состояния заданий или бота.
+      Жалоба на ответы, номера задач или очередь без просьбы проверить статус — chat. Для неясной задачи верни general.
     TEXT
 
     def self.choose(text, reply:, attachments:, chat_id:, user_uid:, available:)
