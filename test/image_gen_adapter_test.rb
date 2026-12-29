@@ -1163,8 +1163,8 @@ class HandlerAdapterIntegrationTest < BotTest
     FakeGptMaster.response = 'I can’t help'
 
     assert_equal :pending, ImageGenTaskHandler.new.call(task, @bot)
-    assert_includes @fake_adapter.submit_calls.first[:prompt], request
-    assert_equal 'ok', BackgroundTask.find(task.id).params_hash.dig('composer', 'status')
+    assert_equal request, @fake_adapter.submit_calls.first[:prompt]
+    assert_equal 'fallback', BackgroundTask.find(task.id).params_hash.dig('composer', 'prompt_usage')
   end
 
   def test_blank_prompt_composer_output_falls_back_to_raw_user_request
@@ -2431,6 +2431,10 @@ class HandlerAdapterIntegrationTest < BotTest
     assert handler.send(:unsafe_composed_prompt?, 'Нарисуй #42, задача #5134 В ОЧЕРЕДИ', 'Нарисуй #42', params)
     assert handler.send(:unsafe_composed_prompt?, 'Смягчённая сцена', 'Нарисуй «#42»', params)
     assert handler.send(:unsafe_composed_prompt?, 'Один дракон над сценой', 'Нарисуй два дракона', params)
+    assert handler.send(:unsafe_composed_prompt?, 'Драконы над сценой', 'Нарисуй два дракона', params)
+    refute handler.send(:unsafe_composed_prompt?, 'Лиса на сцене', 'На Wan 2.7 нарисуй лису', params)
+    refute handler.send(:unsafe_composed_prompt?, 'Лиса на сцене', 'Нарисуй лису через Qwen Image 3 Pro', params)
+    refute handler.send(:unsafe_composed_prompt?, 'Три дракона', 'Нарисуй несколько драконов', params)
     refute handler.send(:unsafe_composed_prompt?, 'Два дракона стоят в очереди за мороженым', 'Нарисуй двух драконов', params)
   end
 
@@ -2442,7 +2446,7 @@ class HandlerAdapterIntegrationTest < BotTest
     assert_equal :pending, ImageGenTaskHandler.new.call(task, @bot)
     assert_includes gpt_text(FakeGptMaster.captured.first), 'Китайские гребешки с вешенками'
     refute_includes gpt_text(FakeGptMaster.captured.first), 'id=627782'
-    assert_equal "нарисуй\n#{scene}", @fake_adapter.submit_calls.first[:prompt]
+    assert_equal scene, @fake_adapter.submit_calls.first[:prompt]
   end
 
   def test_bare_draw_reply_with_refusal_or_invalid_composition_does_not_submit
@@ -2496,12 +2500,24 @@ class HandlerAdapterIntegrationTest < BotTest
     subject = 'Знак радиобота 42FM: микрофон с антенной.'
     task = fresh_task(request: request, prompt_context: '[]')
     task.update!(params: task.params_hash.merge('visual_brief' => subject).to_json)
-    FakeGptMaster.response = subject + ' Надпись «Эфир».'
+    scene = 'Знак радиобота 42FM с микрофоном, антенной и надписью «Эфир».'
+    FakeGptMaster.response = scene
     assert_equal :pending, ImageGenTaskHandler.new.call(BackgroundTask.find(task.id), @bot)
     assert_includes gpt_text(FakeGptMaster.captured.last), subject
-    assert_includes @fake_adapter.submit_calls.first[:prompt], '«Эфир»'
-    assert_includes @fake_adapter.submit_calls.first[:prompt], subject
-    assert_equal 'agent_brief', BackgroundTask.find(task.id).params_hash.dig('composer', 'prompt_usage')
+    assert_includes gpt_text(FakeGptMaster.captured.last), request
+    assert_equal scene, @fake_adapter.submit_calls.first[:prompt]
+    assert_equal 'composed', BackgroundTask.find(task.id).params_hash.dig('composer', 'prompt_usage')
+  end
+
+  def test_invalid_contextual_design_cannot_submit_an_incomplete_brief
+    ['Герб радиобота с антенной.', 'Надпись «Эфир» на луне.'].each do |incomplete|
+      task = fresh_task(request: 'Нарисуй свой герб с надписью «Эфир»', prompt_context: '[]')
+      task.update!(params: task.params_hash.merge('visual_brief' => 'Герб радиобота с антенной.').to_json)
+      FakeGptMaster.response = incomplete
+
+      assert_equal :failed, ImageGenTaskHandler.new.call(BackgroundTask.find(task.id), @bot)
+    end
+    assert_empty @fake_adapter.submit_calls
   end
 
   def test_plain_logo_preserves_the_literal_brief
@@ -2521,14 +2537,15 @@ class HandlerAdapterIntegrationTest < BotTest
       'Поменяй текст на DORIAN TOUR. Сделай фон красным.',
       'Change the title to DORIAN TOUR and the background to red',
     ]
-    FakeGptMaster.response = 'Напиши «DORIAN TOUR» и перекрась фон в красный.'
+    scene = 'Напиши «DORIAN TOUR» и перекрась фон в красный.'
+    FakeGptMaster.response = scene
 
     requests.each do |request|
       task = fresh_task(input_image: Base64.strict_encode64('fakebytes'), request: request, prompt_context: '[]')
 
       assert_equal :pending, ImageGenTaskHandler.new.call(task, @bot), request
       assert_includes gpt_text(FakeGptMaster.captured.last), '[edit]'
-      assert_includes @fake_adapter.submit_calls.last[:prompt], request
+      assert_equal scene, @fake_adapter.submit_calls.last[:prompt]
       refute_includes @fake_adapter.submit_calls.last[:prompt], 'без изменений'
     end
   end
@@ -2540,7 +2557,7 @@ class HandlerAdapterIntegrationTest < BotTest
     FakeGptMaster.response = scene
 
     assert_equal :pending, ImageGenTaskHandler.new.call(task.reload, @bot)
-    assert_equal "#{request}\n#{scene}", @fake_adapter.submit_calls.first[:prompt]
+    assert_equal scene, @fake_adapter.submit_calls.first[:prompt]
     assert_equal 'composed', task.reload.params_hash.dig('composer', 'prompt_usage')
   end
 

@@ -242,7 +242,7 @@ class ImageGenTaskHandler
     'девять' => 9, 'nine' => 9, 'десять' => 10, 'ten' => 10,
     'несколько' => :multiple, 'several' => :multiple, 'multiple' => :multiple,
   }.freeze
-  COUNT_PATTERN = /(?<![[:alnum:]])(\d{1,2}|#{COUNT_VALUES.keys.join('|')})\s+([[:alpha:]]{3,})/i
+  COUNT_PATTERN = /(?<![[:alnum:]])(?<!\d[.,])(\d{1,2}|#{COUNT_VALUES.keys.join('|')})\s+([[:alpha:]]{3,})/i
 
   def prepare_prompt(task, api, params, adapter, model_key, images)
     editing = images.any?
@@ -285,14 +285,14 @@ class ImageGenTaskHandler
     else
       get_relevant_knowledge(request, task.chat_id)
     end
-    visual_brief = params['visual_brief'].to_s.strip
-    if !visual_brief.empty? && !editing && !contextual_draw
-      combined = with_original_directive(visual_brief, request, params)
-      agent_prompt = combined unless unsafe_composed_prompt?(combined, request, params)
-    end
+    visual_brief = params['visual_brief'].to_s.strip.presence unless editing || contextual_draw
     template = adapter.prompt_template(mode) % {
-      request: agent_prompt || request, context: context, knowledge: knowledge, model_name: model_key || 'AI image generator'
+      request: request, context: context, knowledge: knowledge, model_name: model_key || 'AI image generator'
     }
+    if visual_brief
+      template += "\nСправка агента для уточнения образа. Сохрани указанный предмет, " \
+                  "но при расхождении следуй запросу пользователя:\n#{visual_brief}"
+    end
     if prior_brief && !exact_edit
       template += <<~BRIEF
 
@@ -303,8 +303,10 @@ class ImageGenTaskHandler
         Если текущий пользователь просит повторить тот же замысел, исправить результат
         предыдущей работы или выполнить её на другой модели, сохрани действие, сюжет,
         количество и другие визуальные требования прежнего брифа. Применяй текущие
-        уточнения. При смене модели или повторе той же сцены не меняй ракурс или сюжет
-        без просьбы пользователя. Названия моделей не должны появляться на картинке.
+        уточнения. Сверь исходник с замыслом. Если результат не удался, опиши,
+        что заменить и как должен выглядеть результат. При перерисовке, в том числе
+        на другой модели, сохрани замысел, но выбери новую композицию, если
+        пользователь не задал её явно.
         Если текущий запрос задаёт самостоятельную локальную правку или новый замысел,
         выполни только текущий запрос и не переноси прежние инструкции.
         Здесь действует другой формат ответа: верни только JSON с булевым
@@ -338,7 +340,8 @@ class ImageGenTaskHandler
 
     if status == :ok &&
        (candidate.empty? || unsafe_composed_prompt?(candidate, request, params) ||
-         (contextual_draw && !matches_reply_subject?(candidate, subject)))
+         (contextual_draw && !matches_subject?(candidate, subject)) ||
+         (visual_brief && !matches_subject?(candidate, visual_brief)))
       status = :invalid
     end
 
@@ -357,14 +360,12 @@ class ImageGenTaskHandler
 
     prompt, usage = if exact_edit
       ["#{request.strip}\nЗамени только запрошенную надпись на приложенном исходнике. Сохрани остальной текст, композицию и оформление без изменений.", 'literal']
-    elsif agent_prompt && status == :ok
-      [agent_prompt, 'agent_brief']
-    elsif agent_prompt
-      [nil, 'unavailable']
-    elsif literal_design
+    elsif literal_design && !visual_brief
       [request.strip, 'literal']
     elsif status == :ok
-      [task.image_reference_key ? candidate : with_original_directive(candidate, request, params), 'composed']
+      [candidate, 'composed']
+    elsif visual_brief
+      [nil, 'unavailable']
     elsif !prior_brief && !task.image_reference_key && !contextual_draw && self_contained_request?(request)
       [request.strip, 'fallback']
     else
@@ -414,13 +415,17 @@ class ImageGenTaskHandler
     nil
   end
 
-  def matches_reply_subject?(prompt, subject)
+  def matches_subject?(prompt, subject)
     anchors = subject.to_s.downcase.scan(/[[:alpha:]]{3,}/).reject do |word|
       %w[нарисуй сделай покажи очень этот эта это вот просто как что там тут].include?(word)
     end
-    words = prompt.downcase.scan(/[[:alpha:]]{3,}/)
-    matched = anchors.uniq.count { |anchor| words.any? { |word| word[0, 4] == anchor[0, 4] } }
+    words = word_stems(prompt)
+    matched = anchors.uniq.count { |anchor| words.include?(anchor[0, 4]) }
     matched >= [2, anchors.uniq.size].min && matched.positive?
+  end
+
+  def word_stems(text)
+    text.downcase.scan(/[[:alpha:]]{3,}/).map { |word| word[0, 4] }
   end
 
   def unsafe_composed_prompt?(composed, request, params)
@@ -429,9 +434,19 @@ class ImageGenTaskHandler
 
     required = quoted_labels(request)
     return true if required.any? { |label| !composed.include?(label) }
+    return true if required.include?(composed)
 
     requested_counts = explicit_counts(request)
-    explicit_counts(composed).any? do |count, subject|
+    return false if requested_counts.empty?
+
+    composed_counts = explicit_counts(composed)
+    # A model version can look like a number followed by a noun (e.g. Qwen Image 3 Pro).
+    subjects = word_stems(composed)
+    requested_counts.each do |count, subject|
+      return true if count.is_a?(Integer) && count > 1 && subjects.include?(subject) && !composed_counts.assoc(count)
+    end
+
+    composed_counts.any? do |count, subject|
       requested_counts.any? do |required_count, required_subject|
         next false unless required_subject == subject
         if count == :multiple || required_count == :multiple
@@ -451,11 +466,6 @@ class ImageGenTaskHandler
     text.downcase.scan(COUNT_PATTERN).map do |count, subject|
       [COUNT_VALUES.fetch(count) { count.to_i }, subject[0, 4]]
     end
-  end
-
-  def with_original_directive(candidate, request, params)
-    return candidate unless params.key?('prompt_context') && !candidate.include?(request.strip)
-    "#{request.strip}\n#{candidate}"
   end
 
   def self_contained_request?(request)

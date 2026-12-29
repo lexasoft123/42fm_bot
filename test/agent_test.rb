@@ -2400,7 +2400,7 @@ class RunnerTest < BotTest
     submitted = submissions.sole
     assert_equal model_id, submitted.fetch(:model)
     assert_equal 1, submitted.fetch(:input_images).size
-    assert_equal "#{requested_edit}\n#{renderer_prompt}", submitted.fetch(:prompt)
+    assert_equal renderer_prompt, submitted.fetch(:prompt)
     refute_includes submitted.fetch(:prompt), old_caption
   end
 
@@ -2447,10 +2447,12 @@ class RunnerTest < BotTest
     adapter.define_singleton_method(:synchronous?) { false }
     adapter.define_singleton_method(:submit) { |**payload| submissions << payload; 'fake-wan-job' }
     handler = ImageGenTaskHandler.new
-    final_prompt = 'Сохрани сцену с лисой, жонглирующей двумя зелёными кубиками.'
+    final_prompt = 'Покажи сверху лису, жонглирующую двумя зелёными кубиками.'
     compose = ->(_task, _params, template, assets) do
       assert_includes template, previous
       assert_includes template, request
+      assert_includes template, 'выбери новую композицию'
+      refute_includes template, 'не меняй ракурс'
       refute_includes template, caption
       assert_equal [image.fetch(:data)], assets.map { |asset| asset.fetch(:data) }
       result = { use_previous_brief: true, prompt: final_prompt }.to_json
@@ -2460,7 +2462,7 @@ class RunnerTest < BotTest
       handler.stub(:compose_image_prompt, compose) { assert_equal :pending, handler.call(task, nil) }
     end
     assert_equal model_id, submissions.sole.fetch(:model)
-    assert_equal "#{request}\n#{final_prompt}", submissions.sole.fetch(:prompt)
+    assert_equal final_prompt, submissions.sole.fetch(:prompt)
     assert task.reload.params_hash.dig('composer', 'prior_brief_adopted')
   end
 
