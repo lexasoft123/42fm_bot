@@ -26,7 +26,7 @@ module Agent
         alog :warn, "watchdog: explicit task-status request without task_status call — checking#{status_args['task_id'] ? " ##{status_args['task_id']}" : ' recent tasks'}"
         call_id = "task_status_watchdog_#{i + 1}"
         messages << build_watchdog_call('task_status', call_id, status_args)
-        result = execute_tool('task_status', status_args)
+        result = execute_tool('task_status', status_args, native: true)
         return sanitize_telegram_identity_links(@last_status_display) if @last_status_display && status_only_request?
         messages << build_tool_result_message(call_id, result)
         return :retry
@@ -72,7 +72,7 @@ module Agent
       if (url = pending_direct_page) && !@direct_page_checked
         @direct_page_checked = true
         args = { 'url' => url }
-        result = execute_tool('fetch_page', args)
+        result = execute_tool('fetch_page', args, native: true)
         if @pages_attempted.include?(url)
           return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page
           messages << build_watchdog_call('fetch_page', "read_link_#{i}", args)

@@ -68,6 +68,23 @@ class AgentV2Test < BotTest
                       'finish_reason' => calls.empty? ? 'stop' : 'tool_calls' }] }
   end
 
+  def select_tools(*names, id: 'select', api: 'openai')
+    return openai(call('load_tools', { names: names }, id: id)) if api == 'openai'
+
+    { 'content' => [{ 'type' => 'tool_use', 'id' => id, 'name' => 'load_tools', 'input' => { 'names' => names } }] }
+  end
+
+  def offered(request)
+    request[:tools].map { |tool| AgentV2::Tools.tool_name(tool) }
+  end
+
+  def discoverable(request)
+    loader = request[:tools].find { |t| AgentV2::Tools.tool_name(t) == 'load_tools' }
+    return [] unless loader
+
+    (loader[:input_schema] || loader.dig(:function, :parameters)).dig(:properties, 'names', :items, :enum)
+  end
+
   def run_engine(text = 'вопрос', **options)
     @engine = AgentV2::Engine.new(text: text, context: '[]', knowledge: '', chat_id: CHAT, user: @user,
       requester_uid: 7, message_id: 100, radio: nil, **options)
@@ -80,10 +97,98 @@ class AgentV2Test < BotTest
     Settings.chat_gpt['settings'] = common.fetch('settings').slice('agent_router')
   end
 
+  def test_discovery_delays_dynamic_schema_and_keeps_all_required_fields_on_both_apis
+    enable_router
+    %w[openai anthropic].each do |api|
+      @requests.clear
+      resolved = []
+      build = Agent::ToolRegistry.method(:definition_for)
+      resolve = ->(tool, **opts) { resolved << tool.name; build.call(tool, **opts) }
+      finish = api == 'openai' ? openai(text: 'Уточни жанр.') : { 'content' => [{ 'type' => 'text', 'text' => 'Уточни жанр.' }] }
+      Agent::ToolRegistry.stub(:definition_for, resolve) do
+        scripted('{"routes":["music"],"tools":["radio_remove","generate_image"]}',
+                 -> { assert_empty resolved; select_tools('compose_song', api: api) },
+                 select_tools('cover_audio', id: 'later', api: api), finish, api: api) do
+          run_engine('Как записать песню?')
+        end
+      end
+      assert_equal %w[compose_song cover_audio], resolved
+      assert_equal ['load_tools'], offered(@requests[1])
+      refute_includes discoverable(@requests[1]), 'radio_remove'
+      refute_includes @requests.first[:messages].to_json, 'radio_remove'
+      assert_equal %w[compose_song load_tools], offered(@requests[2])
+      assert_equal %w[compose_song cover_audio load_tools], offered(@requests[3])
+      expected = Agent::ToolRegistry.definitions_for(user_role: 'member', api_type: api)
+      %w[compose_song cover_audio].each do |name|
+        assert_equal expected.find { |t| AgentV2::Tools.tool_name(t) == name },
+                     @requests.last[:tools].find { |t| AgentV2::Tools.tool_name(t) == name }
+      end
+      assert_equal 2, @engine.last_turn_metrics[:discovery_rounds]
+      assert_equal 1, @engine.last_turn_metrics[:iterations]
+      assert_empty @engine.last_turn_metrics[:dispatched]
+      assert_empty BackgroundTask.all
+    end
+  end
+
+  def test_unauthorized_selection_rejects_the_whole_list_and_unloaded_writes_never_run
+    radio = Object.new
+    radio.define_singleton_method(:request) { |*| raise Minitest::Assertion, 'unselected radio write' }
+    scripted(select_tools('radio_request', 'radio_remove'), openai(call('radio_request', { query: 'Track' })),
+             openai(text: 'Не выполнено.')) { run_engine('Закажи трек', radio: radio) }
+    assert_equal ['load_tools'], offered(@requests[1])
+    assert_equal 'invalid_arguments', JSON.parse(@requests[1][:messages].last[:content])['status']
+    assert_equal 'denied', JSON.parse(@requests.last[:messages].last[:content])['status']
+    assert_empty @engine.last_turn_metrics[:dispatched]
+  end
+
+  def test_mixed_selection_and_action_never_dispatch_even_after_discovery_limit
+    enable_router
+    mixed = ->(i) { openai(call('load_tools', { names: ['calculate'] }, id: "s#{i}"),
+                            call('generate_image', { prompt: 'кот' }, id: "img#{i}")) }
+    scripted('{"routes":["image"],"tools":["generate_image"]}', *4.times.map(&mixed)) do
+      run_engine('Расскажи о картинках.')
+    end
+    assert_equal 'separate_call_required', JSON.parse(@requests[2][:messages].last[:content])['status']
+    assert_equal ['generate_image'], offered(@requests.last)
+    assert_empty @engine.last_turn_metrics[:dispatched]
+    assert_empty BackgroundTask.all
+  end
+
+  def test_denied_status_guess_cannot_disable_the_authoritative_lookup
+    enable_router
+    scripted('{"routes":["status","chat"],"tools":[]}', openai(call('task_status', { task_id: 42 })),
+             openai(text: 'Наверное, готово.'), openai(text: 'Сумма равна 3.')) do
+      assert_includes run_engine('Какой статус задачи #42 и сколько будет 1 + 2?'), '#42 в этом чате не нашёл'
+    end
+    assert_equal 1, @engine.last_turn_metrics[:dispatched]['task_status']
+    refute_includes offered(@requests.last), 'task_status'
+  end
+
+  def test_chat_can_choose_memory_for_a_community_reference_but_never_in_a_forum
+    enable_router
+    queries = []
+    tool = Agent::ToolRegistry.find('knowledge_search')
+    old = tool.handler
+    tool.handler = ->(args, _) { queries << args['query']; 'У нас это сиреневый маяк.' }
+    scripted('{"routes":["chat"],"tools":[]}', select_tools('knowledge_search'),
+             openai(call('knowledge_search', { query: 'Лунопёк' })), openai(text: 'Сиреневый маяк.')) do
+      run_engine('Придумай рассказ про Лунопёк')
+    end
+    assert_equal ['Лунопёк'], queries
+    scripted('{"routes":["chat"],"tools":["knowledge_search"]}', openai(text: 'Привет')) do
+      run_engine('Привет', forum_chat: true)
+    end
+    refute_includes discoverable(@requests.last) + offered(@requests.last), 'knowledge_search'
+    assert_includes AgentV2::Route.new(%w[chat radio]).tools, 'load_messages'
+    refute_includes AgentV2::Route.new(%w[chat web]).tools, 'knowledge_search'
+  ensure
+    tool.handler = old if tool
+  end
+
   def test_public_question_uses_web_evidence_and_never_chat_memory
     enable_router
     question = 'можно ли выжить после ерофеевских коктейлей типа "слезы комсомолки"?'
-    route = { routes: ['web'] }.to_json
+    route = { routes: ['web'], tools: ['google_search'] }.to_json
     search = Agent::ToolRegistry.find('google_search')
     old = search.handler
     search.handler = lambda do |args, ctx|
@@ -131,7 +236,7 @@ class AgentV2Test < BotTest
     query = openai(call('google_search', { query: 'вышел роман Дюна', media_type: 'text' }))
     draft = openai(text: 'Оба вышли в 1965.')
     ['В каком году вышел роман „Солярис“?', 'В каком году вышел роман Солярис?', 'Когда вышли «Солярис» и «Дюна»?'].each do |q|
-      scripted('{"routes":["web"]}', query, draft, draft) do
+      scripted('{"routes":["web"],"tools":["google_search"]}', query, draft, draft) do
         assert_equal 'Пока не знаю ответа.', run_engine(q)
       end
       assert_equal 'unverified', @engine.last_turn_metrics[:search_outcome]
@@ -153,13 +258,13 @@ class AgentV2Test < BotTest
       'Марс покрыт пылью.'
     end
     context = [{ id: 20, role: 'bot', msg: 'Марс покрыт пылью (https://science.nasa.gov/mars/).' }].to_json
-    scripted('{"routes":["chat"]}', openai(call('google_search', { query: 'пруф', media_type: 'text' })),
+    scripted('{"routes":["chat"]}', select_tools('google_search'), openai(call('google_search', { query: 'пруф', media_type: 'text' })),
              openai(text: 'Марс покрыт пылью.')) do
       assert_equal 'Марс покрыт пылью.', run_engine('пруфани', context: context, reply_to_message_id: 20)
     end
     assert_equal ['Марс покрыт пылью.'], queries
     assert_equal 'evidence', @engine.last_turn_metrics[:search_outcome]
-    scripted('{"routes":["chat"]}', openai(call('google_search', { query: 'Марс', media_type: 'text' })),
+    scripted('{"routes":["chat"]}', select_tools('google_search'), openai(call('google_search', { query: 'Марс', media_type: 'text' })),
              openai(text: 'Марс покрыт пылью.')) { run_engine('погугли Марс') }
     assert_equal 'Марс', queries.last
     assert_equal 1, @engine.last_turn_metrics[:search_count]
@@ -182,7 +287,7 @@ class AgentV2Test < BotTest
     request = 'Какой талисман мы выбрали для ночного эфира и как называется зал фестиваля «Ледяная Комета»?'
     private_query = { query: 'талисман ночного эфира', media_type: 'text' }
     public_query = private_query.merge(routing: { public_query: 'фестиваля «Ледяная Комета»' })
-    scripted('{"routes":["memory","web"]}', openai(call('google_search', private_query)),
+    scripted('{"routes":["memory","web"],"tools":["google_search"]}', openai(call('google_search', private_query)),
              openai(call('google_search', public_query, id: 'b')), openai(text: 'Зал Медная Сфера.')) do
       assert_equal 'Зал Медная Сфера.', run_engine(request)
     end
@@ -204,7 +309,7 @@ class AgentV2Test < BotTest
       ])
       'В 1921.'
     end
-    scripted('{"routes":["web"]}', openai(call('google_search', { query: 'Лем дата рождения', media_type: 'text' })),
+    scripted('{"routes":["web"],"tools":["google_search"]}', openai(call('google_search', { query: 'Лем дата рождения', media_type: 'text' })),
              openai(text: 'В 1921.')) do
       assert_equal 'В 1921.', run_engine('А когда он родился?', reply_to_message_id: 1,
         context: [{ id: 1, role: 'bot', msg: 'Автор — Станислав Лем.' }].to_json)
@@ -218,7 +323,7 @@ class AgentV2Test < BotTest
     enable_router
     all = Agent::ToolRegistry.tools.map(&:name) - ['cancel_task']
     assert_empty all - AgentV2::Route::TOOLS.values.flatten
-    scripted('{"routes":["web"]}', openai(call('google_search', { query: 'Марс', media_type: 'photo' })),
+    scripted('{"routes":["web"],"tools":["google_search"]}', openai(call('google_search', { query: 'Марс', media_type: 'photo' })),
              openai(text: 'Не знаю.'), openai(text: 'Не знаю.')) { run_engine('Где находится Марс?') }
     assert_empty @engine.last_turn_metrics[:dispatched]
     assert_equal 0, @engine.last_turn_metrics[:search_count]
@@ -227,7 +332,7 @@ class AgentV2Test < BotTest
   def test_implicit_fact_needs_evidence_even_when_model_tries_to_answer_directly
     enable_router
     guess = openai(text: 'Догадка')
-    scripted('{"routes":["web"]}', guess, guess) do
+    scripted('{"routes":["web"],"tools":["google_search"]}', guess, guess) do
       assert_equal 'Пока не знаю ответа.', run_engine('Где жил Лем?')
     end
     assert_equal 'search_unverified', @engine.last_turn_metrics[:status]
@@ -240,7 +345,7 @@ class AgentV2Test < BotTest
     [[97, 7, 'Сиреневый маяк'], [98, 8, 'OTHER TOPIC'], [100, 7, 'Продолжи текст']].each do |id, topic, body|
       Message.create!(chat_id: CHAT, message_id: id, message_thread_id: topic, user: @user, role: 'user', body: body)
     end
-    scripted('{"routes":["chat"]}', openai(call('load_messages', { anchor_id: 100 })),
+    scripted('{"routes":["chat"],"tools":["load_messages"]}', openai(call('load_messages', { anchor_id: 100 })),
              openai(text: 'Сиреневый маяк светил.')) do
       assert_equal 'Сиреневый маяк светил.', command('Продолжи текст', topic: 7).execute.payload
     end
@@ -272,7 +377,7 @@ class AgentV2Test < BotTest
   def test_music_receives_shared_routing_help_once_and_keeps_nonempty_notes
     enable_router
     Agent::Scratchpad.stub(:render, 'ACTIVE_RULE') do
-      scripted('{"routes":["music"]}', openai(text: 'Хорошо.')) do
+      scripted('{"routes":["music"],"tools":["compose_song"]}', openai(text: 'Хорошо.')) do
         run_engine('Как записать песню?', knowledge: 'STORED_FACT')
       end
     end
@@ -307,7 +412,7 @@ class AgentV2Test < BotTest
 
   def test_router_only_narrows_existing_permissions_and_preserves_no_search
     enable_router
-    scripted('{"routes":["web","radio"]}', openai(text: 'Сам отвечу.')) do
+    scripted('{"routes":["web","radio"],"tools":["google_search","radio_search","radio_remove"]}', openai(text: 'Сам отвечу.')) do
       run_engine('Ответь без поиска, что такое радио?')
     end
     names = @requests.last[:tools].map { |d| AgentV2::Tools.tool_name(d) }
@@ -321,7 +426,7 @@ class AgentV2Test < BotTest
     tool = Agent::ToolRegistry.find('google_search')
     old = tool.handler
     tool.handler = ->(*) { 'Ничего не найдено' }
-    scripted('{"routes":["invented"]}', openai(call('google_search', { query: 'проверка', media_type: 'text' })),
+    scripted('{"routes":["invented"]}', select_tools('google_search'), openai(call('google_search', { query: 'проверка', media_type: 'text' })),
              openai(text: 'Не знаю.')) { run_engine('Что скажешь?') }
     assert_equal 1, @engine.last_turn_metrics[:search_count]
     assert_equal 'no_results', @engine.last_turn_metrics[:search_outcome]
@@ -332,12 +437,12 @@ class AgentV2Test < BotTest
     tool.handler = old if tool
   end
 
-  def test_router_timeout_keeps_authorized_signatures_and_scoped_history_budget
+  def test_router_timeout_keeps_discovery_and_scoped_history_budget
     enable_router
     history = [{ id: 1, msg: 'PINNED' }, { id: 2, msg: 'OVERSIZED' * 500 }, { id: 3, msg: 'RECENT' }]
     %w[openai anthropic].each do |api|
       raw = api == 'openai' ? openai(text: 'Привет') : { 'content' => [{ 'type' => 'text', 'text' => 'Привет' }] }
-      scripted(-> { raise Timeout::Error }, raw, api: api) do
+      scripted(-> { raise Timeout::Error }, select_tools('google_search', api: api), raw, api: api) do
         run_engine('Привет', context: history.to_json, reply_to_message_id: 1)
       end
       request = @requests.last
@@ -348,9 +453,10 @@ class AgentV2Test < BotTest
       full = Agent::ToolRegistry.definitions_for(user_role: 'member', api_type: api)
       search = ->(tools) { tools.find { |d| AgentV2::Tools.tool_name(d) == 'google_search' } }
       original = search.call(full)
-      compact = search.call(request[:tools])
-      assert_operator compact.to_json.length, :<, original.to_json.length
-      assert_equal (original[:function] || original)[:description], (compact[:function] || compact)[:description]
+      selected = search.call(request[:tools])
+      assert_equal ['load_tools'], offered(@requests[-2])
+      refute_includes discoverable(@requests[-2]), 'radio_remove'
+      assert_equal original, selected
       catalog = AgentV2::Tools.new(request[:tools])
       assert_nil catalog.reject_reason('google_search', { 'query' => 'кот', 'media_type' => 'text' })
       assert_equal 'invalid_arguments', catalog.reject_reason('google_search', { 'query' => 'кот', 'media_type' => 'invalid' })
@@ -366,7 +472,8 @@ class AgentV2Test < BotTest
           @user.update!(role: role)
           raw = api == 'openai' ? openai(text: 'Привет') : { 'content' => [{ 'type' => 'text', 'text' => 'Привет' }] }
           scripted(raw, api: api) { run_engine('Привет') }
-          offered = @requests.last[:tools].map { |definition| AgentV2::Tools.tool_name(definition) }
+          assert_equal ['load_tools'], offered(@requests.last)
+          offered = discoverable(@requests.last)
           expected = Agent::ToolRegistry.tools.reject { |tool| tool.admin_only && role != 'admin' }.map(&:name)
           # Cancellation is native. Skill discovery is specific to V2.
           assert_equal ((expected - ['cancel_task']) + ['load_skill']).sort, offered.sort, [role, api].inspect
@@ -379,7 +486,7 @@ class AgentV2Test < BotTest
     chat = command('Сколько будет 6 на 7?')
     assert chat.match?
     assert_equal Agent::Runner, Agent.engine_for(CHAT - 1)
-    scripted(openai(call('calculate', { operation: 'multiply', operands: [6, 7] })), openai(text: '42')) do
+    scripted(select_tools('calculate'), openai(call('calculate', { operation: 'multiply', operands: [6, 7] })), openai(text: '42')) do
       Agent::Runner.stub(:new, ->(**) { flunk 'legacy ran' }) do
         result = chat.execute
         assert_equal '42', result.payload
@@ -401,10 +508,12 @@ class AgentV2Test < BotTest
     proposal = openai(call('radio_remove', { ids: [7] }))
     request = 'Удали трек 7 из очереди.'
     scripted(proposal, openai(text: 'Нет доступа.')) { command(request, radio: radio).execute }
+    refute_includes discoverable(@requests[-2]) + offered(@requests[-2]), 'radio_remove'
     @user.update!(role: 'admin')
     scripted(proposal, openai(text: 'Нет доступа.')) { command(request, sender: 99, radio: radio).execute }
+    refute_includes discoverable(@requests[-2]) + offered(@requests[-2]), 'radio_remove'
     assert_empty removed
-    scripted(proposal, openai(text: 'Готово.')) { command(request, radio: radio).execute }
+    scripted(select_tools('radio_remove'), proposal, openai(text: 'Готово.')) { command(request, radio: radio).execute }
     assert_equal [[7]], removed
   end
 
@@ -414,7 +523,7 @@ class AgentV2Test < BotTest
       openai(call('generate_image', { prompt: 'рыжий кот' }))
     end
     Agent::Runner.stub(:new, ->(**) { flunk 'legacy ran during a V2 turn' }) do
-      scripted(proposal, openai(text: 'В очереди.')) do
+      scripted(select_tools('generate_image'), proposal, openai(text: 'В очереди.')) do
         command('Нарисуй рыжего кота', topic: 12).execute
       end
     end
@@ -430,7 +539,7 @@ class AgentV2Test < BotTest
     radio.define_singleton_method(:request) { |_| raise Minitest::Assertion, 'unexpected radio write' }
     calls = [call('task_status', { task_id: 42 }), call('radio_request', { query: 'Sample' }, id: 'b'),
              call('generate_image', { prompt: 'example' }, id: 'c')]
-    scripted(openai(*calls), openai(text: 'Задача #42 доставлена')) do
+    scripted(select_tools('task_status'), openai(*calls), openai(text: 'Задача #42 доставлена')) do
       result = command('бот какой статус задачи #42?', radio: radio).execute
       assert_includes result.payload, '#42 в этом чате не нашёл'
     end
@@ -443,7 +552,7 @@ class AgentV2Test < BotTest
   def test_denies_fabricated_authority_and_rejects_bad_types
     calls = [call('cancel_task', { task_id: 1 }), call('calculate', { operation: 'divide', operands: ['3', 2] }, id: 'b'),
              call('load_messages', { anchor_id: 1, chat_id: CHAT - 1 }, id: 'c')]
-    scripted(openai(*calls), openai(text: 'Нужны подробности')) { run_engine }
+    scripted(select_tools('calculate', 'load_messages'), openai(*calls), openai(text: 'Нужны подробности')) { run_engine }
     assert_equal %w[denied invalid_arguments invalid_arguments],
       @requests.last[:messages].last(3).sort_by { |m| m[:tool_call_id] }.map { |m| JSON.parse(m[:content])['status'] }
   end
@@ -451,7 +560,7 @@ class AgentV2Test < BotTest
   def test_keeps_independent_answer_and_only_the_authorized_status
     reads = [call('task_status', { task_id: 42 }), call('task_status', { task_id: 43 }, id: 'b'),
              call('calculate', { operation: 'add', operands: [1, 2] }, id: 'c')]
-    scripted(openai(*reads), openai(text: 'Сумма равна 3.')) do
+    scripted(select_tools('task_status', 'calculate'), openai(*reads), openai(text: 'Сумма равна 3.')) do
       reply = run_engine('Какой статус задачи #42 и сколько будет 1 + 2?')
       assert_equal "Задачу #42 в этом чате не нашёл.\nСумма равна 3.", reply
     end
@@ -462,7 +571,7 @@ class AgentV2Test < BotTest
     first = openai(call('task_status', { task_id: 42 }))
     second = openai(call('calculate', { operation: 'add', operands: [1, 2] }, id: 'b'))
     [first, second].permutation.each do |rounds|
-      scripted(*rounds, openai(text: 'Сумма равна 3.')) do
+      scripted(select_tools('task_status', 'calculate'), *rounds, openai(text: 'Сумма равна 3.')) do
         reply = run_engine('Какой статус задачи #42 и сколько будет 1 + 2?')
         assert_equal "Задачу #42 в этом чате не нашёл.\nСумма равна 3.", reply
       end
@@ -535,7 +644,7 @@ class AgentV2Test < BotTest
     blocks = ['show-announcement-v1', '../private'].each_with_index.map do |skill, i|
       { 'type' => 'tool_use', 'id' => "t#{i}", 'name' => 'load_skill', 'input' => { 'id' => skill } }
     end
-    scripted({ 'content' => blocks, 'stop_reason' => 'tool_use' },
+    scripted(select_tools('load_skill', api: 'anthropic'), { 'content' => blocks, 'stop_reason' => 'tool_use' },
              { 'content' => [{ 'type' => 'text', 'text' => 'Когда эфир?' }] }, api: 'anthropic') do
       assert_equal 'Когда эфир?', run_engine
     end
@@ -552,7 +661,7 @@ class AgentV2Test < BotTest
     search = ->(query, chat_id:, top_k:, **) { assert_equal [CHAT, 'шоу', 5], [chat_id, query, top_k]; [row] }
     HindsightMemory.stub(:fact_search?, true) do
       HindsightMemory.stub(:search_facts, search) do
-        scripted(openai(call('knowledge_search', { query: 'шоу' })), -> { row.update!(content: 'в субботу'); openai(text: 'в пятницу') }) do
+        scripted(select_tools('knowledge_search'), openai(call('knowledge_search', { query: 'шоу' })), -> { row.update!(content: 'в субботу'); openai(text: 'в пятницу') }) do
           assert_equal AgentV2::Memory::STALE, command('когда шоу?').execute.payload
         end
       end
@@ -578,7 +687,7 @@ class AgentV2Test < BotTest
         HindsightMemory.stub(:fact_search?, native) do
           chat = command('бот найди в памяти факты про Миру', topic: topic, forum: true)
           scripted(openai(text: 'Не знаю.')) { chat.execute }
-          assert_equal ['load_messages'], @requests.last[:tools].map { |t| t[:function][:name] }
+          assert_equal ['load_messages'], discoverable(@requests.last)
           refute_includes @requests.last[:messages].to_json, 'Secret from another topic'
         end
       end
@@ -589,10 +698,10 @@ class AgentV2Test < BotTest
     search = Agent::ToolRegistry.find('google_search')
     handler = search.handler
     search.handler = ->(*) { flunk 'sent media' }
-    scripted(openai(call('google_search', { media_type: 'photo' })), openai(text: 'Нет доступа.')) do
+    scripted(openai(call('google_search', { query: 'кот', media_type: 'photo' })), openai(text: 'Нет доступа.')) do
       command('Пришли фото', sender: 99).execute
     end
-    refute_includes @requests.first[:tools].map { |t| t[:function][:name] }, 'google_search'
+    refute_includes discoverable(@requests.first) + offered(@requests.first), 'google_search'
     assert_equal 'denied', JSON.parse(@requests.last[:messages].last[:content])['status']
   ensure
     search.handler = handler
@@ -604,11 +713,11 @@ class AgentV2Test < BotTest
     HindsightMemory.stub(:fact_search?, true) do
       HindsightMemory.stub(:search_facts, search) do
         requests = %w[кто ведущий когда].map { |q| openai(call('knowledge_search', { query: q }, id: q)) }
-        scripted(*requests, openai(text: 'Не знаю.')) { run_engine }
+        scripted(select_tools('knowledge_search'), *requests, openai(text: 'Не знаю.')) { run_engine }
       end
     end
     assert_equal %w[кто ведущий], queries
-    results = @requests.last[:messages].select { |m| m[:role] == 'tool' }.map { |m| m[:content] }
+    results = @requests.last[:messages].select { |m| m[:role] == 'tool' && m[:tool_call_id] != 'select' }.map { |m| m[:content] }
     assert_equal HindsightMemory::OFFLINE, results[0]
     assert_equal 'Ничего не найдено', results[1]
     assert_equal 'denied', JSON.parse(results[2])['status']

@@ -17,7 +17,7 @@ module AgentV2
         @turn_llm_calls += 1
         attachments = { photo: @photo_source_present, audio: !!@audio, video: @tool_ctx[:video_references].any? }
         @route = Route.choose(@text, reply: proof_reply, attachments: attachments,
-                              chat_id: @chat_id, user_uid: @user.uid)
+                              chat_id: @chat_id, user_uid: @user.uid, available: eligible_tools.keys)
         @route_source = @route ? 'model' : 'fallback'
         interrupt_for_correction!
       end
@@ -36,7 +36,7 @@ module AgentV2
       domains.delete('web') if @direct_answer_requested || supplied_text_for_explanation?
       domains << 'chat' if domains.empty?
       @implicit_web = domains.include?('web') && !factual_search_required?
-      @route = Route.new(domains.uniq)
+      @route = Route.new(domains.uniq, @route.selected)
       allowed = @route.tools
       @excluded_tools |= (Agent::ToolRegistry.tools.map(&:name) + ['load_skill']) - allowed
       @compound_recall = true if domains.include?('memory') && allowed.include?('google_search')

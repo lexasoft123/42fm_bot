@@ -8,15 +8,15 @@ module Agent
 
     # One proposal, including its resolved target and cache keys. Preparation
     # steps return a tool reply to stop, or nil to continue with the same call.
-    Invocation = Struct.new(:name, :input, :context, :same_batch, :tool, :route, :scope,
+    Invocation = Struct.new(:name, :input, :context, :same_batch, :native, :tool, :route, :scope,
                             :media_key, :cache_key, keyword_init: true)
 
-    def execute_tool(name, input, same_batch: false)
+    def execute_tool(name, input, same_batch: false, native: false)
       if @turn_metrics_active
         label = name == 'load_skill' || ToolRegistry.find(name) ? name : 'unknown'
         @attempted_tools[label] += 1
       end
-      call = Invocation.new(name: name, input: input, context: @tool_ctx, same_batch: same_batch)
+      call = Invocation.new(name: name, input: input, context: @tool_ctx, same_batch: same_batch, native: native)
       reply = check_availability(call, inline: block_given?) ||
               bind_search_input(call) ||
               bind_message_sources(call) ||

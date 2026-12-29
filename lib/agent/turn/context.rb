@@ -45,7 +45,7 @@ module Agent
           content += "\nВыбирай ранее присланный ролик из истории этой темы. Если его нет в контексте, вызови load_messages с videos_only=true от сообщения ##{@message_id}. Для нового ролика с найденным видеореференсом передай соответствующий ID в generate_video."
         end
       end
-      if @user_initiated && @tools_enabled && !@excluded_tools.include?('knowledge_search') && HindsightMemory.fact_search?(@chat_id)
+      if @user_initiated && @tools_enabled && prompt_for?('memory') && !@excluded_tools.include?('knowledge_search') && HindsightMemory.fact_search?(@chat_id)
         content += <<~MEMORY
 
           [Определи по запросу, цитате, вложениям и истории темы, нужны ли сохранённые факты чата.

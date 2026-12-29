@@ -79,6 +79,9 @@ class FakeGptMaster
   end
 
   def call_raw(tools: [])
+    selection = FixtureDiscovery.reply(tools)
+    return selection if selection
+
     @@calls << { messages: @messages.dup, setting: @setting, tools: tools, method: :call_raw }
     @@responses.shift
   end

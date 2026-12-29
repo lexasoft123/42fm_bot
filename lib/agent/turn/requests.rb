@@ -78,7 +78,7 @@ module Agent
       mode = args['edit_source'] ? 'image-edit' : 'image-generation'
       alog :warn, "direct #{mode} fallback: model returned no tool call; " \
                   "dispatching generate_image#{model ? " model=#{model}" : ''}"
-      execute_tool('generate_image', args)
+      execute_tool('generate_image', args, native: true)
     end
 
     def source_image_available?

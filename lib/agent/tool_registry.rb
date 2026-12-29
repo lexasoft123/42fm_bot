@@ -21,24 +21,29 @@ module Agent
         )
       end
 
-      def definitions_for(user_role:, api_type:, exclude_names: [])
+      def available_for(user_role:, exclude_names: [])
         excluded = Array(exclude_names).map(&:to_s)
-        available = tools.reject do |t|
-          (t.admin_only && user_role != 'admin') || excluded.include?(t.name)
+        tools.reject { |t| (t.admin_only && user_role != 'admin') || excluded.include?(t.name) }
+      end
+
+      def definitions_for(user_role:, api_type:, exclude_names: [])
+        available_for(user_role: user_role, exclude_names: exclude_names).map do |tool|
+          definition_for(tool, api_type: api_type)
         end
-        available.map do |t|
-          props    = build_properties(t.parameters)
-          routing = ToolRouting.schema(t)
-          props['routing'] = routing if routing
-          required = t.parameters.reject { |_k, v| v.is_a?(Hash) && v[:optional] }.keys
-          if api_type == 'anthropic'
-            { name: t.name, description: t.description,
-              input_schema: { type: 'object', properties: props, required: required } }
-          else
-            { type: 'function',
-              function: { name: t.name, description: t.description,
-                          parameters: { type: 'object', properties: props, required: required } } }
-          end
+      end
+
+      def definition_for(t, api_type:)
+        props    = build_properties(t.parameters)
+        routing = ToolRouting.schema(t)
+        props['routing'] = routing if routing
+        required = t.parameters.reject { |_k, v| v.is_a?(Hash) && v[:optional] }.keys
+        if api_type == 'anthropic'
+          { name: t.name, description: t.description,
+            input_schema: { type: 'object', properties: props, required: required } }
+        else
+          { type: 'function',
+            function: { name: t.name, description: t.description,
+                        parameters: { type: 'object', properties: props, required: required } } }
         end
       end
 

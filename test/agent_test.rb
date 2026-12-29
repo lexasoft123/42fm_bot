@@ -73,6 +73,9 @@ class FakeGptMaster
 
   def call_raw(tools: [], progress: nil)
     progress&.call(:thinking)
+    selection = FixtureDiscovery.reply(tools)
+    return selection if selection
+
     @@calls << { messages: @messages.dup, setting: @setting, tools: tools,
                  chat_id: @chat_id, user_uid: @user_uid, purpose: @purpose,
                  system_prompt: @system_prompt, method: :call_raw }
@@ -538,7 +541,7 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Кто предложил песню в чате?', user: @user)
     HindsightMemory.stub(:enabled?, true) { assert_equal receipt, runner.run }
     assert_equal receipt, runner.deferred_recall_receipt
-    assert_equal 1, runner.last_turn_metrics[:llm_calls]
+    assert_equal 1 + runner.last_turn_metrics.fetch(:discovery_rounds, 0), runner.last_turn_metrics[:llm_calls]
   end
 
   def test_paired_dossier_starts_one_lookup_when_recall_accepts
@@ -597,7 +600,7 @@ class RunnerTest < BotTest
     FakeGptMaster.enqueue(anthropic_tool_call('hindsight_recall', {}), anthropic_text('Песня по-английски — song.'))
     runner = build_runner(text: 'Кто предложил песню в чате? Переведи слово «песня».', user: @user)
     HindsightMemory.stub(:enabled?, true) { assert_includes runner.run, 'song' }
-    assert_equal 2, runner.last_turn_metrics[:llm_calls]
+    assert_equal 2 + runner.last_turn_metrics.fetch(:discovery_rounds, 0), runner.last_turn_metrics[:llm_calls]
   end
 
   def test_confirmed_past_chat_event_does_not_require_public_medical_evidence
@@ -691,7 +694,7 @@ class RunnerTest < BotTest
     assert called, 'tool handler should have been called'
     assert_equal 'Done', result
     assert_equal 2, runner.last_turn_metrics[:iterations]
-    assert_equal 2, runner.last_turn_metrics[:llm_calls]
+    assert_equal 2 + runner.last_turn_metrics.fetch(:discovery_rounds, 0), runner.last_turn_metrics[:llm_calls]
     assert_equal 1, runner.last_turn_metrics[:tool_calls]
   end
 
@@ -4433,7 +4436,7 @@ class RunnerTest < BotTest
     assert_equal 'recovered', result
     tool_result = FakeGptMaster.calls.last[:messages].flat_map { |message|
       Array(message[:content]).select { |block| block.is_a?(Hash) && block[:type] == 'tool_result' }
-    }.first
+    }.last
     payload = JSON.parse(tool_result[:content])
     assert_equal 'error', payload['status']
     assert_equal 'tool.bomb', payload['source']
@@ -4662,7 +4665,7 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Какой статус задачи #42?', user: @user)
     assert_equal 'Задача #42 сейчас обрабатывается.', runner.run
     assert_equal [{ 'task_id' => 42 }], calls
-    assert_equal 2, runner.last_turn_metrics[:llm_calls]
+    assert_equal 2 + runner.last_turn_metrics.fetch(:discovery_rounds, 0), runner.last_turn_metrics[:llm_calls]
     assert_equal 1, runner.last_turn_metrics[:tool_calls]
   end
 
@@ -4766,7 +4769,7 @@ class RunnerTest < BotTest
                  build_runner(text: 'Where is task #42?', user: @user).run
     history = FakeGptMaster.calls.last[:messages]
     assistant = history.find { |message| message[:role] == 'assistant' }
-    tool_result = history.find { |message| message[:role] == 'tool' }
+    tool_result = history.reverse.find { |message| message[:role] == 'tool' }
     assert_equal 'task_status', assistant.dig(:tool_calls, 0, :function, :name)
     assert_equal({ 'task_id' => 42 }, JSON.parse(assistant.dig(:tool_calls, 0, :function, :arguments)))
     assert_equal assistant.dig(:tool_calls, 0, :id), tool_result[:tool_call_id]
@@ -5500,7 +5503,7 @@ class RunnerTest < BotTest
     tool_result = last_messages.flat_map { |m|
       next [] unless m[:role] == 'user' && m[:content].is_a?(Array)
       m[:content].select { |b| b[:type] == 'tool_result' }
-    }.first
+    }.last
     assert tool_result
     assert_equal Agent::Runner::MAX_TOOL_RESULT_LENGTH + 3, tool_result[:content].length  # 2000 + '...'
     assert tool_result[:content].end_with?('...')
@@ -5585,7 +5588,7 @@ class RunnerTest < BotTest
     calls = FakeGptMaster.calls.select { |c| c[:method] == :call_raw }
     assert_equal 2, calls.size
     iter2_messages = calls[1][:messages]
-    assistant_msg = iter2_messages.find { |m| (m['role'] || m[:role]) == 'assistant' }
+    assistant_msg = iter2_messages.reverse.find { |m| (m['role'] || m[:role]) == 'assistant' }
     assert assistant_msg, 'iter2 must contain prior assistant message in history'
     reasoning = assistant_msg['reasoning_content'] || assistant_msg[:reasoning_content]
     assert_equal 'I should call the echo tool to verify.', reasoning,

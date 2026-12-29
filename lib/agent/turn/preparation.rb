@@ -53,7 +53,7 @@ module Agent
           args = { 'message_id' => id }
           call_id = "inspect_reply_#{id}"
           messages << build_watchdog_call('view_image', call_id, args)
-          messages << build_tool_result_message(call_id, execute_tool('view_image', args))
+          messages << build_tool_result_message(call_id, execute_tool('view_image', args, native: true))
           inject_pending_images(messages) unless @pending_images.empty?
         end
         return 'Не удалось рассмотреть это изображение. Пришли его ещё раз.' unless @pixel_source_ids.include?(id)
@@ -66,6 +66,10 @@ module Agent
     def tool_definitions
       return [] unless @tools_enabled
 
+      ToolRegistry.definitions_for(user_role: @user.role, api_type: @api_type, exclude_names: tool_exclusions)
+    end
+
+    def tool_exclusions
       exclusions = @excluded_tools.dup
       exclusions << 'generate_image' if existing_photo_lookup?
       exclusions << 'generate_video' unless @user_initiated && defined?(VideoGen) && VideoGen.enabled?
@@ -79,7 +83,7 @@ module Agent
         local_tools << 'google_search' if public_nickname_web?
         exclusions |= ToolRegistry.tools.map(&:name) - local_tools
       end
-      ToolRegistry.definitions_for(user_role: @user.role, api_type: @api_type, exclude_names: exclusions)
+      exclusions
     end
 
     def available_tools(tools, messages)

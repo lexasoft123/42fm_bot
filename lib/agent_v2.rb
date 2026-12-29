@@ -5,6 +5,7 @@ require_relative 'agent_v2/context'
 require_relative 'agent_v2/routing'
 require_relative 'agent_v2/conversation'
 require_relative 'agent_v2/tools'
+require_relative 'agent_v2/discovery'
 require_relative 'agent_v2/memory'
 require_relative 'agent_v2/skills'
 require_relative 'agent_v2/telegram'
@@ -30,8 +31,9 @@ module AgentV2
       return prepared unless prepared.is_a?(Prepared)
 
       messages, prompt, definitions = prepared.deconstruct
-      @schema_chars = definitions.to_json.length
-      (MAX_ITERATIONS + 3).times do |index|
+      @schema_chars = 0
+      index = 0
+      while index < MAX_ITERATIONS + 3
         if index >= MAX_ITERATIONS
           return Agent::ReadDependencies::UNAVAILABLE if unverified_single_edit?
           break if @pending_prerequisites.empty?
@@ -40,7 +42,8 @@ module AgentV2
         @turn_iterations = index + 1
         @statistic_search_this_iteration = false
         @statistic_discovery_rows = nil
-        definitions = available_tools(definitions, messages)
+        definitions = available_tools(@discovery.definitions, messages)
+        @schema_chars = [@schema_chars, definitions.to_json.length].max
         @catalog = Tools.new(definitions)
         return stale_answer unless @memory.current?
 
@@ -52,6 +55,11 @@ module AgentV2
                                  raw: raw, correction_allowed: false)
         end
         reply = @conversation.decode(raw)
+        if reply.calls.any? { |call| call[:name] == Discovery::NAME }
+          raise Conversation::Invalid if @discovery.rounds >= Discovery::MAX_ROUNDS
+          discover_tools(reply, messages)
+          next
+        end
         outcome = if reply.calls.empty?
           review_draft(raw, messages, prompt, definitions, index)
         else
@@ -59,6 +67,7 @@ module AgentV2
         end
         break if outcome == :finalize
         return outcome unless outcome == :retry
+        index += 1
       end
       finish_without_tools(messages, prompt, definitions)
     rescue Conversation::Invalid
@@ -79,30 +88,46 @@ module AgentV2
       @fact_lookup_refs.empty? && super
     end
 
+    def eligible_tools
+      return {} unless @tools_enabled
+
+      tools = Agent::ToolRegistry.available_for(user_role: @user.role, exclude_names: tool_exclusions).index_by(&:name)
+      return tools.slice('task_status') if status_only_request?
+
+      tools.delete('cancel_task')
+      tools['load_skill'] = Skills if @user_initiated && !local_search_only? && !@excluded_tools.include?('load_skill')
+      tools
+    end
+
     def tool_definitions
-      status_only = status_only_request?
-      definitions = super.reject do |definition|
-        name = Tools.tool_name(definition)
-        name == 'cancel_task' || (status_only && name != 'task_status')
-      end
-      if @tools_enabled && @user_initiated && !local_search_only? && !status_only && !@excluded_tools.include?('load_skill')
-        definitions << Skills.definition(@conversation)
-      end
-      if @route_source == 'fallback'
-        definitions.each do |definition|
-          tool = definition[:function] || definition
-          key = definition[:function] ? :parameters : :input_schema
-          tool[key] = Tools.signature(tool.fetch(key))
-        end
-      elsif @route && !@route.domains.include?('image')
-        search = definitions.find { |definition| Tools.tool_name(definition) == 'google_search' }
-        if search
-          schema = search[:input_schema] || search.dig(:function, :parameters)
-          schema[:properties]['media_type'] = { type: 'string', enum: ['text'] }
+      allowed = eligible_tools
+      @discovery = Discovery.new(@conversation, allowed.keys, @route&.selected || []) do |name|
+        if name == 'load_skill'
+          Skills.definition(@conversation)
+        else
+          definition = Agent::ToolRegistry.definition_for(allowed.fetch(name), api_type: @api_type)
+          if name == 'google_search' && @route && !@route.domains.include?('image')
+            schema = definition[:input_schema] || definition.dig(:function, :parameters)
+            schema[:properties]['media_type'][:enum] = ['text']
+          end
+          definition
         end
       end
+      definitions = @discovery.definitions
       @catalog = Tools.new(definitions)
       definitions
+    end
+
+    # Discovery and execution never share a batch or grant authority to one another.
+    def discover_tools(reply, messages)
+      raise Conversation::Invalid if reply.calls.length > @remaining
+
+      @remaining -= reply.calls.length
+      result = @discovery.select(reply.calls, @catalog).to_json
+      messages << reply.assistant
+      start = messages.length
+      reply.calls.each { |call| messages << build_tool_result_message(call.fetch(:id), result) }
+      @conversation.group_results(messages, start)
     end
 
     def dispatch_batch(reply, raw, messages, index)
@@ -111,8 +136,13 @@ module AgentV2
       @remaining -= calls.length
       messages << reply.assistant
       start = messages.length
+      # Refused proposals cannot bind targets, mark actions tried or change later search privacy.
+      calls, denied = calls.partition { |call| @catalog.offered?(call[:name]) }
+      denied.each do |call|
+        result = execute_tool(call[:name], call[:input])
+        messages << build_tool_result_message(call.fetch(:id), result)
+      end
       bind_status_target(calls)
-      # A denied lookup must not change the privacy scope of a later search.
       accepted = calls.reject { |call| @catalog.reject_reason(call[:name], call[:input]) }
       begin_batch(accepted)
       if accepted.size == calls.size && (parallel_read_batch?(calls) || (calls.one? && inline_recall_call?(calls.first)))
@@ -131,7 +161,7 @@ module AgentV2
     def dispatch_ordered(calls, messages, index)
       reads, actions, duplicate = ordered_reads(calls, index)
       (reads + actions).each do |call|
-        if inline_recall_call?(call)
+        if inline_recall_call?(call) && !@catalog.reject_reason(call[:name], call[:input])
           append_parallel_reads(messages, [call])
           next
         end
@@ -159,14 +189,19 @@ module AgentV2
         input = input.merge('model' => SunoClient.match_model(input['model']) || input['model'])
         call.input = input
       end
-      if (error = @catalog.reject_reason(name, input))
-        if name == 'generate_image'
+      # Native reads and explicit user-request recovery validate privately.
+      # Their schemas do not become callable by the model.
+      catalog = call.native ? Tools.new([@discovery.definition(name)].compact) : @catalog
+      if (error = catalog.reject_reason(name, input))
+        if name == 'generate_image' && !@discovery.pending?(name)
           return @compound_image_acknowledgement if @compound_image_acknowledgement
           denial = image_input_error(input)
           return denial if denial
         end
         tool = Agent::ToolRegistry.find(name)
-        message = if tool&.admin_only && @user.role != 'admin'
+        message = if @discovery.pending?(name)
+          'Сначала выбери инструмент через load_tools.'
+        elsif tool&.admin_only && @user.role != 'admin'
           'Ошибка: недостаточно прав'
         elsif !tool && name != 'load_skill'
           'Ошибка: неизвестный инструмент'
@@ -187,7 +222,7 @@ module AgentV2
     end
 
     def integrity_violation?(text)
-      return true if text.to_s.match?(/<\/?analysis\b|\bload_skill\s*\(|"(?:action_status|task_id|input_schema)"\s*:/i)
+      return true if text.to_s.match?(/<\/?analysis\b|\b(?:load_skill|load_tools)\s*\(|"(?:action_status|task_id|input_schema)"\s*:/i)
       return true if @user_initiated && !@shared_job_status && text.to_s.strip == '(skip)'
 
       super

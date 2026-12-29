@@ -5,18 +5,14 @@ module AgentV2
       definition[:name] || definition.dig(:function, :name)
     end
 
-    # Keep tool purposes and every constraint. Nested schemas can be shared by the registry.
-    def self.signature(schema)
-      result = schema.except(:description)
-      result[:properties] = schema[:properties].transform_values { |field| signature(field) } if schema[:properties]
-      result[:items] = signature(schema[:items]) if schema[:items]
-      result
-    end
-
     def initialize(definitions)
       @schemas = definitions.to_h do |definition|
         [Tools.tool_name(definition), definition[:input_schema] || definition.dig(:function, :parameters)]
       end
+    end
+
+    def offered?(name)
+      @schemas.key?(name)
     end
 
     def reject_reason(name, args)

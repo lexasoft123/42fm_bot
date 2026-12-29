@@ -107,6 +107,9 @@ class ViFakeGptMaster
   end
 
   def call_raw(tools: [])
+    selection = FixtureDiscovery.reply(tools)
+    return selection if selection
+
     @@calls << { messages: @messages.map(&:dup), setting: @setting, method: :call_raw, tools: tools, extended_thinking: @extended_thinking }
     @@responses.shift
   end
@@ -609,7 +612,7 @@ class RunnerImageInjectionTest < BotTest
     )
     build_runner(text: 'go', user: @user).run
     iter2 = ViFakeGptMaster.calls[1][:messages]
-    tool_msg = iter2.find { |m| (m[:role] || m['role']) == 'tool' }
+    tool_msg = iter2.find { |m| m[:tool_call_id] == 'c1' }
     assert tool_msg, 'tool result message must still exist'
     assert_includes tool_msg[:content].to_s, 'картинка загружена'
   end
@@ -643,7 +646,7 @@ class RunnerImageInjectionTest < BotTest
     )
     build_runner(text: 'go', user: @user).run
     iter2 = ViFakeGptMaster.calls[1][:messages]
-    assistant = iter2.find { |m| (m['role'] || m[:role]) == 'assistant' }
+    assistant = iter2.reverse.find { |m| (m['role'] || m[:role]) == 'assistant' }
     assert assistant, 'assistant message must be replayed'
     refute assistant.key?('reasoning_content'),
            'reasoning_content must be stripped before replaying to the vision provider'
@@ -659,7 +662,7 @@ class RunnerImageInjectionTest < BotTest
     )
     build_runner(text: 'go', user: @user).run
     iter2 = ViFakeGptMaster.calls[1][:messages]
-    assistant = iter2.find { |m| (m['role'] || m[:role]) == 'assistant' }
+    assistant = iter2.reverse.find { |m| (m['role'] || m[:role]) == 'assistant' }
     assert_equal 'keep me', assistant['reasoning_content']
   end
 

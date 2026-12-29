@@ -84,6 +84,10 @@ module Agent
         pixels: @pixels_available ? 'available' : (@photo_source_present || @unavailable_view ? 'unavailable' : 'none'),
         status: @turn_status
       }
+      if @discovery
+        @last_turn_metrics[:discovery_rounds] = @discovery.rounds
+        @last_turn_metrics[:selected_tools] = @discovery.selected
+      end
       alog :info, "METRIC #{JSON.generate(@last_turn_metrics)}"
     rescue => e
       LOGGER.warn "[chat=#{@chat_id}] [AGENT] metric emission failed: #{e.class}: #{e.message}" if defined?(LOGGER)
