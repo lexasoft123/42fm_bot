@@ -9,13 +9,20 @@ module AgentV2
     def select_route
       return unless @user_initiated && @tools_enabled
       return if local_search_only? || personal_event_context? || @personal_event_unresolved
-      if status_only_request?
+      if @request_options && !@excluded_tools.include?('cover_audio') && !status_only_request?
+        @cover_revision = CoverRevision.lookup(@request_options)
+      end
+      if @cover_revision&.confirmation_id
+        @route = Route.new(['cover_revision'], ['cover_audio'])
+        @route_source = 'policy'
+      elsif status_only_request?
         @route = Route.new(['status'])
         @route_source = 'policy'
       elsif Settings.chat_gpt.dig('settings', 'agent_router')
         interrupt_for_correction!
         @turn_llm_calls += 1
         attachments = { photo: @photo_source_present, audio: !!@audio, video: @tool_ctx[:video_references].any? }
+        attachments[:completed_cover] = @cover_revision.job.id if @cover_revision
         @route = Route.choose(@text, reply: proof_reply, attachments: attachments,
                               chat_id: @chat_id, user_uid: @user.uid, available: eligible_tools.keys)
         @route_source = @route ? 'model' : 'fallback'

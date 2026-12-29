@@ -123,7 +123,8 @@ module AgentV2
         end
       end
       target = params.slice(:source_task_id, :clip_index, :upload_file_id, :image_file_ids, :video_file_ids,
-                            :reference_message_ids, :retry_of_task_id, :recipient)
+                            :reference_message_ids, :retry_of_task_id, :revision_of_task_id, :recipient)
+      target[:feedback_id] = ctx[:cover_revision].confirmation_id if ctx[:cover_revision]&.confirmation_id
       target[:url] = params[:upload_url] || params[:audio_url] unless params[:upload_file_id]
       Digest::SHA256.hexdigest([ctx[:chat_id], ctx[:forum_thread_id], ctx[:user].uid, @scope,
         ctx[:request_text].to_s.squish.downcase, sources, target].to_json)

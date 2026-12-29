@@ -15,6 +15,7 @@ module AgentV2
       'vision' => %w[load_messages view_image],
       'image' => %w[generate_image load_messages view_image google_search],
       'video' => %w[generate_video load_messages view_image],
+      'cover_revision' => %w[cover_audio],
       'music' => %w[compose_song cover_audio cover_art add_vocals separate_vocals convert_to_wav load_messages radio_search],
       'radio' => %w[radio_current_track radio_queue radio_search radio_request radio_listeners radio_history radio_meta radio_remove],
       'games' => %w[set_rule repeal_rule challenge_rule court_rule make_award horoscope get_random_phrase],
@@ -32,6 +33,9 @@ module AgentV2
       chat — беседа, перевод, пересказ, арифметика, создание текста, ответ без поиска, навыки.
       timer — напоминание или отложенный ответ. Выбери schedule_wakeup, если нужно вернуться позже.
       page — чтение данной ссылки. vision — посмотреть или описать изображения, в том числе старые картинки из переписки (это vision, не memory). image — поиск или создание фото, GIF, рисунок, правка.
+      cover_revision — отзыв с замечаниями к готовому каверу или просьба изменить его, в том числе
+      короткая реакция на attachments.completed_cover («лучше, но слишком просто»). Выбери cover_audio.
+      Для нового кавера с другим исходником выбери music. Обычная беседа или похвала — chat.
       video — создание видео. music — песня или запись с нуля (compose_song), обработка готового аудио,
       стемы и обложки. Обсуждение возможностей или стоимости — без вызова. radio — эфир, библиотека и заказы.
       games — правила, награды, гороскоп. status — запрос состояния заданий или бота.

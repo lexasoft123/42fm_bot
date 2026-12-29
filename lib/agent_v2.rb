@@ -10,6 +10,7 @@ require_relative 'agent_v2/memory'
 require_relative 'agent_v2/skills'
 require_relative 'agent_v2/telegram'
 require_relative 'agent_v2/media_queue'
+require_relative 'agent_v2/cover_revision'
 
 module AgentV2
   class Engine < Agent::Turn
@@ -39,6 +40,11 @@ module AgentV2
 
     def run_inner
       select_route
+      @tool_ctx[:cover_revision] = @cover_revision if @cover_revision && !@excluded_tools.include?('cover_audio')
+      if @route&.domains&.include?('cover_revision') || (@cover_revision && @route&.selected&.include?('cover_audio'))
+        return 'Ответь на свой готовый кавер или укажи номер его задачи.' unless @cover_revision
+        return @cover_revision.offer unless @cover_revision.requested?
+      end
       prepared = prepare_turn
       return prepared unless prepared.is_a?(Prepared)
 
@@ -160,6 +166,11 @@ module AgentV2
           allowed.fetch(name).definition(@conversation)
         else
           definition = Agent::ToolRegistry.definition_for(allowed.fetch(name), api_type: @api_type)
+          if name == 'cover_audio' && @tool_ctx[:cover_revision]
+            schema = definition[:input_schema] || definition.dig(:function, :parameters)
+            schema[:properties]['replace_fields'] = { type: 'array', items: { type: 'string', enum: CoverRevision::REPLACEABLE },
+              description: 'Только поля, которые пользователь прямо попросил поменять. Остальные наследуются.' }
+          end
           if name == 'google_search' && @route && !@route.domains.include?('image')
             schema = definition[:input_schema] || definition.dig(:function, :parameters)
             schema[:properties]['media_type'][:enum] = ['text']

@@ -1159,4 +1159,155 @@ class AgentV2Test < BotTest
       assert_includes @engine.last_turn_metrics[:dispatched], 'task_status', request
     end
   end
+  def completed_cover(topic: nil)
+    enable_router
+    @chat.update!(authorized: true)
+    @brief = 'Сохрани форму и тональность, сделай джаз-рок с духовыми'
+    Message.create!(chat_id: CHAT, message_id: 50, role: 'user', user_uid: 7, body: @brief, message_thread_id: topic)
+    Message.create!(chat_id: CHAT, message_id: 80, role: 'bot', body: '[песня: Тест (2/2)]',
+      bg_task_external_id: 'take', message_thread_id: topic, created_at: 2.hours.ago)
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_cover_audio', status: 'done',
+      delivery_status: 'delivered', external_id: 'take', created_at: 2.hours.ago,
+      params: {user_uid: 7, origin_message_id: 50, forum_thread_id: topic, title: 'Тест',
+        upload_file_id: 'original-telegram-id', upload_url: 'https://secret.invalid/expired',
+        style: 'jazz rock, horns', instrumental: true, negative_tags: 'synths', max_mode: true,
+        with_cover_art: true}.to_json)
+  end
+
+  def revised_cover(**changes)
+    openai(call('cover_audio', {style: 'jazz rock, original key and form, intricate horn counterpoint',
+      upload_url: 'https://wrong.invalid/file', title: 'Wrong', instrumental: false, lyrics: 'invented',
+      negative_tags: '', topic: '', with_cover_art: false}.merge(changes)))
+  end
+
+  def test_cover_feedback_offers_then_confirmation_revises_the_original_once
+    old = completed_cover
+    feedback = 'Лучше но слишком примитивно'
+    timer_origin(feedback)
+    scripted('{"routes":["cover_revision"],"tools":["cover_audio"]}') do
+      answer = run_engine(feedback, private_chat: true)
+      assert_includes answer, 'запускай'
+      Message.create!(chat_id: CHAT, message_id: 101, role: 'bot', body: answer, reply_to_message_id: 100)
+    end
+    assert_empty BackgroundTask.pending
+    2.times do |i|
+      Message.create!(chat_id: CHAT, message_id: 102+i, role: 'user', user_uid: 7, body: 'Запускай')
+      scripted(revised_cover, openai(text: 'В очереди.')) do
+        run_engine('Запускай', message_id: 102+i, private_chat: true, reply_to_message_id: 101)
+      end
+    end
+    prompt = @requests[1][:messages].to_json
+    [@brief, feedback, 'jazz rock, horns'].each { |part| assert_includes prompt, part }
+    refute_match(/secret.invalid|original-telegram-id/, prompt)
+    job = BackgroundTask.pending.sole
+    params = job.params_hash
+    assert_equal 'suno_cover_audio', job.task_type
+    assert_equal old.id, params['revision_of_task_id']
+    assert_nil params['retry_of_task_id']
+    assert_equal [@brief, feedback], params['cover_requirements']
+    assert_equal 'original-telegram-id', params['upload_file_id']
+    assert_empty params['upload_url']
+    assert_equal [true, 'Тест', 'synths', '', false, false],
+      params.values_at('instrumental','title','negative_tags','lyrics','max_mode','with_cover_art')
+    assert_includes params['style'], 'intricate horn'
+  end
+
+  def test_cover_revision_uses_reply_in_same_topic_and_preserves_input_across_quota
+    source = completed_cover(topic: 12)
+    text = 'Переделай кавер, усложни партии духовых'
+    timer_origin(text, topic: 12)
+    limited do
+      scripted('{"routes":["cover_revision"],"tools":["cover_audio"]}', revised_cover, openai(text: 'Готовлю.')) do
+        run_engine(text, forum_chat: true, forum_thread_id: 12, reply_to_message_id: 80,
+          audio: {source: :reply, file_id: 'rendered-take'})
+      end
+    end
+    job = BackgroundTask.pending.sole
+    assert job.run_at
+    assert_equal [source.id, 12, 'original-telegram-id'], job.params_hash.values_at('revision_of_task_id','forum_thread_id','upload_file_id')
+  end
+
+  def test_cover_revision_fallback_uses_original_and_finished_lyrics_in_regular_group
+    source = completed_cover
+    source.update!(params: source.params_hash.merge('instrumental' => false, 'topic' => 'поезд', 'lyrics' => '').to_json,
+      result: [{ lyrics: 'В даль уходит поезд' }].to_json)
+    Message.where(chat_id: CHAT).update_all(message_thread_id: 40)
+    Message.create!(chat_id: CHAT, role: 'bot', message_id: 81, reply_to_message_id: 80,
+      message_thread_id: 40, body: 'В даль уходит поезд')
+    text = 'Переделай аранжировку, оставь слова'
+    timer_origin(text, topic: 40)
+    opts = {text: text, chat_id: CHAT, requester_uid: 7, message_id: 100}
+    revision = AgentV2::CoverRevision.lookup(opts.merge(private_chat: true))
+    assert_equal [@brief], revision.requirements
+    assert_equal 'В даль уходит поезд', revision.brief['lyrics']
+    assert_equal 'Новый текст', revision.arguments('replace_fields' => ['lyrics'], 'lyrics' => 'Новый текст')['lyrics']
+    assert_equal '', revision.arguments('replace_fields' => ['instrumental'], 'instrumental' => true)['lyrics']
+    scripted('invalid', select_tools('cover_audio'), revised_cover, openai(text: 'Готовлю.')) do
+      run_engine(text, reply_to_message_id: 81)
+    end
+    params = BackgroundTask.pending.sole.params_hash
+    assert_equal ['original-telegram-id', 'В даль уходит поезд'], params.values_at('upload_file_id', 'lyrics')
+  end
+
+  def test_cover_feedback_is_not_consent_even_when_router_misses_revision
+    completed_cover
+    text = 'Не хочу переделывать, просто слишком примитивно'
+    timer_origin(text)
+    opts = {reply_to_message_id: 80, audio: {source: :reply, file_id: 'rendered-take'}}
+    scripted('{"routes":["music"],"tools":["cover_audio"]}', revised_cover) do
+      assert_equal 'Ничего не запускаю.', run_engine(text, **opts)
+    end
+    scripted('invalid', select_tools('cover_audio'), revised_cover, openai(text: 'Ок.')) do
+      run_engine(text, **opts)
+    end
+    assert_empty BackgroundTask.pending
+  end
+
+  def test_distinct_feedback_confirmations_under_quota_keep_separate_jobs
+    source = completed_cover
+    limited do
+      ['Мало джаза', 'Слишком громко'].each_with_index do |feedback, i|
+        id = 100 + i * 3
+        Message.create!(chat_id: CHAT, message_id: id, role: 'user', user_uid: 7, body: feedback, reply_to_message_id: 80)
+        Message.create!(chat_id: CHAT, message_id: id+1, role: 'bot', body: AgentV2::CoverRevision::OFFER % source.id, reply_to_message_id: id)
+        Message.create!(chat_id: CHAT, message_id: id+2, role: 'user', user_uid: 7, body: 'Запускай')
+        scripted(revised_cover, openai(text: 'В очереди.')) do
+          run_engine('Запускай', message_id: id+2, reply_to_message_id: id+1)
+        end
+      end
+    end
+    assert_equal ['Мало джаза', 'Слишком громко'], BackgroundTask.pending.order(:id).map { |j| j.params_hash['cover_requirements'].last }
+  end
+
+  def test_cover_revision_keeps_prior_feedback_and_uses_latest_brief_after_intervening_chat
+    source = completed_cover
+    prior = [@brief, 'Больше синкоп']
+    source.update!(params: source.params_hash.merge('cover_requirements' => prior, 'style' => 'syncopated brass').to_json)
+    Message.create!(chat_id: CHAT, message_id: 90, role: 'bot', body: 'Какой трек?')
+    text = 'Переделай последний кавер, убери вокал и замени духовые на струнные'
+    timer_origin(text)
+    scripted('{"routes":["music"],"tools":["cover_audio"]}', revised_cover(style: 'syncopated strings'), openai(text: 'Ок.')) do
+      run_engine(text, private_chat: true)
+    end
+    assert_includes @requests[1][:messages].to_json, 'syncopated brass'
+    params = BackgroundTask.pending.sole.params_hash
+    assert_equal prior + [text], params['cover_requirements']
+    assert_equal 'syncopated strings', params['style']
+    assert_equal 'original-telegram-id', params['upload_file_id']
+  end
+
+  def test_cover_revision_scope_and_intent_checks
+    source = completed_cover
+    text = "Переделай кавер ##{source.id}"
+    timer_origin(text)
+    opts = {text: text, chat_id: CHAT, requester_uid: 7, message_id: 100}
+    assert AgentV2::CoverRevision.lookup(opts)
+    assert AgentV2::CoverRevision.lookup(opts.merge(text: "#{text}, не хочу саксофон")).requested?
+    refute AgentV2::CoverRevision.lookup(opts.merge(text: "Не хочу саксофон ##{source.id}")).declined?
+    [opts.merge(text: 'Нет'), opts.merge(text: 'Не делай кавер'), opts.merge(chat_id: CHAT-3),
+     opts.merge(requester_uid: 8), opts.merge(forum_thread_id: 9), opts.merge(audio: {source: :message}),
+     opts.merge(text: "#{text} или #99")].each { |options| refute AgentV2::CoverRevision.lookup(options) }
+    source.update!(status: 'failed')
+    refute AgentV2::CoverRevision.lookup(opts)
+  end
 end

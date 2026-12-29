@@ -945,6 +945,21 @@ class SunoHandlerChainTest < BotTest
   # SunoClient receives custom_mode=false + prompt=title (NOT prompt=lyrics).
   # Pins the description-vs-handler contract from finding #2 of the post-hoc
   # code review of the lyrics/topic split.
+  def test_cover_revision_ambiguous_submission_is_not_replayed
+    task = BackgroundTask.create!(task_type: 'suno_cover_audio', chat_id: CHAT, max_attempts: 60,
+      params: { upload_url: 'https://example.com/in.mp3', revision_of_task_id: 3, user_uid: 1 }.to_json)
+    client = Object.new
+    attempts = 0
+    client.define_singleton_method(:cover_audio) do |**|
+      attempts += 1
+      raise Net::ReadTimeout
+    end
+    runner = TaskRunner.new(DeliveryApi.new)
+    SunoClient.stub(:new, client) { 2.times { runner.process_one(task.id) } }
+    assert_equal 1, attempts
+    assert_equal 'submit_outcome_unknown', task.reload.result_hash.fetch('error')
+  end
+
   def test_submit_cover_audio_instrumental_overrides_lyrics_in_suno_payload
     captured = []
     suno_stub = Object.new
@@ -1843,7 +1858,15 @@ class SunoHandlerChainTest < BotTest
     assert_match(/worker crashed/, ev['summary'])
   end
 
-  # :retry (SUCCESS without clips) is a different glitch — resubmits even for covers.
+  def test_empty_success_repolls_the_same_cover_revision
+    task = make_polling_task('suno_cover_audio', revision_of_task_id: 3)
+    accepted = task.external_id
+    refute_nil accepted
+    2.times { assert_equal :pending, with_poll(:retry) { @handler.call(task.reload, silent_api) } }
+    assert_equal accepted, task.reload.external_id
+  end
+
+  # Ordinary uploads keep their existing SUCCESS-without-clips policy.
   def test_empty_success_retry_resubmits_uploads_too
     task = make_polling_task('suno_cover_audio', style: 'jazz')
     assert_equal :pending, with_poll(:retry) { @handler.send(:poll_and_deliver, task, silent_api) }

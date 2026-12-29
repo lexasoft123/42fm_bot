@@ -7,7 +7,7 @@ paths:
 
 # Settings / rate limits gotchas
 
-- Engine choice is stored on `chats.agent_engine` and managed in the private admin menu. Leave the database default at `legacy` and preserve existing choices during chat sync.
+- Engine choice is stored on `chats.agent_engine` and managed in the private admin menu. Migration 039 selects `v2` once for all chats and defaults new rows to `v2`. Preserve admin overrides and authorization during sync.
 
 Reference: `docs/architecture.md` § Settings / § Configuration.
 

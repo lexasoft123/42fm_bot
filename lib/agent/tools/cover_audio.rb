@@ -19,6 +19,14 @@ Agent::ToolRegistry.register(
     'retry_of_task_id' => { type: 'integer', optional: true, description: 'Только повтор сбоя. Номер из cover_failed, исходник и пустые параметры восстановятся.' },
   },
   handler: ->(args, ctx) {
+    revision = ctx[:cover_revision]
+    if revision
+      next revision.offer unless revision.requested?
+      args = revision.arguments(args)
+      unless args['style'].to_s.strip.length.between?(1, 1000)
+        next 'Передай полное описание изменённого стиля в пределах 1000 знаков.'
+      end
+    end
     retry_src = nil
     if (retry_id = args['retry_of_task_id'].to_s[/\A\d+\z/])
       retry_src = BackgroundTask.where(id: retry_id.to_i, chat_id: ctx[:chat_id],
@@ -37,25 +45,26 @@ Agent::ToolRegistry.register(
       end
     end
     rp = retry_src ? retry_src.params_hash : {}
+    previous = revision&.job&.params_hash || rp
     arg = ->(key) { v = args[key].to_s; v.strip.empty? ? rp[key].to_s : v }
     max_mode = args['max_mode'] == true
-    model, model_error = SunoToolModel.resolve(args['model'], inherited: rp['model'], max_mode: max_mode)
+    model, model_error = SunoToolModel.resolve(args['model'], inherited: previous['model'], max_mode: max_mode)
     next model_error if model_error
 
     upload_url = args['upload_url'].to_s.strip
     upload_file_id = nil
-    if upload_url.empty? && retry_src
-      upload_url     = rp['upload_url'].to_s
-      upload_file_id = rp['upload_file_id']
+    if revision || (upload_url.empty? && retry_src)
+      upload_file_id = previous['upload_file_id']
+      upload_url = previous['upload_url'].to_s unless revision && upload_file_id.present?
     end
-    if upload_url.empty? && ctx[:audio] && ctx[:audio][:file_id]
+    if !revision && upload_url.empty? && ctx[:audio] && ctx[:audio][:file_id]
       upload_file_id = ctx[:audio][:file_id]
       upload_url = TelegramFile.public_url(ctx[:api], upload_file_id, chat_id: ctx[:chat_id]).to_s
       next 'Не получилось забрать этот файл из Telegram (бот может скачивать файлы только до 20 МБ). Пришли файл поменьше или прямую ссылку.' if upload_url.empty?
     end
 
     role = ctx[:user]&.role
-    if upload_url.empty?
+    if upload_url.empty? && upload_file_id.blank?
       unless RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
         offer = PendingAudioRequest.offer(ctx, tool: 'cover_audio')
         next offer if offer
@@ -85,7 +94,7 @@ Agent::ToolRegistry.register(
     # locally-composed text) → first clip's :lyrics in source.result
     # (add_vocals/cover_audio paths, mapped from Suno's response).
     resolved_lyrics = arg.call('lyrics')
-    if resolved_lyrics.strip.empty? && ctx[:reply_to_message_id]
+    if !revision && resolved_lyrics.strip.empty? && ctx[:reply_to_message_id]
       bot_msg = Message.find_by(chat_id: ctx[:chat_id], role: 'bot',
                                 message_id: ctx[:reply_to_message_id])
       if bot_msg && bot_msg.bg_task_external_id
@@ -108,8 +117,11 @@ Agent::ToolRegistry.register(
     PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
     task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'suno_cover_audio',
+      song_request_key: revision && "cover-revision:#{revision.confirmation_id || ctx.fetch(:message_id)}",
       max_attempts: 60,
       params: {
+        revision_of_task_id: revision&.job&.id,
+        cover_requirements: revision ? revision.requirements + [revision.feedback] : rp['cover_requirements'] || [ctx[:request_text]].compact,
         upload_url:       upload_url,
         # Lets the handler resolve a fresh Telegram link at submit time
         # (getFile links expire; a retry may run much later).
@@ -118,7 +130,7 @@ Agent::ToolRegistry.register(
         title:            arg.call('title').strip.empty? ? 'Кавер от 42FM' : arg.call('title'),
         lyrics:           resolved_lyrics,
         topic:            arg.call('topic'),
-        vocal_gender:     SunoVoice.resolve(args, ctx, inherited: rp['vocal_gender'], instrumental: instrumental),
+        vocal_gender:     SunoVoice.resolve(args, ctx, request: revision&.feedback || ctx[:request_text], inherited: rp['vocal_gender'], instrumental: instrumental),
         negative_tags:    arg.call('negative_tags'),
         instrumental:     instrumental,
         with_cover_art:   args['with_cover_art'] == true,

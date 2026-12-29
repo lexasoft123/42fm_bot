@@ -142,9 +142,11 @@ class SunoTaskHandler
   def submit_cover_audio(task, api)
     p = task.params_hash
     custom_mode, prompt = resolve_cover_prompt(p)
-    begin
-      suno_task_id = SunoClient.new.cover_audio(
-        upload_url:    fresh_upload_url(task, api, p),
+    url = fresh_upload_url(task, api, p)
+    client = SunoClient.new
+    submit_song_once(task, api, p) do
+      client.cover_audio(
+        upload_url:    url,
         style:         p['style'].to_s,
         title:         p['title'],
         prompt:        prompt,
@@ -155,12 +157,7 @@ class SunoTaskHandler
         model:         p['model'],
         max_mode:      p['max_mode'] == true
       )
-    rescue => e
-      return bail_or_retry(task, api, p, 'submit_failures', MAX_SUBMIT_FAILURES, "submit cover_audio: #{e.message}", raise_on_retry: e)
     end
-    LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submitted cover_audio mode=#{custom_mode ? 'custom' : 'auto'}"
-    ActiveRecord::Base.connection_pool.with_connection { task.update!(external_id: suno_task_id) }
-    :pending
   end
 
   # Telegram file links (getFile) are only guaranteed for about an hour, and an
@@ -266,11 +263,17 @@ class SunoTaskHandler
 
     return fail_changed_memory(task, api) if changed_memory?(task, p)
 
+    submit_song_once(task, api, p) do
+      cover ? client.cover_audio(**submission) : client.submit(**submission)
+    end
+  end
+
+  def submit_song_once(task, api, p)
     # Persist before the POST. A missing response cannot prove Suno did not bill for this job.
     p['submit_in_flight'] = true
     ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
     begin
-      suno_task_id = cover ? client.cover_audio(**submission) : client.submit(**submission)
+      suno_task_id = yield
     rescue => e
       return unknown_song_submit(task, api, error_detail: e.class.name) unless known_song_submit_failure?(e)
 
@@ -425,8 +428,8 @@ class SunoTaskHandler
     when :pending
       :pending
     when :retry
-      # SUCCESS without clips — a worker hiccup; a fresh job fixes it for
-      # every task type.
+      # Keep polling the accepted revision within its existing budget. A new job can bill twice.
+      return :pending if task.params_hash['revision_of_task_id']
       return handle_generation_failure(task, api, 'empty result') if task.params_hash['score_cover'] || task.params_hash['cover_source']
       resubmit_or_fail(task, api)
     when :failed
