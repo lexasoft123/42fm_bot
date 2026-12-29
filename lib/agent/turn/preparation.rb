@@ -22,7 +22,7 @@ module Agent
 
       if photo_lookup_requested?
         subject = photo_lookup_subject
-        unless subject&.any? { |token| !token.match?(PHOTO_SUBJECT_PRONOUN) }
+        unless subject&.any? { |token| !token.match?(SUBJECT_PRONOUN) }
           @photo_clarification = true
           return 'Уточни, чьё или какое фото нужно найти.'
         end

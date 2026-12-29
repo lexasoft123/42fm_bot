@@ -8,6 +8,9 @@ module Agent
       @turn_iterations = 0
       @turn_llm_calls = 0
       @turn_tool_calls = 0
+      @attempted_tools = Hash.new(0)
+      @dispatched_tools = Hash.new(0)
+      @text_search_count = 0
       @turn_corrections = 0
       @turn_status = 'unknown'
       @last_turn_metrics = nil
@@ -24,6 +27,7 @@ module Agent
       return 'image_mode_error' if result == IMAGE_MODE_ERROR || @image_failure_notice == IMAGE_MODE_ERROR
       return 'action_failed' if @last_action_payload&.fetch(:status, nil) == 'failed' || (result == @historical_edit_error && @historical_edit_error)
       return 'unknown_status' if result == UNKNOWN_STATUS_REPLY
+      return 'search_unverified' if result == unverified_search_reply && factual_search_required?
       return 'search_unverified' if result.to_s.start_with?('Не удалось найти подходящие текстовые источники')
       return 'route_rejected' if @route_rejected && !trusted_simple_acknowledgement
       'ok'
@@ -45,6 +49,21 @@ module Agent
       alog :warn, "fact trace unavailable: #{e.class}"
     end
 
+    # Log registry names only. A model can put arbitrary content in an unknown name.
+    def record_tool_dispatch(name, input)
+      @dispatched_tools[name] += 1
+      @text_search_count += 1 if name == 'google_search' && input['media_type'] == 'text'
+    end
+
+    def turn_route
+      return existing_photo_lookup? ? 'photo_lookup' : 'compound_photo' if photo_lookup_requested?
+      return 'memory' if local_search_only? || @fact_search_rounds.positive?
+      return 'web' if @text_search_count.positive? || @pages_attempted.any?
+      return 'vision' if @pixels_available
+
+      @dispatched_tools.keys.first || (@user_initiated ? 'chat' : 'event')
+    end
+
     def emit_turn_metrics
       return unless @turn_metrics_active && @turn_started_at
       @turn_metrics_active = false
@@ -56,10 +75,12 @@ module Agent
         llm_calls: @turn_llm_calls,
         tool_calls: @turn_tool_calls,
         corrections: @turn_corrections,
-        route: photo_lookup_requested? ? (existing_photo_lookup? ? 'photo_lookup' : 'compound_photo') : 'other',
+        origin: @message_id, route: turn_route, route_source: @route_source || 'observed',
+        attempted: @attempted_tools, dispatched: @dispatched_tools,
+        context_chars: @context_chars, schema_chars: @schema_chars,
         route_rejected: !!@route_rejected,
         search_outcome: search_outcome,
-        search_count: @text_search_queries.length,
+        search_count: @text_search_count,
         pixels: @pixels_available ? 'available' : (@photo_source_present || @unavailable_view ? 'unavailable' : 'none'),
         status: @turn_status
       }
@@ -70,7 +91,10 @@ module Agent
 
     def search_outcome
       return 'chat_lookup' if @local_chat_lookup
-      return 'not_required' unless factual_search_required?
+      unless factual_search_required?
+        return 'not_required' if @text_search_count.zero? && @pages_attempted.empty?
+        return @search_result_urls.any? ? 'results' : 'no_results'
+      end
       search_evidence_complete? ? 'evidence' : 'unverified'
     end
   end

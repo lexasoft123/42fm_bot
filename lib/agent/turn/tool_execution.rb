@@ -9,9 +9,13 @@ module Agent
     # One proposal, including its resolved target and cache keys. Preparation
     # steps return a tool reply to stop, or nil to continue with the same call.
     Invocation = Struct.new(:name, :input, :context, :same_batch, :tool, :route, :scope,
-                            :query, :media_key, :cache_key, keyword_init: true)
+                            :media_key, :cache_key, keyword_init: true)
 
     def execute_tool(name, input, same_batch: false)
+      if @turn_metrics_active
+        label = name == 'load_skill' || ToolRegistry.find(name) ? name : 'unknown'
+        @attempted_tools[label] += 1
+      end
       call = Invocation.new(name: name, input: input, context: @tool_ctx, same_batch: same_batch)
       reply = check_availability(call, inline: block_given?) ||
               bind_search_input(call) ||
@@ -21,6 +25,7 @@ module Agent
               verify_prerequisite(call) ||
               bind_outputs(call)
       return reply if reply
+      record_tool_dispatch(call.tool.name, call.input) if @turn_metrics_active
       return yield(call.tool, call.input, call.context, call.route) if block_given?
 
       result = invoke_handler(call)
@@ -149,15 +154,7 @@ module Agent
         @photo_subject_matched = true
       end
 
-      if name.to_s == 'google_search' && input.is_a?(Hash) && input['media_type'] == 'text' && factual_search_required?
-        query = input['query'].to_s.strip.downcase.gsub(/\s+/, ' ')
-        limit = @pending_prerequisites.values.any? { |kind| kind != 'read' } ? 3 : 2
-        if query.empty? || @text_search_queries.size >= limit || @text_search_queries.include?(query)
-          return 'Поисковый лимит исчерпан или запрос повторяется; сообщи, что проверить не удалось.'
-        end
-      end
       call.input = input
-      call.query = query
       nil
     end
 
@@ -396,6 +393,14 @@ module Agent
       if name == 'google_search'
         input = input.merge('query' => route.public_query) if route.public_query
         return 'Поисковый запрос пуст или слишком длинный.' unless input.is_a?(Hash) && valid_search_query?(input['query'])
+        if input['media_type'] == 'text' && factual_search_required?
+          query = input['query'].to_s.strip.downcase.gsub(/\s+/, ' ')
+          limit = @pending_prerequisites.values.any? { |kind| kind != 'read' } ? 3 : 2
+          if query.empty? || @text_search_queries.size >= limit || @text_search_queries.include?(query)
+            return 'Поисковый лимит исчерпан или запрос повторяется; сообщи, что проверить не удалось.'
+          end
+          @text_search_queries << query
+        end
         if route.single_public_statistic && @user_initiated && !@compound_recall && @pending_prerequisites.empty?
           @single_public_statistic = true
           @statistic_search_this_iteration = true
@@ -426,7 +431,6 @@ module Agent
           end
         end
       end
-      @text_search_queries << call.query if call.query
       multiple_outputs = scope.length > 1
       if name == 'generate_video' && scope.length > 1
         _, origin, span = scope

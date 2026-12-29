@@ -4,19 +4,33 @@ require 'bundler/setup'
 require_relative '../config/boot'
 require_relative '../lib/agent_v2'
 
+STDOUT.sync = true
 LOGGER = Logger.new(File::NULL)
 ActiveRecord::Base.establish_connection(adapter: 'sqlite3', database: ':memory:')
 ActiveRecord::Migration.verbose = false
 ActiveRecord::MigrationContext.new('db/migrate').migrate
 
 chat_id = -123_456_789
-Settings.load!(ENV.fetch('CANARY_SETTINGS')) if ENV.key?('CANARY_SETTINGS')
+Settings.load!(ENV.fetch('CANARY_SETTINGS', 'config/settings.yml'))
 Chat.create!(chat_id: chat_id, agent_engine: 'v2')
 Settings._settings.knowledge = {}
 Settings.chat_gpt['settings'].delete('embedder')
-Agent::ToolRegistry.tools.select! { |tool| %w[calculate task_status].include?(tool.name) }
+# Deterministic sources exercise real routing and evidence without external search,
+# paid providers, chat history or a live Hindsight bank.
+Agent::ToolRegistry.tools.select! { |tool| %w[calculate task_status google_search knowledge_search].include?(tool.name) }
+Agent::ToolRegistry.find('google_search').handler = lambda do |args, ctx|
+  next 'unsupported' unless args['media_type'] == 'text'
+
+  sources = [{ title: 'Венедикт Ерофеев, Москва — Петушки', link: 'https://example.org/book',
+               snippet: 'В тексте приведены точные количества для коктейля «Слеза комсомолки». Сверка издания № 782.' }]
+  ctx.fetch(:record_text_search).call(args.fetch('query'), sources)
+  Agent::Tools::GoogleSearch.format_text_results(sources)
+end
+Agent::ToolRegistry.find('knowledge_search').handler = ->(*) { 'Талисман чата — янтарный барсук.' }
 user = User.create!(uid: 42, name: 'Test', role: 'member')
 cases = [
+  ['Какой номер сверки издания указан для «Слезы комсомолки» в книге Ерофеева?', 'google_search', /782/],
+  ['Посмотри в памяти чата, кто наш талисман?', 'knowledge_search', /барсук/i],
   ['Проверь инструментом статус задачи #42.', 'task_status', /#42 в этом чате не нашёл/],
   ['Используй калькулятор. Сколько будет 157 умножить на 43?', 'calculate', /6[[:space:]_,]?751/],
   ['Вызови load_skill для навыка анонса. Подготовь черновик анонса передачи «Маяк» на радио 42FM. Ведущий Иван, 5 мая 2030 года в 19:00 МСК. Сохрани в тексте название передачи.',
@@ -26,9 +40,19 @@ cases = [
 module TraceReads
   OBSERVATIONS = []
 
+  def emit_turn_metrics
+    super
+    puts last_turn_metrics.to_json
+    if last_turn_metrics[:search_count].positive?
+      OBSERVATIONS << ['google_search', last_turn_metrics[:search_outcome] == 'evidence']
+    end
+  end
+
   def execute_tool(name, input, **options, &block)
     super.tap do |result|
       ok = case name
+           when 'google_search' then next
+           when 'knowledge_search' then result.to_s.include?('барсук')
            when 'task_status' then @last_status_display&.include?('#42')
            when 'calculate' then result.to_s.to_f == 6751
            when 'load_skill' then JSON.parse(result)['status'] == 'ok'
@@ -49,7 +73,8 @@ cases.each_with_index do |(text, tool, expected), index|
   abort 'Unexpected route' unless command.is_a?(Commands::GptChat) && Agent.engine_for(chat_id) == AgentV2::Engine
 
   reply = command.execute
-  pass = reply.type == :text && reply.payload.match?(expected) && reads.include?([tool, true]) && BackgroundTask.count.zero?
+  pass = reply.type == :text && reply.payload.match?(expected) && reads.include?([tool, true]) &&
+         reads.all? { |name, _| name == tool || name == 'load_skill' } && BackgroundTask.count.zero?
   puts JSON.generate(tool: tool, observations: reads, pass: pass)
   failed += 1 unless pass
 end

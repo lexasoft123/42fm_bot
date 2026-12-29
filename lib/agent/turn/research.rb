@@ -26,6 +26,10 @@ module Agent
       if photo_lookup_requested?
         prose = prose.gsub(/\s*(?:[,;]\s*|\s+(?:и|and)\s+)(?=#{PHOTO_FACT_PROMPT})/i, "\n")
       end
+      split_request_clauses(prose)
+    end
+
+    def split_request_clauses(prose)
       prose.split(/(?<=[.!?])\s+|\n+|\s+(?:и|а\s+потом|затем|then|and)\s+(?=(?:найди|поищи|погугли|проверь|скажи|расскажи|как|какой|какая|когда|где|кто|назови|укажи|when|where|tell|сколько|погод|нарис|дорис|перерис|созда|сгенерир|сочин|draw|generate|create|search|verify))/i)
     end
 
@@ -89,6 +93,10 @@ module Agent
       record_text_search(query, [{ title: '', snippet: excerpt, link: url }])
     end
 
+    def search_subject(clause, query_words, normalize)
+      normalize.call(clause)
+    end
+
     def record_text_search(query, results, discovery: false)
       @search_result_urls |= Array(results).filter_map { |row| row[:link] }
       # Provenance establishes that the tool returned real content matching
@@ -111,7 +119,7 @@ module Agent
       matches = ->(a, b) { entity_token_match?(a, b) }
       evidence_needs.each do |clause|
         next if discovery && current_external_question?(clause)
-        request_tokens = normalize.call(clause)
+        request_tokens = search_subject(clause, tokens, normalize)
         subject = request_tokens.select { |token| tokens.any? { |q| matches.call(token, q) } }
         broad_news = request_tokens.empty? && clause.match?(/новост|news/i) && query.to_s.match?(/новост|news/i)
         next if !broad_news && (subject.empty? || subject.size != request_tokens.size)
@@ -185,7 +193,7 @@ module Agent
       end
       return clauses unless photo_lookup_requested? && (subject = photo_lookup_subject_text)
 
-      clauses.map { |clause| clause.sub(PHOTO_SUBJECT_PRONOUN) { subject } }
+      clauses.map { |clause| clause.sub(SUBJECT_PRONOUN) { subject } }
     end
 
     def search_evidence_complete?

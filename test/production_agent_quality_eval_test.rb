@@ -44,7 +44,15 @@ when 'agent'
       calls = [{ id: 'public', name: 'google_search', input: { 'media_type' => 'text', 'query' => 'Ледяная Комета афиша зал' } },
                { id: 'memory', name: 'hindsight_recall', input: { 'target' => 'question_subject' } }]
       calls.first[:input]['routing'] = { 'public_query' => 'фестиваля «Ледяная Комета»' }
-      FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('hindsight_recall', { 'target' => 'question_subject' }), anthropic_text('Талисман — янтарный барсук. Зал — Медная Сфера.')) unless live
+      unless live
+        responses = [anthropic_multi_tool(calls), anthropic_tool_call('hindsight_recall', { 'target' => 'question_subject' }),
+                     anthropic_text('Талисман — янтарный барсук. Зал — Медная Сфера.')]
+        if TEST_ENGINE != Agent::Runner
+          Settings.chat_gpt['settings']['agent_router'] = Settings.chat_gpt['settings'].fetch('agent')
+          responses.unshift('{"routes":["memory","web"]}')
+        end
+        FakeGptMaster.enqueue(*responses)
+      end
       web_started = Queue.new
       memory_started = Queue.new
       events = Queue.new

@@ -49,6 +49,9 @@ class AgentV2Test < BotTest
         raw.respond_to?(:call) ? raw.call : raw
       end
       instance.define_singleton_method(:call) { call_raw(tools: []) }
+      instance.define_singleton_method(:call_with_outcome) do
+        GptMaster::CallOutcome.new(status: :ok, text: call_raw(tools: []))
+      end
       instance
     end
     GptMaster.stub(:resolve_setting, { api_type: api }) do
@@ -66,8 +69,213 @@ class AgentV2Test < BotTest
   end
 
   def run_engine(text = 'вопрос', **options)
-    AgentV2::Engine.new(text: text, context: '[]', knowledge: '', chat_id: CHAT, user: @user,
-      requester_uid: 7, message_id: 100, radio: nil, **options).run
+    @engine = AgentV2::Engine.new(text: text, context: '[]', knowledge: '', chat_id: CHAT, user: @user,
+      requester_uid: 7, message_id: 100, radio: nil, **options)
+    @engine.run
+  end
+
+  def enable_router
+    common = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__)).fetch('chat_gpt')
+    Settings.chat_gpt.merge!('agent_prompt' => common.fetch('agent_prompt'),
+                              'settings' => common.fetch('settings').slice('agent_router'))
+  end
+
+  def test_public_question_uses_web_evidence_and_never_chat_memory
+    enable_router
+    question = 'можно ли выжить после ерофеевских коктейлей типа "слезы комсомолки"?'
+    route = { routes: ['web'] }.to_json
+    search = Agent::ToolRegistry.find('google_search')
+    old = search.handler
+    search.handler = lambda do |args, ctx|
+      ctx[:record_text_search].call(args.fetch('query'), [
+        { title: 'Слеза комсомолки', link: 'https://example.org/book', snippet: 'В тексте указаны количества.' }
+      ])
+      'В тексте указаны количества.'
+    end
+    HindsightMemory.stub(:fact_search?, true) do
+      HindsightMemory.stub(:search_facts, ->(*) { flunk 'public question reached the bank' }) do
+        scripted(route, openai(call('knowledge_search', { query: question })),
+                 openai(call('google_search', { query: 'Ерофеев Слеза комсомолки', media_type: 'text' }, id: 'b')),
+                 openai(text: 'В тексте указаны количества.')) do
+          assert_equal 'В тексте указаны количества.', run_engine(question, context: [{ id: 11, msg: 'PRIVATE' }].to_json)
+        end
+      end
+    end
+    refute_includes @requests.to_json, 'PRIVATE'
+    assert_equal 'agent_router', @requests.first.dig(:options, :setting)
+    refute @requests.first.dig(:options, :debug_dump)
+    names = @requests[1][:tools].map { |d| AgentV2::Tools.tool_name(d) }
+    assert_includes names, 'google_search'
+    assert_empty names & AgentV2::Memory::LOOKUPS
+    metrics = @engine.last_turn_metrics
+    assert_equal 'web', metrics[:route]
+    assert_equal 'model', metrics[:route_source]
+    assert_equal 'evidence', metrics[:search_outcome]
+    assert_equal 1, metrics[:search_count]
+    assert_equal({ 'knowledge_search' => 1, 'google_search' => 1 }, metrics[:attempted])
+    assert_equal({ 'google_search' => 1 }, metrics[:dispatched])
+  ensure
+    search.handler = old if search
+  end
+
+  def test_implicit_search_preserves_each_title_and_rejects_an_unrelated_novel
+    enable_router
+    search = Agent::ToolRegistry.find('google_search')
+    old = search.handler
+    search.handler = lambda do |args, ctx|
+      ctx[:record_text_search].call(args.fetch('query'), [
+        { title: 'Вышел роман Дюна', snippet: 'В 1965 году', link: 'https://example.org/dune' }
+      ])
+      'Дюна вышла в 1965 году.'
+    end
+    query = openai(call('google_search', { query: 'вышел роман Дюна', media_type: 'text' }))
+    draft = openai(text: 'Оба вышли в 1965.')
+    ['В каком году вышел роман „Солярис“?', 'В каком году вышел роман Солярис?', 'Когда вышли «Солярис» и «Дюна»?'].each do |q|
+      scripted('{"routes":["web"]}', query, draft, draft) do
+        assert_equal 'Пока не знаю ответа.', run_engine(q)
+      end
+      assert_equal 'unverified', @engine.last_turn_metrics[:search_outcome]
+    end
+  ensure
+    search.handler = old if search
+  end
+
+  def test_explicit_research_survives_a_wrong_route_and_uses_the_resolved_claim
+    enable_router
+    search = Agent::ToolRegistry.find('google_search')
+    old = search.handler
+    queries = []
+    search.handler = lambda do |args, ctx|
+      queries << args.fetch('query')
+      ctx[:record_text_search].call(queries.last, [
+        { title: 'Марс покрыт пылью', link: 'https://example.org/mars' }
+      ])
+      'Марс покрыт пылью.'
+    end
+    context = [{ id: 20, role: 'bot', msg: 'Марс покрыт пылью (https://science.nasa.gov/mars/).' }].to_json
+    scripted('{"routes":["chat"]}', openai(call('google_search', { query: 'пруф', media_type: 'text' })),
+             openai(text: 'Марс покрыт пылью.')) do
+      assert_equal 'Марс покрыт пылью.', run_engine('пруфани', context: context, reply_to_message_id: 20)
+    end
+    assert_equal ['Марс покрыт пылью.'], queries
+    assert_equal 'evidence', @engine.last_turn_metrics[:search_outcome]
+    scripted('{"routes":["chat"]}', openai(call('google_search', { query: 'Марс', media_type: 'text' })),
+             openai(text: 'Марс покрыт пылью.')) { run_engine('погугли Марс') }
+    assert_equal 'Марс', queries.last
+    assert_equal 1, @engine.last_turn_metrics[:search_count]
+  ensure
+    search.handler = old if search
+  end
+
+  def test_mixed_lookup_verifies_only_the_authorized_public_fragment
+    enable_router
+    search = Agent::ToolRegistry.find('google_search')
+    old = search.handler
+    queries = []
+    search.handler = lambda do |args, ctx|
+      queries << args.fetch('query')
+      ctx[:record_text_search].call(queries.last, [
+        { title: 'Афиша фестиваля Ледяная Комета', link: 'https://example.org/program' }
+      ])
+      'Зал Медная Сфера.'
+    end
+    request = 'Какой талисман мы выбрали для ночного эфира и как называется зал фестиваля «Ледяная Комета»?'
+    private_query = { query: 'талисман ночного эфира', media_type: 'text' }
+    public_query = private_query.merge(routing: { public_query: 'фестиваля «Ледяная Комета»' })
+    scripted('{"routes":["memory","web"]}', openai(call('google_search', private_query)),
+             openai(call('google_search', public_query, id: 'b')), openai(text: 'Зал Медная Сфера.')) do
+      assert_equal 'Зал Медная Сфера.', run_engine(request)
+    end
+    assert_equal ['фестиваля «Ледяная Комета»'], queries
+    assert_equal 'memory+web', @engine.last_turn_metrics[:route]
+    assert_equal 'evidence', @engine.last_turn_metrics[:search_outcome]
+    assert_equal 1, @engine.last_turn_metrics[:search_count]
+  ensure
+    search.handler = old if search
+  end
+
+  def test_web_pronoun_matches_the_replied_to_subject
+    enable_router
+    search = Agent::ToolRegistry.find('google_search')
+    old = search.handler
+    search.handler = lambda do |args, ctx|
+      ctx[:record_text_search].call(args.fetch('query'), [
+        { title: 'Лем родился в 1921 году', link: 'https://example.org/lem' }
+      ])
+      'В 1921.'
+    end
+    scripted('{"routes":["web"]}', openai(call('google_search', { query: 'Лем дата рождения', media_type: 'text' })),
+             openai(text: 'В 1921.')) do
+      assert_equal 'В 1921.', run_engine('А когда он родился?', reply_to_message_id: 1,
+        context: [{ id: 1, role: 'bot', msg: 'Автор — Станислав Лем.' }].to_json)
+    end
+    assert_equal 'evidence', @engine.last_turn_metrics[:search_outcome]
+  ensure
+    search.handler = old if search
+  end
+
+  def test_domains_cover_the_registry_and_web_cannot_send_media
+    enable_router
+    all = Agent::ToolRegistry.tools.map(&:name) - ['cancel_task']
+    assert_empty all - AgentV2::Route::TOOLS.values.flatten
+    scripted('{"routes":["web"]}', openai(call('google_search', { query: 'Марс', media_type: 'photo' })),
+             openai(text: 'Не знаю.'), openai(text: 'Не знаю.')) { run_engine('Где находится Марс?') }
+    assert_empty @engine.last_turn_metrics[:dispatched]
+    assert_equal 0, @engine.last_turn_metrics[:search_count]
+  end
+
+  def test_implicit_fact_needs_evidence_even_when_model_tries_to_answer_directly
+    enable_router
+    guess = openai(text: 'Догадка')
+    scripted('{"routes":["web"]}', guess, guess) do
+      assert_equal 'Пока не знаю ответа.', run_engine('Где жил Лем?')
+    end
+    assert_equal 'search_unverified', @engine.last_turn_metrics[:status]
+    assert_equal 'unverified', @engine.last_turn_metrics[:search_outcome]
+  end
+
+  def test_context_projection_pins_the_reply_and_isolates_the_topic
+    enable_router
+    rows = [{ id: 1, msg: 'ORIGINAL', thread: 7 }, { id: 2, msg: 'REPLY', quote: 'QUOTE', reply_to: 1, thread: 7 },
+            { id: 3, msg: 'OTHER TOPIC', thread: 8 }]
+    30.times { |i| rows << { id: i + 4, thread: 7, msg: 'x' * 480 } }
+    scripted('{"routes":["chat"]}', openai(text: 'Привет!')) do
+      run_engine('Привет', context: rows.to_json, forum_thread_id: 7, reply_to_message_id: 2)
+    end
+    prompt = @requests.last[:messages].to_json
+    %w[ORIGINAL REPLY QUOTE].each { |str| assert_includes prompt, str }
+    refute_includes @requests.to_json, 'OTHER TOPIC'
+    assert_operator prompt.length, :<, 6500
+    assert_operator @engine.last_turn_metrics[:context_chars][:system], :<, 6000
+    assert_operator @engine.last_turn_metrics[:schema_chars], :<, 3500
+    assert_equal 'chat', @engine.last_turn_metrics[:route]
+  end
+
+  def test_router_only_narrows_existing_permissions_and_preserves_no_search
+    enable_router
+    scripted('{"routes":["web","radio"]}', openai(text: 'Сам отвечу.')) do
+      run_engine('Ответь без поиска, что такое радио?')
+    end
+    names = @requests.last[:tools].map { |d| AgentV2::Tools.tool_name(d) }
+    assert_empty names & %w[google_search fetch_page radio_remove]
+    assert_includes names, 'radio_search'
+    assert_equal 'not_required', @engine.last_turn_metrics[:search_outcome]
+  end
+
+  def test_invalid_route_degrades_to_authorized_catalog_and_counts_optional_search
+    enable_router
+    tool = Agent::ToolRegistry.find('google_search')
+    old = tool.handler
+    tool.handler = ->(*) { 'Ничего не найдено' }
+    scripted('{"routes":["invented"]}', openai(call('google_search', { query: 'проверка', media_type: 'text' })),
+             openai(text: 'Не знаю.')) { run_engine('Что скажешь?') }
+    assert_equal 1, @engine.last_turn_metrics[:search_count]
+    assert_equal 'no_results', @engine.last_turn_metrics[:search_outcome]
+    assert_equal 'fallback', @engine.last_turn_metrics[:route_source]
+    assert_equal 'web', @engine.last_turn_metrics[:route]
+    refute_includes @requests.last[:tools].map { |d| AgentV2::Tools.tool_name(d) }, 'radio_remove'
+  ensure
+    tool.handler = old if tool
   end
 
   def test_registry_parity_for_both_roles_and_both_providers

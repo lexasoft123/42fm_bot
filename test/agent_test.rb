@@ -29,6 +29,7 @@ LOGGER       = Logger.new(IO::NULL) unless defined?(LOGGER)
 # FakeGptMaster — scripted replacement for GptMaster in Runner tests
 # ==========================================================================
 class FakeGptMaster
+  CallOutcome = GptMaster::CallOutcome
   RefusalError = GptMaster::RefusalError
   BalanceError = GptMaster::BalanceError
   @@responses = []
@@ -60,7 +61,7 @@ class FakeGptMaster
   end
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true, debug_dump: true, extended_thinking: true)
+                 report_errors: true, debug_dump: true, extended_thinking: true, timeout: nil)
     @messages      = messages
     @setting       = setting
     @chat_id       = chat_id
@@ -79,6 +80,10 @@ class FakeGptMaster
     response = response.call if response.respond_to?(:call)
     raise response if response.is_a?(Exception)
     response
+  end
+
+  def call_with_outcome
+    CallOutcome.new(status: :ok, text: call)
   end
 
   def call

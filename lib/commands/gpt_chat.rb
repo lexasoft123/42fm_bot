@@ -106,7 +106,7 @@ module Commands
         return CommandResult.text('Раздели запрос на то, что искать в истории и фактах чата, и отдельный запрос для интернета.',
                                   reply_to_message_id: message.message_id)
       end
-      lookup = knowledge_query(text, reply_source) unless local_lookup || (v2 && forum_chat) || HindsightMemory.fact_search?(chat_id)
+      lookup = knowledge_query(text, reply_source) unless local_lookup || v2 || HindsightMemory.fact_search?(chat_id)
 
       with_reply_progress(forum_chat: forum_chat, turn: turn) do |progress|
         if v2

@@ -21,7 +21,7 @@ module Commands
         runner = engine.new(
           excluded_tools: v2 ? AgentV2::Telegram.excluded_tools(@ctx) : [],
           text: text, context: get_chat_context,
-          knowledge: (v2 && forum) || HindsightMemory.fact_search?(chat_id) ? '' : get_relevant_knowledge(text),
+          knowledge: v2 || HindsightMemory.fact_search?(chat_id) ? '' : get_relevant_knowledge(text),
           radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,
           message_id: message.message_id, forum_chat: forum, forum_thread_id: (message.message_thread_id if forum),
           progress: progress, telegram_job_status: { thread_id: TelegramReplyControls.topic(message) }

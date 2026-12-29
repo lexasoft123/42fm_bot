@@ -49,7 +49,7 @@ module Agent
     PHOTO_LOOKUP_PREFIX = /\A\s*(?:(?:пожалуйста|please),?\s+)?(?:найди|поищи|погугли|ищи|find|search|google|фото|photos?)(?![[:alpha:]])/i
     PHOTO_FACT_QUESTION = /(?:кто|когда|где|сколько|почему|в\s+како[йем]|who|when|where|how)(?![[:alpha:]])/i
     PHOTO_FACT_PROMPT = /(?:(?:рас?скажи|скажи|ответь|tell\s+me)\s+)?#{PHOTO_FACT_QUESTION}/i
-    PHOTO_SUBJECT_PRONOUN = /(?<![[:alnum:]])(?:он|она|они|его|ее|её|их|ему|ей|им|he|she|they|him|her|his|their)(?![[:alnum:]])/i
+    SUBJECT_PRONOUN = /(?<![[:alnum:]])(?:он|она|они|его|ее|её|их|ему|ей|им|he|she|they|him|her|his|their)(?![[:alnum:]])/i
     BIRTH_DATE_QUESTION = /(?:когда.{0,80}\sродил(?:ся|ась|ись)|дата\s+рождения|when.{0,80}\bborn\b|date of birth)/i
     EXPLICIT_WEB_SEARCH = /(?<![[:alpha:]])(?:погугли|загугли|(?:найди|поищи)\s+в\s+интернете|google|search\s+the\s+web|look\s+up\s+online)(?![[:alpha:]])/i
     PROOF_FOLLOWUP = ChatContext::PROOF_FOLLOWUP

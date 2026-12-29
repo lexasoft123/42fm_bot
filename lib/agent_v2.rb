@@ -1,5 +1,8 @@
 require_relative 'agent/turn'
 require_relative 'agent/tool_registry'
+require_relative 'agent_v2/route'
+require_relative 'agent_v2/context'
+require_relative 'agent_v2/routing'
 require_relative 'agent_v2/conversation'
 require_relative 'agent_v2/tools'
 require_relative 'agent_v2/memory'
@@ -8,6 +11,9 @@ require_relative 'agent_v2/telegram'
 
 module AgentV2
   class Engine < Agent::Turn
+    include Context
+    include Routing
+
     MAX_CALLS = 32
 
     def initialize(**options)
@@ -19,10 +25,12 @@ module AgentV2
     end
 
     def run_inner
+      select_route
       prepared = prepare_turn
       return prepared unless prepared.is_a?(Prepared)
 
       messages, prompt, definitions = prepared.deconstruct
+      @schema_chars = definitions.to_json.length
       (MAX_ITERATIONS + 3).times do |index|
         if index >= MAX_ITERATIONS
           return Agent::ReadDependencies::UNAVAILABLE if unverified_single_edit?
@@ -80,6 +88,13 @@ module AgentV2
       if @tools_enabled && @user_initiated && !local_search_only? && !status_only && !@excluded_tools.include?('load_skill')
         definitions << Skills.definition(@conversation)
       end
+      if @route && !@route.domains.include?('image')
+        search = definitions.find { |definition| Tools.tool_name(definition) == 'google_search' }
+        if search
+          schema = search[:input_schema] || search.dig(:function, :parameters)
+          schema[:properties]['media_type'] = { type: 'string', enum: ['text'] }
+        end
+      end
       @catalog = Tools.new(definitions)
       definitions
     end
@@ -91,9 +106,10 @@ module AgentV2
       messages << reply.assistant
       start = messages.length
       bind_status_target(calls)
-      begin_batch(calls)
-      valid = calls.all? { |call| !@catalog.reject_reason(call[:name], call[:input]) }
-      if valid && (parallel_read_batch?(calls) || (calls.one? && inline_recall_call?(calls.first)))
+      # A denied lookup must not change the privacy scope of a later search.
+      accepted = calls.reject { |call| @catalog.reject_reason(call[:name], call[:input]) }
+      begin_batch(accepted)
+      if accepted.size == calls.size && (parallel_read_batch?(calls) || (calls.one? && inline_recall_call?(calls.first)))
         append_parallel_reads(messages, calls)
       else
         receipt = dispatch_ordered(calls, messages, index)
@@ -153,6 +169,7 @@ module AgentV2
       end
       if name == 'load_skill'
         @turn_tool_calls += 1
+        record_tool_dispatch(name, input) if @turn_metrics_active
         return Skills.load(input).to_json
       end
       if name == 'task_status' && (id = task_status_request_args&.dig('task_id')) && input['task_id'] != id

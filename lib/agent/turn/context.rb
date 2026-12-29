@@ -2,6 +2,14 @@ module Agent
   class Turn
     private
 
+    def prompt_context
+      @context.to_s
+    end
+
+    def prompt_for?(*domains)
+      true
+    end
+
     # Render prompt template, split on CACHE_BREAK_MARKER, return [system_prompt, user_content].
     # ERB is rendered on the pristine template; user-controlled strings (request/context/knowledge)
     # are substituted *after* ERB evaluation so they can't be interpreted as template tags.
@@ -14,7 +22,7 @@ module Agent
         .gsub('{USER}')       { trigger_user_display }
         .gsub('{MESSAGE_ID}') { @message_id.to_s }
         .gsub('{REQUEST}')    { @text.to_s }
-        .gsub('{CONTEXT}')    { @context.to_s }
+        .gsub('{CONTEXT}')    { prompt_context }
         .gsub('{KNOWLEDGE}')  { @knowledge.to_s }
         .gsub('{SCRATCHPAD}') { scratchpad }
       content += "\nСегодня #{Date.today.iso8601}. Относительные даты в запросе отсчитывай от этой даты." if @user_initiated

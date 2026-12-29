@@ -17,8 +17,8 @@ class ModelSettingsTest < BotTest
     settings = @settings.dig('chat_gpt', 'settings')
     deepseek_roles = settings.select { |_name, cfg| cfg['provider'] == 'deepseek' }
 
-    assert_equal %w[agent agent_vision], settings.select { |_, cfg| cfg['provider'] == 'refuseless' }.keys.sort
-    %w[agent agent_vision].each do |role|
+    assert_equal %w[agent agent_router agent_vision], settings.select { |_, cfg| cfg['provider'] == 'refuseless' }.keys.sort
+    %w[agent agent_router agent_vision].each do |role|
       assert_equal 'deepseek-v4.1-flash-abliterated', settings.dig(role, 'model')
     end
     assert_equal %w[knowledge knowledge_review], deepseek_roles.keys.sort

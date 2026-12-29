@@ -1,0 +1,50 @@
+module AgentV2
+  # Project the model's view only. Authorization, media resolution and evidence
+  # checks keep the original scoped history. Never cut a quoted source in half.
+  module Context
+    RECENT_CHARS = 3200
+
+    private
+
+    def prompt_for?(*domains)
+      !@route || @route.domains.intersect?(domains)
+    end
+
+    def build_initial_content
+      system, content = super
+      if @route&.domains&.include?('web') && factual_search_required?
+        content += "\nПроверь публичный вопрос через текстовый google_search или источник по ссылке. Подтверди ответ конкретными сведениями и ссылкой из результата. Если сведений недостаточно, скажи об этом."
+      end
+      @context_chars = { system: system.to_s.length, user: content.length }
+      [system, content]
+    end
+
+    def prompt_context
+      return super unless @route
+
+      rows = @context.is_a?(String) ? JSON.parse(@context) : @context
+      return '[]' unless rows.is_a?(Array)
+      topic = @tool_ctx[:forum_thread_id]
+      scoped = @tool_ctx[:forum_chat] || !topic.nil?
+      rows = rows.select { |r| r.is_a?(Hash) && (!scoped || r['thread'] == topic) && r['id'] != @message_id }
+      by_id = rows.index_by { |row| row['id'] }
+      id = @tool_ctx[:reply_to_message_id]
+      pinned = []
+      3.times do
+        break unless id && (row = by_id[id])
+        pinned << id
+        id = row['reply_to']
+      end
+      remaining = (@route.domains - %w[web page status]).empty? ? 0 : RECENT_CHARS
+      rows.reverse_each.filter_map do |row|
+        next row if pinned.include?(row['id'])
+        size = row.to_json.length
+        next if size > remaining
+        remaining -= size
+        row
+      end.reverse.to_json
+    rescue JSON::ParserError
+      '[]'
+    end
+  end
+end
