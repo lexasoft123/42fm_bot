@@ -278,6 +278,33 @@ class AgentV2Test < BotTest
     tool.handler = old if tool
   end
 
+  def test_router_timeout_keeps_authorized_signatures_and_scoped_history_budget
+    enable_router
+    history = [{ id: 1, msg: 'PINNED' }, { id: 2, msg: 'OVERSIZED' * 500 }, { id: 3, msg: 'RECENT' }]
+    %w[openai anthropic].each do |api|
+      raw = api == 'openai' ? openai(text: 'Привет') : { 'content' => [{ 'type' => 'text', 'text' => 'Привет' }] }
+      scripted(-> { raise Timeout::Error }, raw, api: api) do
+        run_engine('Привет', context: history.to_json, reply_to_message_id: 1)
+      end
+      request = @requests.last
+      assert_equal 'fallback', @engine.last_turn_metrics[:route_source]
+      assert_includes request[:messages].to_json, 'PINNED'
+      assert_includes request[:messages].to_json, 'RECENT'
+      refute_includes request[:messages].to_json, 'OVERSIZED'
+      full = Agent::ToolRegistry.definitions_for(user_role: 'member', api_type: api)
+      search = ->(tools) { tools.find { |d| AgentV2::Tools.tool_name(d) == 'google_search' } }
+      original = search.call(full)
+      compact = search.call(request[:tools])
+      assert_operator compact.to_json.length, :<, original.to_json.length
+      assert_equal (original[:function] || original)[:description], (compact[:function] || compact)[:description]
+      catalog = AgentV2::Tools.new(request[:tools])
+      assert_nil catalog.reject_reason('google_search', { 'query' => 'кот', 'media_type' => 'text' })
+      assert_equal 'invalid_arguments', catalog.reject_reason('google_search', { 'query' => 'кот', 'media_type' => 'invalid' })
+      assert_equal 'denied', catalog.reject_reason('radio_remove', {})
+      assert Agent::ToolRouting::SEARCH.fetch('public_query').key?(:description)
+    end
+  end
+
   def test_registry_parity_for_both_roles_and_both_providers
     VideoGen.stub(:enabled?, true) do
       HindsightMemory.stub(:available_for_lookup?, true) do

@@ -20,7 +20,7 @@ module AgentV2
     end
 
     def prompt_context
-      return super unless @route
+      return super unless @route_source
 
       rows = @context.is_a?(String) ? JSON.parse(@context) : @context
       return '[]' unless rows.is_a?(Array)
@@ -35,7 +35,8 @@ module AgentV2
         pinned << id
         id = row['reply_to']
       end
-      remaining = (@route.domains - %w[web page status]).empty? ? 0 : RECENT_CHARS
+      omit_recent = @route && (@route.domains - %w[web page status]).empty?
+      remaining = omit_recent ? 0 : RECENT_CHARS
       rows.reverse_each.filter_map do |row|
         next row if pinned.include?(row['id'])
         size = row.to_json.length

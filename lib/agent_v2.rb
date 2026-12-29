@@ -88,7 +88,13 @@ module AgentV2
       if @tools_enabled && @user_initiated && !local_search_only? && !status_only && !@excluded_tools.include?('load_skill')
         definitions << Skills.definition(@conversation)
       end
-      if @route && !@route.domains.include?('image')
+      if @route_source == 'fallback'
+        definitions.each do |definition|
+          tool = definition[:function] || definition
+          key = definition[:function] ? :parameters : :input_schema
+          tool[key] = Tools.signature(tool.fetch(key))
+        end
+      elsif @route && !@route.domains.include?('image')
         search = definitions.find { |definition| Tools.tool_name(definition) == 'google_search' }
         if search
           schema = search[:input_schema] || search.dig(:function, :parameters)
