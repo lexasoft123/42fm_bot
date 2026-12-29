@@ -13,6 +13,27 @@ class ModelSettingsTest < BotTest
     @settings = YAML.load_file(File.join(ROOT, 'config/settings.common.yml'))
   end
 
+  def test_v2_history_budget_in_standalone_settings
+    with_refuseless_config do |file, _|
+      standalone = File.join(File.dirname(file), 'standalone.yml')
+      config = Settings::REQUIRED_KEYS.to_h { |name| [name, {}] }
+      File.write(standalone, config.to_yaml)
+      Settings.load!(standalone)
+      assert_equal @settings.dig('chat_gpt', 'agent_v2_history_chars'), Settings.chat_gpt.fetch('agent_v2_history_chars')
+
+      config['chat_gpt']['agent_v2_history_chars'] = 0
+      File.write(standalone, config.to_yaml)
+      Settings.load!(standalone)
+      assert_equal 0, Settings.chat_gpt['agent_v2_history_chars']
+
+      [-1, '3200'].each do |budget|
+        config['chat_gpt']['agent_v2_history_chars'] = budget
+        File.write(standalone, config.to_yaml)
+        assert_match(/agent_v2_history_chars/, assert_raises(RuntimeError) { Settings.load!(standalone) }.message)
+      end
+    end
+  end
+
   def test_agent_roles_use_refuseless_and_background_roles_stay_on_deepseek
     settings = @settings.dig('chat_gpt', 'settings')
     deepseek_roles = settings.select { |_name, cfg| cfg['provider'] == 'deepseek' }

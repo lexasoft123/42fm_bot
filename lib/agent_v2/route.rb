@@ -47,7 +47,10 @@ module AgentV2
     end
 
     def tools
-      domains.flat_map { |domain| TOOLS.fetch(domain) }
+      names = domains.flat_map { |domain| TOOLS.fetch(domain) }
+      # Adding a conversational answer to a public lookup must not open private history.
+      names << 'load_messages' if domains.include?('chat') && !domains.intersect?(%w[web page])
+      names
     end
   end
 end

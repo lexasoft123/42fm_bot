@@ -2,10 +2,10 @@ CONVERT_TO_WAV_SOURCE_TASK_TYPES = %w[suno_generate suno_add_vocals suno_cover_a
 
 Agent::ToolRegistry.register(
   name: 'convert_to_wav', effect: :paid, uses_audio: true,
-  description: 'Сконвертировать готовый mp3-трек, который бот сгенерил в этом чате, в высококачественный WAV (44.1kHz, 16-bit stereo). Используй когда пользователь просит wav / wave / "качество получше" / "несжатый" / "для микса". Если пользователь ОТВЕЧАЕТ (replies) на конкретное аудио бота — берётся именно тот трек (через bg_task_external_id из messages). Иначе — последняя успешная песня в чате (любого типа). Suno даёт 2 клипа на песню; clip_index выбирает который (1 или 2, по умолчанию дубль из ответа либо первый).',
+  description: 'Экспорт песни бота из этого чата в WAV (44,1 кГц, 16 бит, стерео) для микса или без сжатия. Приоритет у дубля из ответа, иначе первый дубль последней готовой песни.',
   parameters: {
-    'suno_task_id' => { type: 'string', description: 'Опциональный Suno taskId конкретной песни. Если пусто — резолв через reply_to → последняя готовая песня.' },
-    'clip_index'   => { type: 'integer', optional: true, description: 'Укажи 1 или 2 только при явном выборе дубля. Для ответа на аудио пропусти.' },
+    'suno_task_id' => { type: 'string', description: 'Suno taskId конкретной песни, иначе пустая строка.' },
+    'clip_index'   => { type: 'integer', optional: true, description: '1 или 2 при явном выборе дубля, иначе пропусти.' },
   },
   handler: ->(args, ctx) {
     role = ctx[:user]&.role

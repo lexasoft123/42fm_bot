@@ -17,7 +17,7 @@ require_relative '../../suno_voice'
 
 SUNO_VOCAL_GENDER_PARAM = {
   type: 'string', optional: true, enum: %w[m f],
-  description: 'Если пользователь явно задал один голос, обязательно передай m для мужского или f для женского, даже если голос уже описан в стиле. Не угадывай по жанру. Для инструментала, дуэта и смены голосов пропусти поле.'
+  description: 'Явно задан один голос — передай m (мужской) или f (женский), даже при указании в стиле. Иначе пропусти.'
 }.freeze
 
 SUNO_LANGUAGE_RULE_RU = <<~RULE.freeze
@@ -30,7 +30,7 @@ RULE
 # carry near-duplicate wording with drift. Suno's `negativeTags` field is
 # applied AFTER positives, so use it instead of inline "no X / without Y"
 # inside `tags`/`style` (which Suno parses as positive descriptors).
-SUNO_NEGATIVE_TAGS_DESC = 'Опционально: чего НЕ хотим в стиле/вокале, через запятую на английском (e.g. "female vocals, acoustic guitar, slow tempo"). Поле Suno `negativeTags` — обрабатывается ПОСЛЕ позитивных тегов. Пустая строка если не нужно. Не дублируй в `tags`/`style`.'.freeze
+SUNO_NEGATIVE_TAGS_DESC = 'Исключения только здесь, через запятую на английском. Без исключений — пустая строка.'.freeze
 
 # Shared `model` parameter for the Suno generation tools (compose_song,
 # add_vocals, cover_audio). Optional, so the model never has to pick one; the
@@ -41,12 +41,12 @@ SUNO_NEGATIVE_TAGS_DESC = 'Опционально: чего НЕ хотим в �
 SUNO_MODEL_PARAM = {
   type: 'string', optional: true,
   enum_source: -> { (SunoClient.allowed_models rescue nil) },
-  description: 'Модель Suno. Без явной просьбы оставь пустой. По умолчанию V6_1_WILD (6.1 Wild, больше различий между мелодиями). Для обычной 6.1 выбери V6_1. Прежние версии по запросу: 6 Wild — V6_WILD, обычная 6 — V6, 5.5 — V5_5.',
+  description: 'Только по запросу. 6.1 → V6_1, 6.1 Wild → V6_1_WILD, 5.5 → V5_5.',
 }.freeze
 
 SUNO_MAX_MODE_PARAM = {
   type: 'boolean', optional: true,
-  description: 'Только по явной просьбе включить Max Mode. Стабильнее вокал и стиль, цена вдвое выше. По умолчанию выключен. Для V5_5 недоступен.',
+  description: 'Только по явной просьбе о Max Mode. Двойная цена. Недоступен на V5_5.',
 }.freeze
 
 # Validates a tool call's `model` in the listen loop, before any task exists:

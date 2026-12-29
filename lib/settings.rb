@@ -17,6 +17,10 @@ module Settings
 
     missing = REQUIRED_KEYS - data.keys
     raise "Missing required settings keys: #{missing.join(', ')}" unless missing.empty?
+    budget = data['chat_gpt'].fetch('agent_v2_history_chars', 3200)
+    raise 'chat_gpt.agent_v2_history_chars must be a nonnegative integer' unless budget.is_a?(Integer) && budget >= 0
+    data['chat_gpt']['agent_v2_history_chars'] = budget
+
     provider = data.dig('chat_gpt', 'providers', 'refuseless')
     if provider
       key = ENV['REFUSELESS_API_KEY'].to_s.strip

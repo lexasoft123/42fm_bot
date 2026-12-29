@@ -3,20 +3,20 @@ require_relative '../../pending_audio_request'
 
 Agent::ToolRegistry.register(
   name: 'add_vocals', effect: :paid, uses_audio: true,
-  description: 'Добавляет AI-вокал к исходному аудио. Используй для явной просьбы подпеть, спеть поверх трека или добавить голос. Если пользователь дал готовый текст, передай lyrics дословно. Если дал тему, передай theme, и отдельный композитор напишет слова. Явно запрошенный язык передай в language. Для кавера используй cover_audio, для песни с нуля — compose_song.',
+  description: 'Добавляет вокал поверх записи по явной просьбе. Для кавера используй cover_audio, для новой песни без записи — compose_song.',
   parameters: {
-    'theme'         => { type: 'string', optional: true, description: 'Тема для композитора, если пользователь не дал готовых слов. ' + SUNO_LANGUAGE_RULE_RU },
-    'lyrics'        => { type: 'string', optional: true, description: 'Готовые слова пользователя дословно, включая пунктуацию, переносы строк и маркеры секций.' },
-    'language'      => { type: 'string', optional: true, description: 'Явно запрошенный язык вокала, например немецкий. Не угадывай язык.' },
-    'style'         => { type: 'string', description: 'Стиль вокала и общий характер на английском, через запятую. Без имён артистов — Suno их блокирует. Пример: "melancholic male vocals, indie rock, brooding, soft delivery"' },
-    'title'         => { type: 'string', description: 'Название будущего трека (для caption и filename).' },
-    'upload_url'    => { type: 'string', description: 'Опциональный URL аудио, если пользователь дал ссылку (а не прикрепил файл). Если оставить пустым — берётся URL прикреплённого файла.' },
+    'theme'         => { type: 'string', optional: true, description: 'Тема для композитора при отсутствии готовых слов. ' + SUNO_LANGUAGE_RULE_RU },
+    'lyrics'        => { type: 'string', optional: true, description: 'Слова пользователя дословно, сохрани переносы, пунктуацию и секции.' },
+    'language'      => { type: 'string', optional: true, description: 'Только явно заданный язык вокала.' },
+    'style'         => { type: 'string', description: 'Вокал и стиль через запятую по-английски, без имён артистов.' },
+    'title'         => { type: 'string', description: 'Название трека.' },
+    'upload_url'    => { type: 'string', description: 'Прямая ссылка пользователя, для вложения — пустая строка.' },
     'vocal_gender' => SUNO_VOCAL_GENDER_PARAM,
     'negative_tags' => { type: 'string', description: SUNO_NEGATIVE_TAGS_DESC },
-    'with_cover_art' => { type: 'boolean', description: 'true если пользователь хочет ещё и обложку. См. compose_song.' },
+    'with_cover_art' => { type: 'boolean', description: 'true только по просьбе добавить обложку.' },
     'model'         => SUNO_MODEL_PARAM,
     'max_mode' => SUNO_MAX_MODE_PARAM,
-    'retry_of_task_id' => { type: 'integer', optional: true, description: 'Только для ПОВТОРА неудавшейся задачи: номер task из служебного события add_vocals_failed ("task #N"). Берёт исходник и параметры той задачи (пустые аргументы заполнятся из неё).' },
+    'retry_of_task_id' => { type: 'integer', optional: true, description: 'Только повтор сбоя. Номер из add_vocals_failed, исходник и пустые параметры восстановятся.' },
   },
   handler: ->(args, ctx) {
     retry_src = nil

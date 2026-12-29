@@ -3,12 +3,13 @@
 case ENV['BOT_QUALITY_EVAL_FIXTURES']
 when 'agent'
   require_relative 'agent_test'
+  # The first require runs settings initializers. Load them before RunnerTest installs its fixtures.
+  require_relative '../lib/message_responder'
 
   class RunnerTest
     # Set PARALLEL_READ_MODEL_CONFIG to a local settings file to exercise the
     # configured provider. Tool definitions and choice remain unrestricted.
     def test_parallel_web_and_recall_answer_together
-      require_relative '../lib/message_responder'
       require 'tmpdir'
       live = ENV['PARALLEL_READ_MODEL_CONFIG']
       if live
@@ -114,7 +115,6 @@ when 'agent'
     end
 
     def test_parallel_page_reads_overlap_and_deliver_one_telegram_reply
-      require_relative '../lib/message_responder'
       load File.expand_path('../lib/agent/tools/fetch_page.rb', __dir__) unless Agent::ToolRegistry.find('fetch_page')
       Chat.create!(chat_id: 100, agent_engine: 'v2') if TEST_ENGINE != Agent::Runner
       first = 'https://example.org/east'

@@ -24,9 +24,9 @@ end
 
 Agent::ToolRegistry.register(
   name: 'cover_art', effect: :paid, resolve_target: CoverArtSource.method(:resolve),
-  description: 'Сгенерировать обложку (2 PNG-картинки) для песни, которую бот уже сгенерировал в этом чате. Используй когда пользователь просит обложку для прошлой/последней песни. Если пользователь ОТВЕЧАЕТ (replies) на конкретное аудио-сообщение бота — берётся именно та песня (через bg_task_external_id из messages.). Иначе — последняя успешная песня в текущей теме (любого типа: compose_song / add_vocals / cover_audio). Если хочешь конкретную — передай suno_task_id явно.',
+  description: 'Две PNG-обложки для готовой песни бота в этой теме. По умолчанию песня из ответа или последняя готовая.',
   parameters: {
-    'suno_task_id' => { type: 'string', optional: true, description: 'Опциональный Suno taskId (external_id из background_tasks) конкретной песни. Если пусто — будет резолв через reply_to (если есть) или последняя готовая песня в чате.' },
+    'suno_task_id' => { type: 'string', optional: true, description: 'Suno taskId конкретной песни.' },
   },
   handler: ->(args, ctx) {
     role = ctx[:user]&.role

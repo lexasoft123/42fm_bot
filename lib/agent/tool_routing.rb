@@ -6,17 +6,16 @@ module Agent
   # Resolve quoted outputs against the actual request, not generated prompts.
   module ToolRouting
     INVALID = 'Проверь исходное сообщение, зависимость от источников и выбранный вариант запроса.'.freeze
+    # Shared field guidance lives once in agent_prompt, alongside the action policy.
     COMMON = {
-      'prerequisite' => { type: 'string', enum: %w[none web read mixed],
-        description: 'Если результат зависит от сведений из интернета (web), чата или библиотеки (read), обоих (mixed). Для независимого действия пропусти.' },
-      'lookup_condition' => { type: 'string', description: 'Дословное условие из запроса, если действие зависит от результата проверки.' }
+      'prerequisite' => { type: 'string', enum: %w[none web read mixed] },
+      'lookup_condition' => { type: 'string' }
     }.freeze
     MEDIA = {
-      'source' => { type: 'integer', description: 'ID принятого задания в цепочке ответов. Для нового запроса и просто вложенного файла пропусти.' },
-      'deliverables' => { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 8,
-        description: 'Для нескольких вариантов перечисли уникальные непересекающиеся фразы из задания для каждого варианта. Список одинаков во всех вызовах.' },
-      'deliverable' => { type: 'string', description: 'Фраза из deliverables для этого вызова.' },
-      'also_reply' => { type: 'boolean', description: 'Пользователь просит также отдельный текстовый ответ.' }
+      'source' => { type: 'integer' },
+      'deliverables' => { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 8 },
+      'deliverable' => { type: 'string' },
+      'also_reply' => { type: 'boolean' }
     }.freeze
     SEARCH = {
       'public_query' => { type: 'string', description: 'При поиске вместе с памятью обязательно скопируй сюда одну непрерывную цитату из вопроса с публичным названием. Сохрани падеж и порядок слов, ничего не добавляй. Из «где проходит выставка Тихий сад по афише?» скопируй «выставка Тихий сад».' },
@@ -39,7 +38,7 @@ module Agent
       properties = fields_for(tool)
       return unless properties
 
-      { type: 'object', description: 'Укажи только применимые поля.', properties: properties, additionalProperties: false }
+      { type: 'object', properties: properties, additionalProperties: false }
     end
 
     def parse(ctx, text, fields, tool: nil, public_search: false)

@@ -76,8 +76,8 @@ class AgentV2Test < BotTest
 
   def enable_router
     common = YAML.load_file(File.expand_path('../config/settings.common.yml', __dir__)).fetch('chat_gpt')
-    Settings.chat_gpt.merge!('agent_prompt' => common.fetch('agent_prompt'),
-                              'settings' => common.fetch('settings').slice('agent_router'))
+    Settings.chat_gpt.merge!(common.slice('agent_prompt', 'agent_v2_history_chars'))
+    Settings.chat_gpt['settings'] = common.fetch('settings').slice('agent_router')
   end
 
   def test_public_question_uses_web_evidence_and_never_chat_memory
@@ -232,6 +232,60 @@ class AgentV2Test < BotTest
     end
     assert_equal 'search_unverified', @engine.last_turn_metrics[:status]
     assert_equal 'unverified', @engine.last_turn_metrics[:search_outcome]
+  end
+
+  def test_chat_recovers_omitted_history_only_from_the_current_topic
+    enable_router
+    Settings.chat_gpt['agent_v2_history_chars'] = 0
+    [[97, 7, 'Сиреневый маяк'], [98, 8, 'OTHER TOPIC'], [100, 7, 'Продолжи текст']].each do |id, topic, body|
+      Message.create!(chat_id: CHAT, message_id: id, message_thread_id: topic, user: @user, role: 'user', body: body)
+    end
+    scripted('{"routes":["chat"]}', openai(call('load_messages', { anchor_id: 100 })),
+             openai(text: 'Сиреневый маяк светил.')) do
+      assert_equal 'Сиреневый маяк светил.', command('Продолжи текст', topic: 7).execute.payload
+    end
+    first = @requests[1]
+    refute_includes first[:messages].to_json, 'Сиреневый маяк'
+    assert_includes @requests.last[:messages].last[:content], 'Сиреневый маяк'
+    refute_includes @requests.to_json, 'OTHER TOPIC'
+    tool = first[:tools].find { |t| AgentV2::Tools.tool_name(t) == 'load_messages' }
+    assert_equal ['anchor_id'], tool.dig(:function, :parameters, :required)
+    assert_empty BackgroundTask.all
+  end
+
+  def test_compact_chat_keeps_row_metadata_and_sender_without_unused_instructions
+    enable_router
+    row = { id: 12, role: 'user', who: { uid: 3, username: 'kate' }, msg: 'TEXT', thread: 7, fwd: true,
+            edited: true, reply_to: 10, quote: 'excerpt', reactions: [{ emoji: '👍' }], audio: true,
+            audio_meta: { title: 'TRACK', performer: 'Artist', duration: 35, mime: 'audio/mpeg' }, photo: true }
+    scripted('{"routes":["chat"]}', openai(text: 'Привет!')) do
+      run_engine('Привет', context: [row].to_json, forum_thread_id: 7)
+    end
+    content = @requests.last[:messages].first[:content]
+    assert_includes content, [row].to_json
+    ['Привет', 'kat', 'msg id=100', 'who.uid=7', Date.today.iso8601].each { |value| assert_includes content, value }
+    refute_match(/upload_url|опциональные поля|Планы и заметки|Сведения чата|photos_only/, content)
+    assert_operator content.length - [row].to_json.length, :<, 450
+    %w[web page].each { |domain| refute_includes AgentV2::Route.new(['chat', domain]).tools, 'load_messages' }
+  end
+
+  def test_music_receives_shared_routing_help_once_and_keeps_nonempty_notes
+    enable_router
+    Agent::Scratchpad.stub(:render, 'ACTIVE_RULE') do
+      scripted('{"routes":["music"]}', openai(text: 'Хорошо.')) do
+        run_engine('Как записать песню?', knowledge: 'STORED_FACT')
+      end
+    end
+    first = @requests.last
+    content = first[:messages].first[:content]
+    %w[ACTIVE_RULE STORED_FACT audio_meta.title].each { |value| assert_includes content, value }
+    assert_equal 1, first[:options][:system_prompt].scan('lookup_condition').size
+    tool = first[:tools].find { |t| AgentV2::Tools.tool_name(t) == 'compose_song' }
+    fields = tool.dig(:function, :parameters, :properties, 'routing', :properties)
+    assert_equal %w[also_reply deliverable deliverables lookup_condition prerequisite source], fields.keys.sort
+    assert_equal %w[none web read mixed], fields['prerequisite'][:enum]
+    assert_equal [2, 8], fields['deliverables'].values_at(:minItems, :maxItems)
+    refute fields.values.any? { |spec| spec.key?(:description) }
   end
 
   def test_context_projection_pins_the_reply_and_isolates_the_topic

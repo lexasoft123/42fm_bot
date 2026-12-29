@@ -131,7 +131,7 @@ module AgentTestHelpers
       telegram: { 'token' => '123456:ABCDEF' },
       chat_gpt: {
         'agent_prompt' => "<%- if image -%>[IMAGE]\n<%- end -%><%- if phrase -%>PHRASE: <%= phrase %>\n<%- end -%>FROM={USER} | {REQUEST} | {CONTEXT} | {KNOWLEDGE}",
-        'context_messages_size' => 10,
+        'context_messages_size' => 10, 'agent_v2_history_chars' => 3200,
         'providers' => { 'anthropic' => { 'api_key' => 'fake', 'api_type' => 'anthropic' } },
         'settings' => { 'agent' => { 'provider' => 'anthropic', 'model' => 'fake', 'max_tokens' => 100 } }
       }

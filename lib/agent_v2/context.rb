@@ -2,8 +2,6 @@ module AgentV2
   # Project the model's view only. Authorization, media resolution and evidence
   # checks keep the original scoped history. Never cut a quoted source in half.
   module Context
-    RECENT_CHARS = 3200
-
     private
 
     def prompt_for?(*domains)
@@ -36,7 +34,7 @@ module AgentV2
         id = row['reply_to']
       end
       omit_recent = @route && (@route.domains - %w[web page status]).empty?
-      remaining = omit_recent ? 0 : RECENT_CHARS
+      remaining = omit_recent ? 0 : Settings.chat_gpt.fetch('agent_v2_history_chars')
       rows.reverse_each.filter_map do |row|
         next row if pinned.include?(row['id'])
         size = row.to_json.length
