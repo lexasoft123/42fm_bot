@@ -5,7 +5,7 @@ module RateLimiter
   TASK_TYPES = {
     'image' => %w[image_generate],
     'video' => %w[video_generate],
-    'suno'  => %w[suno_generate suno_add_vocals suno_cover_audio suno_cover_art suno_separate_vocals]
+    'suno'  => %w[suno_generate suno_add_vocals suno_cover_audio suno_cover_art suno_separate_vocals suno_wav_convert]
   }.freeze
 
   RATE_LIMIT_REPLIES = {
@@ -61,28 +61,28 @@ module RateLimiter
     nil
   end
 
+  # Waiting media has not consumed quota. Its window starts on admission.
+  STARTED_AT = 'COALESCE(rate_limit_at, created_at)'.freeze
+
+  def self.recent(chat_id, service, limit)
+    BackgroundTask.where(task_type: TASK_TYPES.fetch(service), chat_id: chat_id, run_at: nil)
+                  .where("#{STARTED_AT} > ?", Time.now - limit.fetch('window_minutes') * 60)
+  end
+
   def self.exceeded?(chat_id, service, role: nil)
-    limit      = limit_for(chat_id, service, role: role)
-    task_types = TASK_TYPES[service]
-    window     = limit['window_minutes'] * 60
-    count      = BackgroundTask
-                   .where(task_type: task_types, chat_id: chat_id)
-                   .where('created_at > ?', Time.now - window)
-                   .count
-    count >= limit['max']
+    limit = limit_for(chat_id, service, role: role)
+    recent(chat_id, service, limit).count >= limit.fetch('max')
   end
 
   def self.minutes_until_free(chat_id, service, role: nil)
-    limit      = limit_for(chat_id, service, role: role)
-    task_types = TASK_TYPES[service]
-    window     = limit['window_minutes'] * 60
-    oldest     = BackgroundTask
-                   .where(task_type: task_types, chat_id: chat_id)
-                   .where('created_at > ?', Time.now - window)
-                   .order(:created_at)
-                   .first
-    return 0 unless oldest
-    [((oldest.created_at + window - Time.now) / 60).ceil, 1].max
+    limit = limit_for(chat_id, service, role: role)
+    # When a cap is lowered, more than one existing slot may have to expire.
+    slot = recent(chat_id, service, limit).order(Arel.sql("#{STARTED_AT} DESC"))
+      .offset([limit.fetch('max') - 1, 0].max).select(:rate_limit_at, :created_at).first
+    return 0 unless slot
+
+    expiry = (slot.rate_limit_at || slot.created_at) + limit.fetch('window_minutes') * 60
+    [((expiry - Time.now) / 60).ceil, 1].max
   end
 
   def self.reply(chat_id, service, role: nil)

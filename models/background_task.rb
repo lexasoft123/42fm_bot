@@ -28,13 +28,23 @@ class BackgroundTask < ActiveRecord::Base
     if context[:user_initiated] && origin.is_a?(Integer) && origin.positive?
       params = params.merge(origin_message_id: origin)
     end
-    attributes = { task_type: task_type, max_attempts: max_attempts, params: params.to_json }
+    keys = { song_request_key: song_request_key, image_reference_key: image_reference_key, video_request_key: video_request_key }.compact
+    attributes = { task_type: task_type, max_attempts: max_attempts }
+    if (queue = context[:media_queue])
+      return queue.enqueue(context, task_type, params) do |extra|
+        insert_agent_media!(context, params, attributes.merge(extra), keys)
+      end
+    end
+    insert_agent_media!(context, params, attributes, keys)
+  end
+
+  def self.insert_agent_media!(context, params, attributes, keys)
+    attributes[:params] = params.to_json
     if context[:telegram_job_status] && params[:origin_message_id]
       attributes[:telegram_job_status_id] = context[:telegram_job_status].call.id
-    elsif task_type == 'image_generate' && params[:origin_message_id]
+    elsif attributes[:task_type] == 'image_generate' && params[:origin_message_id]
       attributes[:telegram_status_message_id] = 0
     end
-    keys = { song_request_key: song_request_key, image_reference_key: image_reference_key, video_request_key: video_request_key }.compact
     if keys.any?
       return find_or_create_by!(chat_id: context[:chat_id], **keys) do |row|
         row.assign_attributes(attributes)

@@ -43,10 +43,6 @@ class AgentWakeupHandler < AgentEventHandler
       scope.update_all(status: 'cancelled', lifecycle_phase: 'cancelled')
       return [nil, false]
     end
-    if task.image_retry_key
-      job = BackgroundTask.agent_media_for_message(task.chat_id, params['origin_message_id']).find_by(image_retry_key: task.image_retry_key)
-      text = nil if job && text == ImageJobStatus.queue_confirmation(job.id) && ImageJobStatus.publish(job, api)
-    end
     if text.blank? || text.strip == '(skip)'
       task.mark_done!(replied: false)
       return [nil, false]

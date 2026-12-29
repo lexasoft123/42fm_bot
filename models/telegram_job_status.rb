@@ -108,7 +108,7 @@ class TelegramJobStatus < ActiveRecord::Base
     return :synced if closed?
     return :retry if retry_at && retry_at > Time.now
 
-    tasks = jobs.select(:id, :task_type, :status, :delivery_status, :lifecycle_phase, BackgroundTask::IMAGE_FAILURE_REASON).order(:id).to_a
+    tasks = jobs.select(:id, :task_type, :status, :delivery_status, :lifecycle_phase, :run_at, BackgroundTask::IMAGE_FAILURE_REASON).order(:id).to_a
     return :unavailable if tasks.empty?
 
     body = ([activity.presence || '📋 Задачи'] + tasks.map { |task| line(task) }).join("\n")
@@ -198,7 +198,12 @@ class TelegramJobStatus < ActiveRecord::Base
     when 'failed' then task.delivery_status == 'delivered' ? 'доставлено, но не удалось сохранить' : 'ошибка'
     when 'cancelled' then 'отменено'
     when 'done' then task.delivery_status == 'delivered' ? 'доставлено' : 'завершено'
-    else PHASES.fetch(task.lifecycle_phase, 'в работе')
+    else
+      if task.run_at
+        "ждёт снятия лимита до #{task.run_at.getlocal.strftime('%H:%M')}"
+      else
+        PHASES.fetch(task.lifecycle_phase, 'в работе')
+      end
     end
     "#{label} ##{task.id} · #{state}"
   end

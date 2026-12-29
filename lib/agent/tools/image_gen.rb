@@ -1,5 +1,4 @@
 require_relative 'task_status'
-require_relative '../../agent_v2/image_retry'
 
 module ImageGen
   module EnqueueSnapshot
@@ -104,16 +103,9 @@ Agent::ToolRegistry.register(
         user_text: "Какую модель выбрать: #{choices}?")
     end
 
-    sources = source_ids + (inline.any? ? [inline_id] : [])
-    retry_key = AgentV2::ImageRetry.key(ctx, sources)
     role = ctx[:user]&.role
-    if RateLimiter.exceeded?(ctx[:chat_id], 'image', role: role)
+    if !ctx[:media_queue] && RateLimiter.exceeded?(ctx[:chat_id], 'image', role: role)
       mins = RateLimiter.minutes_until_free(ctx[:chat_id], 'image', role: role)
-      if retry_key && ctx[:image_cooldown]
-        ctx[:image_cooldown].call(key: retry_key, delay: mins * 60, sources: sources.uniq.sort)
-        next Agent::ToolResult.action(status: :failed, action: 'generate_image',
-          user_text: "Лимит, заявка не создана. Повтор возможен через #{mins} мин.")
-      end
       if edit_requested || source_ids.any?
         next Agent::ToolResult.action(status: :failed, action: 'generate_image',
           user_text: "#{RateLimiter.reply(ctx[:chat_id], 'image', role: role)} Повтори запрос ответом на нужное фото через #{mins} мин.")
@@ -192,15 +184,9 @@ Agent::ToolRegistry.register(
     params[:input_images] = inline.map { |i| { data: i[:data], media_type: i[:media_type], source_message_id: inline_id.positive? ? inline_id : nil }.compact } if inline.any?
     params[:source_message_ids] = source_ids if source_ids.any?
 
-    task = AgentV2::ImageRetry.enqueue(ctx, retry_key) do
-      BackgroundTask.enqueue_agent_media!(ctx, task_type: 'image_generate', max_attempts: 60,
-                                         params: params, image_reference_key: key)
-    end
-    unless task
-      next Agent::ToolResult.action(status: :failed, action: 'generate_image',
-        user_text: 'Повтор отменён или изменился исходник. Новая задача не создана.')
-    end
-    if (key || retry_key) && !task.previously_new_record?
+    task = BackgroundTask.enqueue_agent_media!(ctx, task_type: 'image_generate', max_attempts: 60,
+                                               params: params, image_reference_key: key)
+    if key && !task.previously_new_record?
       next Agent::TaskStatus.action_result(status: 'ok', found: true, tasks: [Agent::TaskStatus.serialize(task)])
     end
     user_text = edit_intended ? 'Редактирование картинки поставлено в очередь' \

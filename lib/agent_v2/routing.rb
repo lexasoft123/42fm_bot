@@ -26,7 +26,6 @@ module AgentV2
       # Existing turn policies can require a capability even when the
       # classifier misses it. Sender, role and topic exclusions still win.
       domains = @route.domains.dup
-      domains << 'image' if @wakeup&.image_retry_key
       domains << 'status' if task_status_request_args
       domains << 'image' if photo_lookup_requested? || image_request_unanswered? || @history_photo_request
       domains << 'vision' if image_content_question? || visual_inspection_request?

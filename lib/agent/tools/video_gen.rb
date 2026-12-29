@@ -70,7 +70,7 @@ module VideoGen
         end
 
         role = ctx[:user].role
-        if RateLimiter.exceeded?(ctx[:chat_id], 'video', role: role)
+        if !ctx[:media_queue] && RateLimiter.exceeded?(ctx[:chat_id], 'video', role: role)
           next failure(rate_limit_reply(ctx[:chat_id], role: role))
         end
 

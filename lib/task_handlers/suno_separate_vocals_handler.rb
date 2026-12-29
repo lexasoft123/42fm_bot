@@ -1,6 +1,7 @@
 require_relative 'agent_event_emitter'
 require_relative 'suno_delivery'
 require_relative '../media_download'
+require_relative '../telegram_file'
 
 # Handles `suno_separate_vocals` tasks (agent tool `separate_vocals`):
 # submit `/api/v1/vocal-removal/generate`, poll
@@ -35,6 +36,9 @@ class SunoSeparateVocalsHandler
   def submit(task, api)
     p = task.params_hash
     audio_url = p['audio_url'].to_s
+    if task.rate_limit_at && p['upload_file_id']
+      audio_url = TelegramFile.public_url(api, p['upload_file_id'], chat_id: task.chat_id).to_s
+    end
     source_task_id = p['source_task_id'].to_s
     audio_id = p['audio_id'].to_s
 

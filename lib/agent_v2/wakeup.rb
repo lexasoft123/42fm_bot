@@ -1,5 +1,3 @@
-require_relative 'image_retry'
-
 module AgentV2
   # The model supplies a time and a note, never the identity, request or permissions.
   module Wakeup
@@ -24,12 +22,17 @@ module AgentV2
                             user_uid: options[:requester_uid], role: 'user', forwarded: [nil, false])
       scope = scope.where(message_thread_id: options[:forum_thread_id]) if options[:forum_chat] || options[:forum_thread_id]
       message = scope.first
-      return if options[:original_request_text].present? && message&.body != options[:original_request_text]
+      if options[:original_request_text].present? && message&.body != options[:original_request_text]
+        # A DM pending-audio follow-up carries the prior command on a captionless upload.
+        audio = options[:audio]&.symbolize_keys
+        return unless options[:private_chat] && message&.body == '[аудио]' &&
+          audio && audio[:source].to_s == 'message' && audio[:file_id].present? && audio[:file_id] == message.attachment_file_id
+      end
 
       message
     end
 
-    def schedule(options, input, retry_image)
+    def schedule(options, input)
       request = options.slice(*FIELDS)
       message = origin(request)
       return unless message && input['reason'].strip.present?
@@ -38,33 +41,25 @@ module AgentV2
       end
       chat_id = request.fetch(:chat_id)
       id = request.fetch(:message_id)
-      delay = [input.fetch('delay_seconds'), retry_image&.fetch(:delay).to_i].max
       params = { event_type: TYPE, request: request, reason: input['reason'].strip,
                  role: options[:user].role, original_row: message.id, edited_at: message.edited_at,
                  request_date: message.created_at.getlocal.to_date.iso8601,
-                 image_sources: retry_image&.fetch(:sources),
                  forum_thread_id: request[:forum_thread_id], origin_message_id: id }
-      ImageRetry.serialized(chat_id) do
-        key = retry_image&.fetch(:key)
-        if key
-          next if BackgroundTask.agent_media_for_message(chat_id, id).exists?
-          previous = ImageRetry.images(key).order(id: :desc).first
-          next if previous && (previous.updated_at >= message.created_at || ImageRetry.unresolved?(previous))
-          next if ImageRetry.timers(key).exists?(status: 'pending')
-        end
-        BackgroundTask.create!(task_type: TYPE, chat_id: chat_id, external_id: "wake:#{id}",
-          image_retry_key: key, run_at: Time.now + delay, max_attempts: 4, params: params.to_json)
-      end
+      BackgroundTask.create!(task_type: TYPE, chat_id: chat_id, external_id: "wake:#{id}",
+        run_at: Time.now + input.fetch('delay_seconds'), max_attempts: 4, params: params.to_json)
     rescue ActiveRecord::RecordNotUnique
       BackgroundTask.find_by(chat_id: chat_id, task_type: TYPE, external_id: "wake:#{id}", status: 'pending')
     end
 
     def authorized_request(task)
       p = task.params_hash
-      options = p.fetch('request').symbolize_keys.slice(*FIELDS)
-      return unless options[:chat_id] == task.chat_id && options[:message_id] == p['origin_message_id']
+      authorize(task.chat_id, p.fetch('request').symbolize_keys.slice(*FIELDS), p)
+    end
+
+    def authorize(chat_id, options, p)
+      return unless options[:chat_id] == chat_id && options[:message_id] == p['origin_message_id']
       user = User.find_by(uid: options[:requester_uid])
-      chat = Chat.find_by(chat_id: task.chat_id, agent_engine: 'v2')
+      chat = Chat.find_by(chat_id: chat_id, agent_engine: 'v2')
       return unless user && chat && (chat.authorized || (options[:private_chat] && user.super_admin?))
       message = origin(options)
       return unless message && message.id == p['original_row'] && message.edited_at.as_json == p['edited_at']

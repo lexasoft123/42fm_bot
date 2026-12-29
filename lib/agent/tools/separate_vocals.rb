@@ -70,8 +70,11 @@ module SeparateVocalsTool
   # A message the agent points at explicitly (`source_message_id`, e.g. from
   # a deferred intent): a user upload row → its file; a bot song row → the
   # Suno clip. No age bound — the reference is explicit.
-  def source_from_message_id(chat_id, message_id, clip_arg)
-    row = Message.where(chat_id: chat_id, message_id: message_id).order(id: :desc).first
+  def source_from_message_id(ctx, message_id, clip_arg)
+    chat_id = ctx[:chat_id]
+    rows = Message.where(chat_id: chat_id, message_id: message_id)
+    rows = rows.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_chat] || ctx[:forum_thread_id]
+    row = rows.order(id: :desc).first
     return nil unless row
     return song_from_bot_row(chat_id, row, clip_arg) if row.role == 'bot'
     return nil unless row.attachment_file_id
@@ -113,7 +116,7 @@ module SeparateVocalsTool
     return suno_source(explicit, clip_arg, done_song(chat_id, explicit)) unless explicit.empty?
 
     src_msg = args['source_message_id'].to_s[/\A\d+\z/]
-    return source_from_message_id(chat_id, src_msg.to_i, clip_arg) if src_msg
+    return source_from_message_id(ctx, src_msg.to_i, clip_arg) if src_msg
 
     audio_src = ctx[:audio_source] || (ctx[:audio] && :message)
     if ctx[:reply_to_message_id] && audio_src != :message
@@ -206,7 +209,7 @@ Agent::ToolRegistry.register(
       )
     end
 
-    if RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
+    if !ctx[:media_queue] && RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
       mins = RateLimiter.minutes_until_free(ctx[:chat_id], 'suno', role: role)
       next Agent::ToolResult.deferred(
         user_text:    RateLimiter.reply(ctx[:chat_id], 'suno', role: role),
@@ -229,6 +232,7 @@ Agent::ToolRegistry.register(
     when :telegram
       url = TelegramFile.public_url(ctx[:api], source[:file_id], chat_id: ctx[:chat_id]).to_s
       next 'Не получилось забрать этот файл из Telegram (бот может скачивать файлы только до 20 МБ). Пришли файл поменьше или прямую ссылку.' if url.empty?
+      params[:upload_file_id] = source[:file_id]
       params[:audio_url] = url
     end
 

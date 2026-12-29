@@ -9,7 +9,7 @@ require_relative 'agent_v2/discovery'
 require_relative 'agent_v2/memory'
 require_relative 'agent_v2/skills'
 require_relative 'agent_v2/telegram'
-require_relative 'agent_v2/wakeup'
+require_relative 'agent_v2/media_queue'
 
 module AgentV2
   class Engine < Agent::Turn
@@ -22,16 +22,14 @@ module AgentV2
       super(**options, report_errors: false)
       @wakeup = wakeup
       if wakeup
-        allowed = wakeup.image_retry_key ? ['generate_image'] : []
         @excluded_tools |= Agent::ToolRegistry.tools.filter_map do |tool|
-          tool.name unless %i[read external_read].include?(tool.effect) || allowed.include?(tool.name)
+          tool.name unless %i[read external_read].include?(tool.effect)
         end
-        @tool_ctx[:wakeup] = wakeup
         @tool_ctx[:request_date] = wakeup.params_hash['request_date']
       elsif @user_initiated && @message_id.to_i.positive? && @requester_uid.to_i.positive? &&
-            @requester_uid == @user.uid && !@excluded_tools.include?(Wakeup::NAME)
-        @wakeup_options = options
-        @tool_ctx[:image_cooldown] = ->(retry_info) { @retry_image = retry_info }
+            @requester_uid == @user.uid
+        @request_options = options
+        @wakeup_options = options unless @excluded_tools.include?(Wakeup::NAME)
       end
       @conversation = Conversation.new(@api_type)
       @memory = Memory.new(@chat_id, @fact_lookup_refs)
@@ -102,12 +100,34 @@ module AgentV2
       @attempted_tools[Wakeup::NAME] += 1
       return unavailable if @catalog.reject_reason(Wakeup::NAME, input)
       interrupt_for_correction!
-      task = Wakeup.schedule(@wakeup_options, input, @retry_image)
+      task = Wakeup.schedule(@wakeup_options, input)
       return 'Не удалось поставить таймер.' unless task&.run_at
 
       @turn_tool_calls += 1
       record_tool_dispatch(Wakeup::NAME, input)
       "Таймер установлен. Вернусь к запросу через #{[(task.run_at - Time.now).ceil, 1].max} сек."
+    end
+
+    def invoke_handler(call)
+      return super unless @request_options && call.tool.effect == :paid
+
+      queue = MediaQueue.new(@request_options, call.scope)
+      call.context = call.context.merge(media_queue: queue)
+      result = super
+      task = queue.task
+      return result unless task
+      if task.run_at && task.status == 'pending'
+        receipt = MediaQueue.receipt(task)
+        @delay_receipt = receipt if call.scope.one? && !call.route.also_reply
+        return Agent::ToolResult.action(status: :queued, action: call.name, task_id: task.id,
+          task_type: task.task_type, phase: :queued, delivery: :pending, user_text: receipt, display_text: receipt)
+      end
+      return Agent::TaskStatus.action_result(status: 'ok', found: true, tasks: [Agent::TaskStatus.serialize(task)]) unless task.previously_new_record?
+
+      result
+    rescue MediaQueue::Rejected
+      Agent::ToolResult.action(status: :failed, action: call.name,
+        user_text: 'Лимит исчерпан. Не удалось подтвердить отложенный запуск.')
     end
 
     def image_refused?(raw)
@@ -165,6 +185,7 @@ module AgentV2
     end
 
     def dispatch_batch(reply, raw, messages, index)
+      @delay_receipt = nil
       calls = reply.calls
       raise Conversation::Invalid if calls.length > @remaining
       @remaining -= calls.length
@@ -186,10 +207,7 @@ module AgentV2
         return receipt if receipt
       end
       @conversation.group_results(messages, start)
-      if @retry_image && !@retry_suggested
-        @retry_suggested = true
-        append_user_nudge(messages, "Лимит до отправки. Для одного повтора выбери schedule_wakeup через load_tools, затем вызови отдельно с delay_seconds=#{@retry_image[:delay]}.")
-      end
+      return @delay_receipt if @delay_receipt && calls.one? && request_clauses.one? && !compound_image_reply?
       unless @tools_enabled
         append_user_nudge(messages, 'Инструменты недоступны в этом служебном ходе. Ответь только текстом или (skip).')
       end

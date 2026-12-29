@@ -97,6 +97,19 @@ class SunoSeparateVocalsHandlerTest < BotTest
   # handler's in-memory mutation even if the write never happened.
   def fresh(task) = BackgroundTask.find(task.id)
 
+  def test_delayed_separation_refreshes_the_original_telegram_file
+    task = make_task(audio_url: 'expired', upload_file_id: 'chosen')
+    task.update!(rate_limit_at: Time.now)
+    captured = nil
+    refresh = ->(_api, id, chat_id:) { assert_equal ['chosen', CHAT], [id, chat_id]; 'fresh' }
+    TelegramFile.stub(:public_url, refresh) do
+      with_client(separate_vocals: ->(**kw) { captured = kw; 'sep-1' }) do
+        assert_equal :pending, @handler.call(task, @api)
+      end
+    end
+    assert_equal 'fresh', captured[:audio_url]
+  end
+
   def test_submit_with_suno_source_resolves_audio_id_for_clip
     task = make_task(source_task_id: 'song-1', clip_index: 2)
     captured = nil

@@ -67,7 +67,7 @@ Agent::ToolRegistry.register(
       )
     end
 
-    if RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
+    if !ctx[:media_queue] && RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
       mins = RateLimiter.minutes_until_free(ctx[:chat_id], 'suno', role: role)
       next Agent::ToolResult.deferred(
         user_text:    RateLimiter.reply(ctx[:chat_id], 'suno', role: role),

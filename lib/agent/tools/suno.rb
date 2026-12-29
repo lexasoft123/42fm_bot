@@ -268,7 +268,7 @@ Agent::ToolRegistry.register(
       next SunoSongBrief.existing_receipt(previous)
     end
     role = ctx[:user]&.role
-    if RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
+    if !ctx[:media_queue] && RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
       reply = RateLimiter.reply(ctx[:chat_id], 'suno', role: role)
       next Agent::ToolResult.action(status: :failed, action: 'compose_song',
         user_text: "#{reply} Повтори полный запрос на песню, когда освободится лимит.")

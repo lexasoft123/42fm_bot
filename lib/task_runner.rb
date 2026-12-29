@@ -4,6 +4,7 @@ require 'openssl'
 require 'socket'
 require 'set'
 require_relative 'agent/error_reporter'
+require_relative 'agent_v2/media_queue'
 require_relative 'image_job_status'
 require_relative 'task_handlers/task_delivery_errors'
 
@@ -146,6 +147,9 @@ class TaskRunner
     task = BackgroundTask.find_by(id: dispatch_id)
     return unless task && task.status == 'pending'
     return if task.run_at && task.run_at > Time.now
+    if task.run_at && BackgroundTask::AGENT_MEDIA_TYPES.include?(task.task_type)
+      return unless AgentV2::MediaQueue.admit(task)
+    end
 
     if task.task_type == 'image_generate' && task.telegram_status_message_id == 0
       ImageJobStatus.publish(task, @api)
@@ -213,6 +217,11 @@ class TaskRunner
 
     unless task
       LOGGER.error "#{self.class.name} task #{dispatch_id}: failed before task row could be loaded: #{e.class}: #{Agent::ErrorReporter.sanitize(e.message)}"
+      return
+    end
+
+    if task.run_at && BackgroundTask::AGENT_MEDIA_TYPES.include?(task.task_type)
+      LOGGER.error "[chat=#{task.chat_id}] quota check failed for ##{task.id}: #{e.class}"
       return
     end
 

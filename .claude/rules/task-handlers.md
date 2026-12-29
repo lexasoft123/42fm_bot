@@ -30,3 +30,4 @@ Reference: `docs/architecture.md` § Background Task Queue.
 - **`params_hash`/`result_hash` are memoized and `reload` doesn't clear them** — in tests, assert persisted params via `BackgroundTask.find(id)`, not `task.reload.params_hash` (the latter reads the handler's in-memory mutation and passes even if the write was lost).
 
 - Migration 037 schedules `agent_wakeup` tasks via `run_at`. Filter before worker dispatch and direct processing. Clearing the due time is the durable one-shot claim. Recovery may finish a cached reply but must never replay the agent. Preserve the accepted Telegram receipt across retries and recheck access before any new send.
+- Migration 038 also uses `run_at` for queued media. MediaQueue checks the original grant and quota before claiming processing on that row. Keep quota waiting out of handler attempt budgets. Never use this path to replay a submission.

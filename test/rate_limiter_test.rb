@@ -134,6 +134,15 @@ class RateLimiterTest < BotTest
     assert mins.between?(58, 60), "expected ~60 min, got #{mins}"
   end
 
+  def test_lowered_cap_waits_for_the_slot_that_actually_frees_quota
+    Settings.auth['rate_limits']['suno']['max'] = 2
+    [19, 10, 5].each do |minutes|
+      BackgroundTask.create!(task_type: 'suno_wav_convert', chat_id: CHAT, created_at: minutes.minutes.ago)
+    end
+    assert RateLimiter.exceeded?(CHAT, 'suno')
+    assert_equal 10, RateLimiter.minutes_until_free(CHAT, 'suno')
+  end
+
   def test_reply_uses_role
     # Just ensure reply doesn't blow up with role: kwarg
     Settings.auth['rate_limits']['admin'] = {
