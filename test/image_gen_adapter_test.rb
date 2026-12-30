@@ -2106,6 +2106,15 @@ class HandlerAdapterIntegrationTest < BotTest
 
   # A task carrying a catalog model key threads the entry's provider-specific
   # t2i id into adapter.submit(model:) and snapshots the key into params.
+  def test_harness_prompt_is_rendered_unchanged_without_legacy_edit_inference
+    text = 'Замени текст на фото. Это надпись на плакате.'
+    task = fresh_task(model: 'wan-2.7', request: text)
+    task.update!(params: task.params_hash.merge('prompt' => text, 'harness' => true, 'model_explicit' => true, 'edit_intended' => false).to_json)
+    assert_equal :pending, ImageGenTaskHandler.new.call(BackgroundTask.find(task.id), @bot)
+    assert_equal [text, 'alibaba/wan-2.7-pro/text-to-image', nil], @fake_adapter.submit_calls.first.values_at(:prompt, :model, :input_images)
+    assert_empty FakeGptMaster.captured
+  end
+
   def test_model_key_threads_catalog_t2i_into_submit
     task = fresh_task(model: 'wan-2.7')
     ImageGenTaskHandler.new.call(task, @bot)

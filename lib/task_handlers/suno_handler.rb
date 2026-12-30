@@ -4,6 +4,7 @@ require_relative '../agent/read_dependencies'
 require_relative '../hindsight_memory'
 require_relative 'agent_event_emitter'
 require_relative 'suno_delivery'
+require_relative 'suno_submission'
 require_relative 'task_delivery_errors'
 require_relative '../media_download'
 require_relative '../suno_client'
@@ -15,9 +16,9 @@ class SunoTaskHandler
   include AgentEventEmitter
   include MediaDownload
   include SunoDelivery
+  include SunoSubmission
 
   MAX_PROMPT_FAILURES = 3
-  MAX_SUBMIT_FAILURES = 3
   MAX_STYLE_LENGTH = SunoArrangement::MAX_STYLE_LENGTH
   MAX_LYRICS_LENGTH = 5_000
   MIN_SONG_LINES = 12
@@ -41,9 +42,15 @@ class SunoTaskHandler
   UPLOAD_TASK_TYPES = %w[suno_cover_audio suno_add_vocals].freeze
 
   def call(task, api)
+    return unknown_suno_submit(task) if unresolved_suno_submission?(task)
     # Resume in-flight covers with native delivery. Already accepted local
     # mixes keep their original provenance for WAV and stem lookups.
     params = task.params_hash
+    if params['harness'] && !task.external_id && !suno_delivery_result(task) && !suno_delivery_receipt(task) &&
+       !SunoClient.match_model(params['model'])
+      mark_failed_and_notify(task, api, 'submit_rejected', error_detail: 'Модель Suno больше недоступна.')
+      return :failed
+    end
     if params['midi_mix'] && !suno_delivery_receipt(task)
       params['score_cover'] = params.delete('midi_mix')
       task.update!(params: params.to_json)
@@ -52,8 +59,6 @@ class SunoTaskHandler
       persist_audio_receipt(task, api)
     elsif suno_delivery_result(task)
       deliver_cached_audio(task, api)
-    elsif task.external_id.nil? && task.params_hash['submit_in_flight']
-      unknown_song_submit(task, api)
     elsif task.external_id.nil?
       compose_and_submit(task, api)
     else
@@ -83,9 +88,10 @@ class SunoTaskHandler
     end
 
     styles = ['lead sung vocals', ("#{p['language']} vocals" if p['language'].present?), p['style'].presence]
-    begin
-      suno_task_id = SunoClient.new.add_vocals(
-        upload_url:    fresh_upload_url(task, api, p),
+    url = fresh_upload_url(task, api, p)
+    submit_suno_once(task, api) do
+      SunoClient.new.add_vocals(
+        upload_url:    url,
         lyrics:        p['lyrics'],
         title:         p['title'],
         style:         styles.compact.join(', ').slice(0, MAX_STYLE_LENGTH),
@@ -94,12 +100,7 @@ class SunoTaskHandler
         model:         p['model'],
         max_mode:      p['max_mode'] == true
       )
-    rescue => e
-      return bail_or_retry(task, api, p, 'submit_failures', MAX_SUBMIT_FAILURES, "submit add_vocals: #{e.message}", raise_on_retry: e)
     end
-    LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submitted add_vocals"
-    ActiveRecord::Base.connection_pool.with_connection { task.update!(external_id: suno_task_id) }
-    :pending
   end
 
   def prepare_vocal_lyrics(task, params)
@@ -124,7 +125,7 @@ class SunoTaskHandler
       response = song_composer_response(prompt, chat_id: task.chat_id, user_uid: params['user_uid'], purpose: 'suno_vocals')
       lyrics = response.to_s.strip[/\A<lyrics>(.+)<\/lyrics>\z/m, 1]&.strip
       raise 'Vocal composer returned no lyrics' if lyrics.blank? || lyrics == theme.strip
-      lyrics = SunoStress.correct(lyrics)
+      lyrics = SunoStress.correct(lyrics) unless params['harness']
     end
     raise 'Vocal lyrics exceed Suno length limit' if lyrics.length > MAX_LYRICS_LENGTH
     return if params['lyrics'] == lyrics
@@ -144,7 +145,7 @@ class SunoTaskHandler
     custom_mode, prompt = resolve_cover_prompt(p)
     url = fresh_upload_url(task, api, p)
     client = SunoClient.new
-    submit_song_once(task, api, p) do
+    submit_suno_once(task, api) do
       client.cover_audio(
         upload_url:    url,
         style:         p['style'].to_s,
@@ -263,31 +264,9 @@ class SunoTaskHandler
 
     return fail_changed_memory(task, api) if changed_memory?(task, p)
 
-    submit_song_once(task, api, p) do
+    submit_suno_once(task, api) do
       cover ? client.cover_audio(**submission) : client.submit(**submission)
     end
-  end
-
-  def submit_song_once(task, api, p)
-    # Persist before the POST. A missing response cannot prove Suno did not bill for this job.
-    p['submit_in_flight'] = true
-    ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
-    begin
-      suno_task_id = yield
-    rescue => e
-      return unknown_song_submit(task, api, error_detail: e.class.name) unless known_song_submit_failure?(e)
-
-      p.delete('submit_in_flight')
-      task.params = p.to_json
-      return bail_or_retry(task, api, p, 'submit_failures', MAX_SUBMIT_FAILURES, "submit: #{e.message}", raise_on_retry: e)
-    end
-    return unknown_song_submit(task, api) unless suno_task_id.is_a?(String) && suno_task_id.present?
-
-    LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submitted song generation"
-
-    p.delete('submit_in_flight')
-    ActiveRecord::Base.connection_pool.with_connection { task.update!(external_id: suno_task_id, params: p.to_json) }
-    :pending
   end
 
   def song_submission(params)
@@ -295,19 +274,6 @@ class SunoTaskHandler
       negative_tags: params['negative_tags'].to_s, instrumental: params['instrumental'] == true,
       model: params['submit_model'], max_mode: params['max_mode'] == true,
       controls: params.fetch('controls', {}) }
-  end
-
-  def known_song_submit_failure?(error)
-    return true if error.is_a?(SunoClient::UnsupportedOptions)
-    return true if TaskDeliveryErrors.pre_send_connection_error?(error)
-
-    code = error.message[/\ASuno \/api\/v1\/generate(?:\/upload-cover)? failed: (?:code=)?(4\d{2})(?=\s|\z)/, 1].to_i
-    SunoClient::PERMANENT_SUBMIT_CODES.include?(code) || [405, 430, 455].include?(code)
-  end
-
-  def unknown_song_submit(task, api, error_detail: nil)
-    mark_failed_and_notify(task, api, 'submit_outcome_unknown', error_detail: error_detail) unless task.status == 'failed'
-    :failed
   end
 
   def changed_memory?(task, params)
@@ -327,13 +293,18 @@ class SunoTaskHandler
     # A labeled style is complete. A composer call may still be needed for
     # lyrics or a creative title, but its suggested tags must not rewrite it.
     literal = p['music_requirements'].presence if p['explicit_style']
-    tags = p['tags'].presence if usable_style?(p['tags'])
+    tags = p['tags'].presence if p['harness'] || usable_style?(p['tags'])
     if !instrumental && !lyrics
       lyrics, tags, title = compose_lyrics_and_tags(p, task, genre: genre, artist: artist, title: title)
     elsif title.blank? || (!literal && !tags)
       tags, title = resolve_tags(genre, artist, title, brief: p, chat_id: task.chat_id, user_uid: p['user_uid'])
     end
-    tags = literal || constrain_style(tags, p, instrumental: instrumental)
+    if p['harness']
+      tags = literal || tags
+      raise 'Invalid Suno style' unless tags.is_a?(String) && tags.present? && tags.length <= MAX_STYLE_LENGTH
+    else
+      tags = literal || constrain_style(tags, p, instrumental: instrumental)
+    end
     raise 'Song lyrics exceed Suno length limit' if lyrics.to_s.length > MAX_LYRICS_LENGTH
     if !instrumental && p['chorus'].present? && choruses(lyrics).none? { |body| body.include?(p['chorus']) }
       raise 'Song lyrics omitted requested chorus'
@@ -417,7 +388,6 @@ class SunoTaskHandler
     raise raise_on_retry
   end
 
-  MAX_GENERATION_RETRIES = 3
 
   def poll_and_deliver(task, api)
     result = SunoClient.new.poll_once(task.external_id)
@@ -425,13 +395,9 @@ class SunoTaskHandler
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: poll attempt #{task.attempts + 1}/#{task.max_attempts} → #{result.is_a?(Array) ? "#{result.size} clips" : safe_suno_detail(result.inspect)}"
 
     case result
-    when :pending
+    when :pending, :retry
+      # Empty success can be transient. Keep polling the same paid job.
       :pending
-    when :retry
-      # Keep polling the accepted revision within its existing budget. A new job can bill twice.
-      return :pending if task.params_hash['revision_of_task_id']
-      return handle_generation_failure(task, api, 'empty result') if task.params_hash['score_cover'] || task.params_hash['cover_source']
-      resubmit_or_fail(task, api)
     when :failed
       mark_failed_and_notify(task, api, 'suno_failed')
       :failed
@@ -452,40 +418,10 @@ class SunoTaskHandler
     end
   end
 
-  # Suno reported CREATE_TASK_FAILED / GENERATE_AUDIO_FAILED. A song composed
-  # from scratch usually goes through on a fresh job, so resubmit. An uploaded
-  # source does not: prod 2026-07-20..09-13, 22 of 38 cover/add-vocals tasks
-  # failed, and resubmits of the same file failed in a row (one file: 12
-  # submits across 3 tasks) — while the same recording went through weeks
-  # later. Blind resubmits only burned the user's minutes and ended in the
-  # agent silently composing a NEW song instead of the cover. Fail now with
-  # the reason; the cover_failed / add_vocals_failed event tells the agent to
-  # offer a later retry (retry_of_task_id) instead.
+  # A provider failure after acceptance never authorizes a second POST.
   def handle_generation_failure(task, api, detail)
-    if UPLOAD_TASK_TYPES.include?(task.task_type) || task.params_hash['midi'] || task.params_hash['cover_source']
-      mark_failed_and_notify(task, api, 'suno_source_rejected', error_detail: detail)
-      return :failed
-    end
-    resubmit_or_fail(task, api, detail)
-  end
-
-  # Clears external_id so the next handler call re-submits (with cached
-  # lyrics/tags), capped at MAX_GENERATION_RETRIES. Each fresh job also gets a
-  # fresh poll budget: all jobs used to share the task's single max_attempts
-  # budget, so a late resubmit timed out mid-generation (prod task 3715).
-  def resubmit_or_fail(task, api, detail = nil)
-    p = task.params_hash
-    retries = (p['generation_retries'] || 0) + 1
-    p['generation_retries'] = retries
-    safe_detail = safe_suno_detail(detail)
-    LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: Suno transient failure (retry #{retries}/#{MAX_GENERATION_RETRIES})#{detail ? " — #{safe_detail}" : ''}"
-    if retries <= MAX_GENERATION_RETRIES
-      ActiveRecord::Base.connection_pool.with_connection do
-        task.mark_retrying!(external_id: nil, attempts: 0, params: p.to_json)
-      end
-      return :pending
-    end
-    mark_failed_and_notify(task, api, 'suno_failed_after_retries', error_detail: safe_detail)
+    upload = UPLOAD_TASK_TYPES.include?(task.task_type) || task.params_hash['midi'] || task.params_hash['cover_source']
+    mark_failed_and_notify(task, api, upload ? 'suno_source_rejected' : 'suno_failed', error_detail: detail)
     :failed
   end
 
@@ -545,8 +481,6 @@ class SunoTaskHandler
     'suno_add_vocals'  => 'Не удалось добавить вокал',
   }.freeze
   QUEUED_FAILURE_NOTICES = {
-
-    'submit_outcome_unknown' => 'Suno не подтвердил запуск песни. Повторный запуск может списать кредиты.',
     'memory_sources_changed' => 'Факты из памяти чата изменились. Песня не запущена. Повтори запрос, чтобы поискать сведения заново.',
   }.freeze
 
@@ -586,23 +520,6 @@ class SunoTaskHandler
     return if composer_refused
 
     emit_agent_event(task, failure_event_type(task, reason), summary: failure_summary(task, reason, error_detail))
-  end
-
-  def queue_terminal_suno_notice(task, reason, text)
-    ActiveRecord::Base.connection_pool.with_connection do
-      BackgroundTask.transaction do
-        # Claim the terminal transition before creating its one notification.
-        scope = BackgroundTask.where(id: task.id, status: 'pending')
-        next unless scope.update_all('updated_at = updated_at').positive?
-
-        task.mark_failed!(reason)
-        BackgroundTask.create!(task_type: 'failure_notice', chat_id: task.chat_id,
-          parent_task_id: task.id, max_attempts: 5,
-          params: { text: text, parent_task_id: task.id, parent_task_type: task.task_type,
-                    forum_thread_id: task.params_hash['forum_thread_id'] }.compact.to_json)
-      end
-    end
-    TaskRunner.wake
   end
 
   def failure_event_type(task, reason)
@@ -645,7 +562,7 @@ class SunoTaskHandler
 
   # Request just the fields this job needs. In particular, supplying verbatim
   # lyrics never opens a slot for the composer to return a second lyric draft.
-  def compose_with_title(prompt, chat_id:, user_uid:, purpose:)
+  def compose_with_title(prompt, chat_id:, user_uid:, purpose:, harness: false)
     write_lyrics = purpose == 'suno_compose'
     fields = {}
     fields['lyrics'] = { type: 'string' } if write_lyrics
@@ -663,7 +580,8 @@ class SunoTaskHandler
     end
 
     name = data['title']
-    unless name.length <= 80 && name.match?(/[[:alnum:]]/) && !name.match?(/[<>[:cntrl:]]/) && usable_style?(data['tags'])
+    valid_tags = harness ? !data['tags'].match?(/[<>[:cntrl:]]/) : usable_style?(data['tags'])
+    unless name.length <= 80 && name.match?(/[[:alnum:]]/) && !name.match?(/[<>[:cntrl:]]/) && valid_tags
       raise 'Song composer returned unusable title or tags'
     end
     [data['lyrics']&.strip, data['tags'].strip, name.strip]
@@ -672,7 +590,7 @@ class SunoTaskHandler
   end
 
   def resolve_tags(genre, artist, title, brief:, chat_id:, user_uid:)
-    known = SunoClient.resolve_genre(genre)
+    known = SunoClient.resolve_genre(genre) unless brief['harness']
     prompt = (TAGS_PROMPT % {
       genre: genre.empty? ? 'рок' : genre,
       artist: artist.empty? ? 'не указан' : artist,
@@ -682,12 +600,13 @@ class SunoTaskHandler
       prompt += "\nЭто инструментальная пьеса. Опиши аранжировку и инструменты. Не указывай вокал или тексты.\n"
     end
     if title.empty?
-      _, tags, name = compose_with_title(prompt, chat_id: chat_id, user_uid: user_uid, purpose: 'suno_tags')
+      _, tags, name = compose_with_title(prompt, chat_id: chat_id, user_uid: user_uid, purpose: 'suno_tags', harness: brief['harness'])
       return [tags, name]
     end
     prompt += "\nВерни ТОЛЬКО теги через запятую, без пояснений."
     response = song_composer_response(prompt, chat_id: chat_id, user_uid: user_uid, purpose: 'suno_tags')
     tags = response.to_s.strip.gsub(/^["']|["']$/, '')
+    return [tags, title] if brief['harness']
     unless usable_style?(tags)
       raise 'Song composer returned unusable style with an explicit brief' if brief['request'].present? && brief['music_requirements'].blank?
       tags = known || genre.presence || 'rock'
@@ -866,14 +785,14 @@ class SunoTaskHandler
   end
 
   def validate_revision!(brief, original, lyrics, words)
-    if brief['short_form'] != true && choruses(lyrics).size < choruses(brief['prior_lyrics']).size
+    if !brief['harness'] && brief['short_form'] != true && choruses(lyrics).size < choruses(brief['prior_lyrics']).size
       raise 'Song revision dropped a chorus'
     end
     if brief['performance_only']
       tokens = ->(s) { SunoGuide.sung_text(s).downcase.tr('ё', 'е').delete("\u0301").scan(/[[:alnum:]]+/) }
       raise 'Performance revision changed the words' unless tokens.call(lyrics) == tokens.call(brief['prior_lyrics'])
     end
-    return if brief['revision_language_change'] == true
+    return if brief['harness'] || brief['revision_language_change'] == true
 
     # shortcut: detect Cyrillic/Latin switches until other script pairs need support.
     cyrillic = original.match?(/\p{Cyrillic}/)
@@ -890,7 +809,7 @@ class SunoTaskHandler
     topic   = p['topic'].to_s
     subject = topic.empty? ? genre : topic
     context = p.fetch('prompt_context') { get_chat_context(task.chat_id, thread_id: p['forum_thread_id']) }
-    skip_lookup = p['forum_thread_id'] || p['verified_sources'].present? || HindsightMemory.fact_search?(task.chat_id)
+    skip_lookup = p['harness'] || p['forum_thread_id'] || p['verified_sources'].present? || HindsightMemory.fact_search?(task.chat_id)
     knowledge = skip_lookup ? '' : get_relevant_knowledge(subject, task.chat_id)
     artist_line = artist.empty? ? '' : "Стиль исполнения: как #{artist}. Подражай манере, лексике и темам этого исполнителя."
 
@@ -903,8 +822,10 @@ class SunoTaskHandler
 
     original = vocal_lines(p['prior_lyrics']) if p['prior_lyrics'].present?
     minimum = original ? [original.size, 1].max : MIN_SONG_LINES
-    minimum = 1 if p['short_form'] == true
-    length_instruction = if p['short_form'] == true
+    minimum = 1 if p['short_form'] == true || p['harness']
+    length_instruction = if p['harness']
+      'Соблюдай запрошенные форму и длину. При правке сохрани все части песни, кроме явно удалённых по просьбе пользователя.'
+    elsif p['short_form'] == true
       'Соблюдай заданную краткую форму или редкий вокал. Обычная длина песни здесь не требуется.'
     elsif original
       "Верни песню целиком. Сохрани все секции и повторы припева. Минимум #{minimum} вокальных строк без ремарок."
@@ -943,7 +864,7 @@ class SunoTaskHandler
 
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: composing lyrics+tags for '#{subject}' (#{genre}#{artist.empty? ? '' : ", artist: #{artist}"})"
     if title.empty?
-      lyrics, tags, title = compose_with_title(prompt, chat_id: task.chat_id, user_uid: p['user_uid'], purpose: 'suno_compose')
+      lyrics, tags, title = compose_with_title(prompt, chat_id: task.chat_id, user_uid: p['user_uid'], purpose: 'suno_compose', harness: p['harness'])
     else
       prompt += <<~FORMAT
         Верни только два XML-блока:
@@ -961,7 +882,7 @@ class SunoTaskHandler
     raise 'Song composer nested a title in lyrics' if lyrics.match?(%r{</?title\b}i)
     raise "GPT compose produced empty lyrics" if lyrics.empty?
     raise "GPT compose produced empty tags"   if tags.empty?
-    lyrics = SunoStress.correct(lyrics, chorus: p['chorus'])
+    lyrics = SunoStress.correct(lyrics, chorus: p['chorus']) unless p['harness']
     lines = vocal_lines(lyrics)
     if lines.size < minimum
       raise "Song composer returned only #{lines.size} vocal lines (minimum #{minimum})"

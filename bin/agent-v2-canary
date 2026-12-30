@@ -12,7 +12,10 @@ ActiveRecord::MigrationContext.new('db/migrate').migrate
 
 chat_id = -123_456_789
 Settings.load!(ENV.fetch('CANARY_SETTINGS', 'config/settings.yml'))
-Chat.create!(chat_id: chat_id, agent_engine: 'v2')
+engine = ENV.fetch('CANARY_ENGINE', 'v2')
+abort 'Expected v2 or harness' unless %w[v2 harness].include?(engine)
+Chat.create!(chat_id: chat_id, agent_engine: engine)
+selected = Agent.engine_for(chat_id)
 Settings._settings.knowledge = {}
 Settings.chat_gpt['settings'].delete('embedder')
 # Deterministic sources exercise real routing and evidence without external search,
@@ -61,16 +64,29 @@ module TraceReads
     end
   end
 end
-AgentV2::Engine.prepend(TraceReads)
+if engine == 'harness'
+  module TraceHarness
+    def run
+      super.tap do
+        puts last_turn_metrics.to_json
+        last_turn_metrics[:dispatched].each_key { |name| TraceReads::OBSERVATIONS << [name, true] }
+      end
+    end
+  end
+  selected.prepend(TraceHarness)
+  cases[2][2] = /(?=.*42)(?=.*(?:нет|не наш|не найд|отсутству|не удал))/im
+else
+  selected.prepend(TraceReads)
+end
 
 failed = 0
 cases.each_with_index do |(text, tool, expected), index|
   reads = TraceReads::OBSERVATIONS.clear
   message = OpenStruct.new(text: "бот #{text}", message_id: index + 1, photo: [], from: OpenStruct.new(id: user.uid),
                            chat: OpenStruct.new(id: chat_id, type: 'supergroup'))
-  ctx = CommandContext.new(chat_id: chat_id, user: user, message: message, cmd: message.text.downcase)
+  ctx = CommandContext.new(chat_id: chat_id, user: user, message: message, cmd: message.text.downcase, agent_engine: selected)
   command = Commands::REGISTRY.lazy.map { |klass| klass.new(ctx) }.find(&:match?)
-  abort 'Unexpected route' unless command.is_a?(Commands::GptChat) && Agent.engine_for(chat_id) == AgentV2::Engine
+  abort 'Unexpected route' unless command.is_a?(Commands::GptChat) && Agent.engine_for(chat_id) == selected
 
   reply = command.execute
   pass = reply.type == :text && reply.payload.match?(expected) && reads.include?([tool, true]) &&

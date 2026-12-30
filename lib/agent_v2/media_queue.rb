@@ -37,6 +37,22 @@ module AgentV2
       service = self.class.service(type)
       role = ctx.fetch(:user).role
       @task = self.class.serialized(chat) do
+        if ctx[:harness]
+          self.class.validate_song!(@options, params[:source_task_id])
+          # Match persisted output slots before any model-dependent cache
+          # keys. Replaying a Telegram update cannot repartition a paid job.
+          outputs = ctx.fetch(:harness_outputs)
+          slot = ctx.fetch(:harness_output)
+          previous = BackgroundTask.agent_media_for_message(chat, ctx.fetch(:message_id)).detect do |job|
+            saved = job.params_hash
+            next false unless saved['harness_tool'] == @scope.first
+            raise Rejected unless saved['harness_outputs'] == outputs
+            saved['harness_output'] == slot
+          end
+          next previous if previous
+
+          params.merge!(harness_tool: @scope.first, harness_outputs: outputs, harness_output: slot)
+        end
         key = retry_key(ctx, params)
         limited = RateLimiter.exceeded?(chat, service, role: role)
         previous = BackgroundTask.where(chat_id: chat, task_type: type, paid_retry_key: key).order(id: :desc).first
@@ -44,15 +60,19 @@ module AgentV2
 
         extra = { paid_retry_key: key }
         if limited
-          self.class.validate_song!(@options, params[:source_task_id])
+          self.class.validate_song!(@options, params[:source_task_id]) unless ctx[:harness]
           message = Wakeup.origin(@options)
           raise Rejected unless message
-          auth = { 'request' => @options.slice(:chat_id, :message_id, :requester_uid, :forum_thread_id,
-                     :forum_chat, :private_chat), 'origin_message_id' => message.message_id,
+          auth = { 'engine' => @options[:engine], 'request' => @options.slice(:chat_id, :message_id, :requester_uid, :forum_thread_id,
+                     :forum_chat, :private_chat, :engine), 'origin_message_id' => message.message_id,
                    'role' => role, 'original_row' => message.id, 'edited_at' => message.edited_at.as_json,
                    'tool' => @scope.first }
           raise Rejected unless Wakeup.authorize(chat, auth['request'], auth)
 
+          if ctx[:harness] && (revision = ctx[:cover_revision]) && @scope.first == 'cover_audio'
+            auth['feedback_id'] = revision.confirmation_id
+            auth['cover_job_id'] = revision.job.id
+          end
           params[:paid_retry] = auth
           extra[:run_at] = self.class.due_at(chat, service, role)
         end
@@ -65,7 +85,7 @@ module AgentV2
 
       songs = BackgroundTask.where(chat_id: options[:chat_id], task_type: SONG_TASK_TYPES,
                                    external_id: source_id, status: 'done')
-      if options[:forum_chat] || options[:forum_thread_id]
+      if options[:forum_chat] || options[:forum_thread_id] || options[:private_chat]
         songs = songs.where("json_valid(params) AND json_extract(params, '$.forum_thread_id') IS ?", options[:forum_thread_id])
       end
       raise Rejected unless source_id.present? && songs.exists?
@@ -91,6 +111,18 @@ module AgentV2
         raise Rejected if Time.now > task.created_at + MAX_DELAY + TaskRunner::POLL_INTERVAL
         raise Rejected unless options && tool&.effect == :paid && (!tool.admin_only || options[:user].role == 'admin')
         validate_song!(options, task.params_hash['source_task_id'])
+        if auth['feedback_id']
+          feedback = Message.find_by(chat_id: task.chat_id, message_id: auth['feedback_id'],
+            user_uid: options[:requester_uid], role: 'user', edited_at: nil, forwarded: [nil, false])
+          raise Rejected unless feedback && feedback.body == task.params_hash['cover_requirements']&.last
+          if options[:forum_chat] || options[:private_chat] || options[:forum_thread_id]
+            raise Rejected unless feedback.message_thread_id == options[:forum_thread_id]
+          end
+          source = BackgroundTask.find_by(id: auth['cover_job_id'], chat_id: task.chat_id,
+            task_type: 'suno_cover_audio', status: 'done')
+          raise Rejected unless source && source.params_hash['user_uid'] == options[:requester_uid] &&
+            source.params_hash['forum_thread_id'] == options[:forum_thread_id]
+        end
         raise Rejected if service == 'video' && !VideoGen.enabled?
 
         role = options[:user].role

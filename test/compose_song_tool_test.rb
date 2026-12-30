@@ -596,6 +596,43 @@ class ComposeSongToolTest < BotTest
     assert_equal ['source'], JSON.parse(params['prompt_context']).map { |row| row['msg'] }
   end
 
+  def test_harness_uses_declared_song_fields_without_keyword_repairs_or_presets
+    tool = Agent::ToolRegistry.find('compose_song')
+    text = "Это не хэви металл, а какой-то пауэр металл. С женским вокалом.\nStyle: secret"
+    ctx = { chat_id: CHAT, user: @user, harness: true, request_text: text }
+    args = { 'genre' => 'power metal', 'negative_tags' => 'heavy metal', 'vocal_gender' => 'm',
+             'vocal_timing' => 'standard', 'music_requirements' => 'power metal, 127 BPM', 'model' => 'V6' }
+    task = BackgroundTask.find(tool.handler.call(args, ctx).task_id)
+    assert_equal ['power metal', 'heavy metal', 'power metal, 127 BPM', 'V6', { 'vocal_gender' => 'm' }],
+                 task.params_hash.values_at('genre', 'negative_tags', 'music_requirements', 'model', 'controls')
+    assert task.params_hash['harness']
+    assert task.params_hash['explicit_style']
+    assert_match(/MIDI/, tool.handler.call(args.merge('midi_bars' => ['4/4 4 D3'], 'midi_bpm' => 80), ctx))
+    assert_match(/дубль|песню/, tool.handler.call(args.merge('vocal_timing' => 'fixed_backing'), ctx))
+    assert_equal 1, BackgroundTask.where(chat_id: CHAT, task_type: 'suno_generate').count
+  end
+
+  def test_harness_rejects_conflicting_take_and_preserves_replied_lyrics
+    song = { title: 'На мосту', lyrics: "[Verse] На мосту", submit_model: 'V6_1', tags: 'dry drums',
+      delivery_receipt: [{ message_id: 31 }, { message_id: 32 }],
+      delivery_result: [{ audio_id: 'first' }, { audio_id: 'second' }] }
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_generate', status: 'done',
+      external_id: 'song', params: song.to_json)
+    [31, 32].each do |id|
+      Message.create!(chat_id: CHAT, role: 'bot', body: 'song', message_id: id, bg_task_external_id: 'song')
+    end
+    ctx = { harness: true, reply_to_message_id: 32, request_text: 'Сохрани музыку и текст, нужен глубокий мужской голос' }
+    args = { 'performance_only' => true, 'vocal_timing' => 'fixed_backing', 'vocal_gender' => 'm' }
+    assert_match(/не совпадает/, call_tool(args.merge('revision_source_message_id' => 31), context: ctx))
+    refute BackgroundTask.pending.exists?
+    assert_equal 'queued', call_tool(args, context: ctx).action_status
+    saved = last_song_params
+    assert_equal({ 'task_id' => 'song', 'audio_id' => 'second' }, saved['cover_source'])
+    assert_equal [song[:lyrics], song[:tags], song[:title], 'V6_1', true],
+                 saved.values_at('prior_lyrics', 'source_style', 'title', 'model', 'performance_only')
+    assert_equal({ 'vocal_gender' => 'm' }, saved['controls'])
+  end
+
   def test_voice_revision_uses_only_the_selected_take_and_preserves_its_music
     song = { title: 'На мосту', lyrics: "[Verse]\nНа мосту", artist: 'Референс', genre: 'арт-рок',
       tags: 'art rock, clipped drums, stylophone', submit_model: 'V6_1', max_mode: true,

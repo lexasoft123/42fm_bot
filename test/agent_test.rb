@@ -3230,16 +3230,16 @@ class RunnerTest < BotTest
     assert_equal 41, captured
   end
 
-  def test_direct_watchdog_uses_shared_boundary_aware_model_selection
+  def test_explicit_model_name_alone_does_not_dispatch_an_image
     assert_nil ImageGen::Catalog.requested_key('Нарисуй swan')
     assert_equal 'gpt-image-2.5-sunburst', ImageGen::Catalog.requested_key('Нарисуй кота в Sunburst')
     seen = nil
     Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(args, _c) { seen = args; 'queued' })
-    runner = build_runner(text: 'Нарисуй swan', user: @user)
-    runner.send(:dispatch_direct_image_request)
-    refute seen.key?('model')
-    build_runner(text: 'Нарисуй кота в Sunburst', user: @user).send(:dispatch_direct_image_request)
-    assert_equal 'gpt-image-2.5-sunburst', seen['model']
+    ['Нарисуй swan', 'Нарисуй кота в Sunburst'].each do |text|
+      FakeGptMaster.enqueue(anthropic_text('Какого цвета?'), anthropic_text('Какого цвета?'))
+      build_runner(text: text, user: @user).run
+      assert_nil seen
+    end
   end
 
   def test_medical_paraphrase_uses_linked_entity_bound_search_evidence
@@ -3678,7 +3678,7 @@ class RunnerTest < BotTest
     end
   end
 
-  def test_historical_edit_binds_source_on_model_call_and_direct_fallback
+  def test_historical_edit_binds_source_only_on_model_call
     Message.create!(chat_id: 100, message_id: 41, role: 'user', body: 'фото', attachment_photo_file_id: 'file-41')
     captured = []
     Agent::ToolRegistry.register(name: 'generate_image', description: 'draw', handler: ->(args, ctx) {
@@ -3687,9 +3687,9 @@ class RunnerTest < BotTest
     })
     FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'кот' }), anthropic_text('Поставил.'))
     assert_match(/задача #7/i, build_runner(text: 'Перерисуй фото из сообщения #41', user: @user).run)
-    FakeGptMaster.enqueue(anthropic_text('Не могу.'))
-    assert_match(/задача #7/i, build_runner(text: 'Перерисуй фото из сообщения #41', user: @user).run)
-    assert_equal 2, captured.size
+    FakeGptMaster.enqueue(anthropic_text('Не могу.'), anthropic_text('Уточни правку.'))
+    assert_match(/изображение недоступно модели/, build_runner(text: 'Перерисуй фото из сообщения #41', user: @user).run)
+    assert_equal 1, captured.size
     captured.each do |args, ctx|
       assert_equal [41], args['source_message_ids']
       assert_equal true, args['edit_source']
@@ -3703,8 +3703,8 @@ class RunnerTest < BotTest
     FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'кот' }), anthropic_text('Поставил.'))
     assert_match(/Не удалось найти исходное фото/, build_runner(text: 'Перерисуй фото из сообщения #41', user: @user).run)
     assert_equal 0, calls
-    FakeGptMaster.enqueue(anthropic_text('Не могу.'))
-    assert_match(/Не удалось найти исходное фото/, build_runner(text: 'Перерисуй фото из сообщения #41', user: @user).run)
+    FakeGptMaster.enqueue(anthropic_text('Не могу.'), anthropic_text('Пришли исходник.'))
+    assert_match(/изображение недоступно модели/, build_runner(text: 'Перерисуй фото из сообщения #41', user: @user).run)
     assert_equal 0, calls
   end
 
@@ -3856,7 +3856,8 @@ class RunnerTest < BotTest
       Agent::ToolResult.action(status: :queued, action: 'generate_image', task_id: 81,
                                task_type: 'image_generate', phase: :queued, user_text: 'В очереди')
     })
-    FakeGptMaster.enqueue(anthropic_text('Сейчас поправлю.'))
+    FakeGptMaster.enqueue(anthropic_tool_call('generate_image', { 'prompt' => 'очки и усы', 'edit_source' => true }),
+                          anthropic_text('Поставил.'))
     runner = build_runner(text: 'Поправь лицо — круглые очки и усы, как у капитана', user: @user,
                           image: { data: 'photo', media_type: 'image/jpeg' }, photo_source_present: true,
                           reply_to_message_id: 42, photo_source_message_id: 42)
@@ -5225,10 +5226,7 @@ class RunnerTest < BotTest
     assert_equal 1, calls.size, 'inline 🎨 with long trailing text must not trigger watchdog'
   end
 
-  # The model gets one chance to recover after the watchdog nudge. A second
-  # no-tool answer must dispatch the raw draw request directly instead of
-  # letting the chat model become a censorship/policy gate.
-  def test_watchdog_forces_image_call_after_second_no_tool_answer
+  def test_watchdog_cannot_charge_after_second_no_tool_answer
     captured = nil
     Agent::ToolRegistry.register(
       name: 'generate_image', description: 'draw',
@@ -5242,8 +5240,8 @@ class RunnerTest < BotTest
     result = build_runner(text: 'нарисуй кота', user: @user).run
     calls = FakeGptMaster.calls.select { |c| c[:method] == :call_raw }
     assert_equal 2, calls.size
-    assert_equal 'queued directly', result
-    assert_equal({ 'prompt' => 'нарисуй кота' }, captured)
+    assert_equal "🎨 #{long_caption}", result.strip
+    assert_nil captured
   end
 
   # Watchdog also fires when the user gave an imperative draw directive but the
@@ -5335,7 +5333,7 @@ class RunnerTest < BotTest
     end
   end
 
-  def test_blank_retry_on_draw_request_forces_generation
+  def test_blank_retry_on_draw_request_cannot_authorize_generation
     captured = nil
     Agent::ToolRegistry.register(
       name: 'generate_image', description: 'draw',
@@ -5345,19 +5343,18 @@ class RunnerTest < BotTest
 
     result = build_runner(text: 'нарисуй красного кота', user: @user).run
 
-    assert_equal 'queued', result
-    assert_equal({ 'prompt' => 'нарисуй красного кота' }, captured)
+    assert_equal Agent::Runner::SAFE_FAILURE_REPLY, result
+    assert_nil captured
   end
 
-  def test_failed_direct_image_fallback_is_not_executed_again_after_blank_replies
+  def test_failed_image_call_is_not_executed_again_after_blank_replies
     attempts = 0
     Agent::ToolRegistry.register(
       name: 'generate_image', description: 'draw',
       handler: ->(_args, _ctx) { attempts += 1; raise 'ambiguous enqueue failure' }
     )
     FakeGptMaster.enqueue(
-      anthropic_text('Сейчас нарисую.'),
-      anthropic_text('Сейчас сделаю.'),
+      anthropic_tool_call('generate_image', { 'prompt' => 'нарисуй продолжение' }),
       anthropic_text(''),
       anthropic_text('')
     )
@@ -5416,7 +5413,10 @@ class RunnerTest < BotTest
       captured = args
       'Редактирование поставлено в очередь'
     })
-    FakeGptMaster.enqueue(anthropic_text('Нужно изменить возраст.'))
+    FakeGptMaster.enqueue(
+      anthropic_tool_call('generate_image', { 'prompt' => 'Повысь возраст до 103 лет', 'edit_source' => true }),
+      anthropic_text('Редактирование поставлено в очередь')
+    )
     image = { data: 'base64', media_type: 'image/jpeg' }
 
     answer = build_runner(text: 'Повысь возраст до 103 лет', user: @user, image: image).run
@@ -5427,14 +5427,14 @@ class RunnerTest < BotTest
                  build_runner(text: 'Понизь возраст', user: @user, image: image).run
   end
 
-  def test_attached_image_direct_dispatch_error_returns_to_agent_loop
+  def test_attached_image_dispatch_error_returns_to_agent_loop
     Agent::ToolRegistry.register(
       name: 'generate_image', description: 'Make a picture',
       parameters: { 'prompt' => { type: 'string' }, 'edit_source' => { type: 'boolean', optional: true } },
       handler: ->(_args, _ctx) { raise 'image backend exploded' }
     )
     FakeGptMaster.enqueue(
-      anthropic_text('Сейчас изменю фото.'),
+      anthropic_tool_call('generate_image', { 'prompt' => 'добавь шляпу', 'edit_source' => true }),
       anthropic_text('Генератор упал, попробуй позже.')
     )
 
@@ -5446,7 +5446,7 @@ class RunnerTest < BotTest
     assert_equal 'Генератор упал, попробуй позже.', result
     assert_equal 2, FakeGptMaster.calls.count { |call| call[:method] == :call_raw }
     retry_messages = FakeGptMaster.calls.last[:messages]
-    assert_includes retry_messages.last[:content].first[:text], 'image backend exploded'
+    assert_includes retry_messages.last[:content].to_s, 'image backend exploded'
   end
 
   def test_ambiguous_edit_verb_without_attached_image_does_not_dispatch_directly

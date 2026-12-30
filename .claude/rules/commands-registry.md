@@ -13,6 +13,8 @@ paths:
 
 # Command registry / dispatch order / TTS gotchas
 
+- Harness uses `Commands.registry_for(ctx)` before calling command matchers. Require the exact command to occupy the complete message. Unverified and forwarded turns bypass direct commands. Keep owner and topic predicates on queue listings and pending audio follow-ups.
+
 Reference: `docs/architecture.md` § Commands::REGISTRY / § Development Guide (how to add a command).
 
 - Keep `GptChat` after specific bot commands. It recognizes the `бот` and `!бот` address prefixes and acknowledges standalone calls without invoking the agent.

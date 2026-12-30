@@ -1,4 +1,6 @@
-CONVERT_TO_WAV_SOURCE_TASK_TYPES = %w[suno_generate suno_add_vocals suno_cover_audio].freeze
+require_relative '_suno_source'
+
+CONVERT_TO_WAV_SOURCE_TASK_TYPES = SunoSource::TYPES
 
 Agent::ToolRegistry.register(
   name: 'convert_to_wav', effect: :paid, uses_audio: true,
@@ -18,48 +20,56 @@ Agent::ToolRegistry.register(
       )
     end
 
-    suno_task_id = args['suno_task_id'].to_s.strip
-    source = nil
+    if ctx[:harness]
+      source, clip_index = SunoSource.clip(args, ctx)
+      unless source
+        next Agent::ToolResult.action(status: :failed, action: 'convert_to_wav',
+          user_text: 'Не удалось определить дубль. Ответь на конкретную песню в этой теме.')
+      end
+      suno_task_id = source.external_id
+    else
+      suno_task_id = args['suno_task_id'].to_s.strip
+      source = nil
 
-    # Resolution chain: explicit arg → reply target → most recent.
-    # Mirrors `cover_art` exactly so the same UX rules apply.
-    if suno_task_id.empty? && ctx[:reply_to_message_id]
-      bot_msg = Message.find_by(chat_id: ctx[:chat_id], role: 'bot',
-                                message_id: ctx[:reply_to_message_id])
-      if bot_msg && bot_msg.bg_task_external_id
+      # Resolution chain: explicit arg → reply target → most recent.
+      # Mirrors `cover_art` exactly so the same UX rules apply.
+      if suno_task_id.empty? && ctx[:reply_to_message_id]
+        bot_msg = Message.find_by(chat_id: ctx[:chat_id], role: 'bot',
+                                  message_id: ctx[:reply_to_message_id])
+        if bot_msg && bot_msg.bg_task_external_id
+          source = BackgroundTask.where(chat_id: ctx[:chat_id],
+                                        task_type: CONVERT_TO_WAV_SOURCE_TASK_TYPES,
+                                        status: 'done')
+                                 .where(external_id: bot_msg.bg_task_external_id).first
+          suno_task_id = bot_msg.bg_task_external_id
+        end
+      end
+
+      if suno_task_id.empty?
         source = BackgroundTask.where(chat_id: ctx[:chat_id],
                                       task_type: CONVERT_TO_WAV_SOURCE_TASK_TYPES,
                                       status: 'done')
-                               .where(external_id: bot_msg.bg_task_external_id).first
-        suno_task_id = bot_msg.bg_task_external_id
+                               .where.not(external_id: nil).order(id: :desc).first
+        unless source
+          next Agent::ToolResult.deferred(
+            user_text:    'В этом чате я ещё не пела — не из чего делать WAV. Сначала попроси песню.',
+            intent:       'сконвертировать в WAV, как только в чате появится песня',
+            retry_in_min: nil
+          )
+        end
+        suno_task_id = source.external_id
       end
-    end
 
-    if suno_task_id.empty?
-      source = BackgroundTask.where(chat_id: ctx[:chat_id],
-                                    task_type: CONVERT_TO_WAV_SOURCE_TASK_TYPES,
-                                    status: 'done')
-                             .where.not(external_id: nil).order(id: :desc).first
-      unless source
-        next Agent::ToolResult.deferred(
-          user_text:    'В этом чате я ещё не пела — не из чего делать WAV. Сначала попроси песню.',
-          intent:       'сконвертировать в WAV, как только в чате появится песня',
-          retry_in_min: nil
-        )
-      end
-      suno_task_id = source.external_id
+      source ||= BackgroundTask.find_by(chat_id: ctx[:chat_id], external_id: suno_task_id)
+      receipts = source&.params_hash&.dig('delivery_receipt')
+      reply = receipts&.index { |item| item['message_id'] == ctx[:reply_to_message_id] } if ctx[:reply_to_message_id]
+      replied_clip = reply ? reply + 1 : bot_msg&.body.to_s[%r{\(([12])/2\)\]\s*\z}, 1]
+      clip_index = (args['clip_index'] || replied_clip || 1).to_i
+      clip_index = 1 unless [1, 2].include?(clip_index)
     end
-
-    source ||= BackgroundTask.find_by(chat_id: ctx[:chat_id], external_id: suno_task_id)
     if source&.params_hash&.dig('midi_mix')
       next 'Suno может вернуть только исходный кавер, без локального MIDI-сведения. WAV не заказан.'
     end
-
-    receipts = source&.params_hash&.dig('delivery_receipt')
-    reply = receipts&.index { |item| item['message_id'] == ctx[:reply_to_message_id] } if ctx[:reply_to_message_id]
-    replied_clip = reply ? reply + 1 : bot_msg&.body.to_s[%r{\(([12])/2\)\]\s*\z}, 1]
-    clip_index = (args['clip_index'] || replied_clip || 1).to_i
-    clip_index = 1 unless [1, 2].include?(clip_index)
 
     source_title = source&.params_hash&.dig('title')
     source_performer = source&.params_hash&.dig('artist').to_s

@@ -62,25 +62,17 @@ class SunoCoverArtHandlerTest < BotTest
     SunoClient.singleton_class.send(:remove_method, :__new)
   end
 
-  def test_retry_clears_external_id_and_increments_counter
+  def test_empty_success_repolls_the_accepted_job_without_resetting_budget
     task = make_task
-    stub_poll(:retry) { @handler.send(:poll_and_deliver, task, @api) }
-    task.reload
-    assert_nil task.external_id, ':retry must clear external_id so next call re-submits'
-    assert_equal 1, task.params_hash['generation_retries']
-    assert_equal 'retrying', task.lifecycle_phase
-    assert_equal 1, task.retry_count
+    2.times { assert_equal :pending, stub_poll(:retry) { @handler.call(task.reload, @api) } }
+    assert_equal 'cov-task-1', task.reload.external_id
+    assert_equal 0, task.retry_count
   end
 
-  def test_retry_capped_marks_failed_and_notifies
-    task = make_task(generation_retries: SunoCoverArtHandler::MAX_GENERATION_RETRIES)
-    result = stub_poll(:retry) { @handler.send(:poll_and_deliver, task, @api) }
-    assert_equal :failed, result
-    task.reload
-    assert_equal 'failed', task.status
-    assert_equal 'cover_art_failed_after_retries', task.result_hash['error']
-    assert_equal 1, @api.sent_messages.size, 'must notify chat with a sendMessage'
-    assert_equal 'Не удалось нарисовать обложку', @api.sent_messages.first[:text]
+  def test_interrupted_legacy_resubmission_fails_without_a_new_post
+    task = make_task(external_id: nil, generation_retries: 1)
+    assert_equal :failed, @handler.call(task, @api)
+    assert_equal 'submit_outcome_unknown', task.reload.result_hash['error']
   end
 
   def test_failed_branch_marks_failed_and_notifies_chat
@@ -131,7 +123,7 @@ class SunoCoverArtHandlerTest < BotTest
   # re-raising into TaskRunner's raw "Ошибка: …" notice.
   def test_permanent_submit_rejection_fails_now_with_agent_event
     task = make_task(external_id: nil)
-    result = with_raising_cover_art('Suno /api/v1/suno/cover/generate failed: 400 cover already generated') do
+    result = with_raising_cover_art(SunoClient::SubmitError.new(400, 'Suno /api/v1/suno/cover/generate failed: 400 cover already generated')) do
       @handler.send(:submit, task, @api)
     end
     assert_equal :failed, result
@@ -141,14 +133,14 @@ class SunoCoverArtHandlerTest < BotTest
     assert_match(/cover already generated/, event.params_hash['summary'])
   end
 
-  def test_retryable_submit_error_still_reraises
+  def test_gateway_failure_after_post_never_releases_the_claim
     task = make_task(external_id: nil)
-    assert_raises(RuntimeError) do
-      with_raising_cover_art('Suno /api/v1/suno/cover/generate failed: 503 upstream') { @handler.send(:submit, task, @api) }
+    with_raising_cover_art(SunoClient::SubmitError.new(503, 'upstream')) do
+      assert_equal :failed, @handler.call(task, @api)
     end
-    assert_equal 1, BackgroundTask.find(task.id).params_hash['submit_failures']
-    assert_equal 'retrying', BackgroundTask.find(task.id).lifecycle_phase
-    assert_equal 1, BackgroundTask.find(task.id).retry_count
+    assert_equal 'submit_outcome_unknown', task.reload.result_hash['error']
+    assert_equal 0, task.retry_count
+    assert_equal 1, BackgroundTask.where(parent_task_id: task.id, task_type: 'failure_notice').count
   end
 
   def test_success_requires_valid_ids_and_marks_delivered_after_persistence

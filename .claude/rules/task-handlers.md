@@ -9,6 +9,8 @@ paths:
 
 # Background tasks gotchas
 
+- Harness wakeups and paid retries record their origin engine. Existing rows without the field belong to V2. Never authorize a retry from a chat using another engine. Keep paid output slots stable across model argument changes and process restarts.
+
 Reference: `docs/architecture.md` § Background Task Queue.
 
 - `TaskRunner` poller thread starts inside `Telegram::Bot::Client.run` block, reuses `bot.api` — no second bot instance. Its forever-loop calls the testable `poll_cycle` boundary; that method catches dispatch/DB faults and reports them globally before the loop sleeps and continues.

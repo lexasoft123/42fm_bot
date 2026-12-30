@@ -1,9 +1,19 @@
-SONG_TASK_TYPES = %w[suno_generate suno_add_vocals suno_cover_audio].freeze
+require_relative '_suno_source'
+
+SONG_TASK_TYPES = SunoSource::TYPES
 
 module CoverArtSource
   module_function
 
   def resolve(args, ctx)
+    source = ctx[:harness] ? SunoSource.song(args, ctx) : legacy_song(args, ctx)
+    return args.merge('suno_task_id' => source.external_id, 'source_title' => source.params_hash['title']) if source
+
+    Agent::ToolResult.action(status: :failed, action: 'cover_art',
+      user_text: 'Не нашла готовую песню в этой теме. Ответь на песню, для которой нужна обложка.')
+  end
+
+  def legacy_song(args, ctx)
     songs = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: SONG_TASK_TYPES, status: 'done')
                           .where.not(external_id: [nil, ''])
     messages = Message.where(chat_id: ctx[:chat_id], role: 'bot')
@@ -14,11 +24,7 @@ module CoverArtSource
     end
     id = args['suno_task_id'].to_s.strip.presence
     id ||= messages.find_by(message_id: ctx[:reply_to_message_id])&.bg_task_external_id if ctx[:reply_to_message_id]
-    source = id.present? ? songs.find_by(external_id: id) : songs.order(id: :desc).first
-    return args.merge('suno_task_id' => source.external_id, 'source_title' => source.params_hash['title']) if source
-
-    Agent::ToolResult.action(status: :failed, action: 'cover_art',
-      user_text: 'Не нашла готовую песню в этой теме. Ответь на песню, для которой нужна обложка.')
+    id.present? ? songs.find_by(external_id: id) : songs.order(id: :desc).first
   end
 end
 

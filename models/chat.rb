@@ -2,7 +2,8 @@ require_relative '../lib/rate_limiter'
 
 class Chat < ActiveRecord::Base
   self.primary_key = :chat_id
-  AGENT_ENGINES = %w[legacy v2].freeze
+  ENGINE_LABELS = { 'legacy' => 'Legacy', 'v2' => 'V2', 'harness' => 'Harness' }.freeze
+  AGENT_ENGINES = ENGINE_LABELS.keys.freeze
   validates :agent_engine, inclusion: { in: AGENT_ENGINES }
 
   has_one  :chat_state,       foreign_key: :chat_id, dependent: :destroy

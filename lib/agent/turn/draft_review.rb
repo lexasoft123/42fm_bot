@@ -37,7 +37,7 @@ module Agent
         return finalize_output(text, messages: messages, system_prompt: system_prompt,
                                tools: tools, iteration: i + 1, raw: raw)
       end
-      recovery = check_image_request(text, raw, messages, system_prompt, tools, i)
+      recovery = check_image_request(text, raw, messages)
       return recovery if recovery
 
       return finalize_output(text, messages: messages, system_prompt: system_prompt,
@@ -124,16 +124,6 @@ module Agent
       # User turn: a blank reply used to reach deliver as "" and be
       # dropped silently. Budget exhaustion won't improve on a retry of
       # the same context (and would block the loop again) → visible stub.
-      if !@draft.generate_image_called &&
-         (OUTPUT_BUDGET_STOPS.include?(stop.to_s) || @draft.blank_retried) &&
-         !compound_image_reply? && @draft.watchdog_fired && image_request_unanswered?
-        @draft.generate_image_called = true
-        direct_result = dispatch_direct_image_request
-        return finalize_output(direct_result, messages: messages, system_prompt: system_prompt,
-                               tools: tools, iteration: i + 1) unless Agent::ErrorReporter.tool_error_result?(direct_result)
-        append_user_nudge(messages, direct_image_error_nudge(direct_result))
-        return :retry
-      end
       linked_photo_id = proof_reply&.fetch('linked_photo_id', nil)
       scoped_visual_answer = i.zero? || (linked_photo_id && @pixel_source_ids.include?(linked_photo_id))
       if scoped_visual_answer && @pixels_available && OUTPUT_BUDGET_STOPS.include?(stop.to_s) &&
@@ -149,17 +139,6 @@ module Agent
         alog :warn, "empty reply (iteration #{i + 1}, stop=#{stop}#{@draft.blank_retried ? ', after retry' : ''}) — returning stub"
         return SAFE_FAILURE_REPLY
       end
-      # An explicit, grounded edit can proceed after an empty agent turn.
-      # Provider refusals have already terminated this path above.
-      if !compound_image_reply? && !@draft.generate_image_called && direct_image_edit_request?
-        @draft.generate_image_called = true
-        direct_result = dispatch_direct_image_edit
-        return finalize_output(direct_result, messages: messages, system_prompt: system_prompt,
-                               tools: tools, iteration: i + 1) unless Agent::ErrorReporter.tool_error_result?(direct_result)
-        append_user_nudge(messages, direct_image_error_nudge(direct_result))
-        return :retry
-      end
-
       # One more pass WITH tools. The blank assistant turn is not
       # replayed; a draw directive gets the image nudge (watchdog)
       # instead of the generic one.
@@ -171,7 +150,8 @@ module Agent
       return :retry
     end
 
-    def check_image_request(text, raw, messages, system_prompt, tools, i)
+    def check_image_request(text, raw, messages)
+      return unless @tools_enabled && !@excluded_tools.include?('generate_image')
       # Image watchdog: the agent sometimes promises/describes an image but
       # never calls generate_image — either imitating the `🎨 <caption>`
       # format from chat history, or answering an explicit draw directive
@@ -179,16 +159,6 @@ module Agent
       # with no generate_image call in either case, nudge once and re-loop.
       hallucinated = hallucinated_image_caption?(text)
       if !compound_image_reply? && !@draft.generate_image_called && !@draft.watchdog_fired && (hallucinated || image_request_unanswered?)
-        if direct_image_edit_request?
-          @draft.generate_image_called = true
-          direct_result = dispatch_direct_image_edit
-          return finalize_output(direct_result, messages: messages, system_prompt: system_prompt,
-                                 tools: tools, iteration: i + 1) unless Agent::ErrorReporter.tool_error_result?(direct_result)
-          messages << build_assistant_message(raw)
-          append_user_nudge(messages, direct_image_error_nudge(direct_result))
-          return :retry
-        end
-
         @draft.watchdog_fired = true
         reason = hallucinated ? '🎨 caption in text' : 'draw directive in request'
         alog :warn, "watchdog: #{reason} but no generate_image call — nudging"
@@ -197,20 +167,6 @@ module Agent
         return :retry
       end
 
-      # A real draw request gets one model retry so it can choose the best
-      # image model and arguments. If it still returns prose/refusal instead
-      # of the tool call, the chat model is no longer allowed to become a
-      # policy gate: enqueue the user's request verbatim and let the image
-      # backend return its own authoritative result.
-      if !compound_image_reply? && !@draft.generate_image_called && @draft.watchdog_fired && image_request_unanswered?
-        @draft.generate_image_called = true
-        direct_result = dispatch_direct_image_request
-        return finalize_output(direct_result, messages: messages, system_prompt: system_prompt,
-                               tools: tools, iteration: i + 1) unless Agent::ErrorReporter.tool_error_result?(direct_result)
-        messages << build_assistant_message(raw)
-        append_user_nudge(messages, direct_image_error_nudge(direct_result))
-        return :retry
-      end
       nil
     end
 

@@ -1,6 +1,9 @@
 require_relative 'task_status'
 
 module ImageGen
+  HARNESS_DESCRIPTION = 'Создай изображение по просьбе пользователя. Передай готовый prompt со всеми требованиями. Для правки вложения или фото из ответа задай edit_source=true. Для конкретных исходников перечисли только нужные source_message_ids или reference_ids. В этом случае вложение автоматически не добавляется. Модель укажи только по просьбе пользователя.'.freeze
+  HARNESS_PROMPT_DESCRIPTION = 'Полный текст, который получит генератор без доработки. Сохрани имена, надписи, язык, ограничения и все запрошенные правки. Включи нужные детали из диалога и visual_brief.'.freeze
+
   module EnqueueSnapshot
     module_function
 
@@ -55,7 +58,11 @@ Agent::ToolRegistry.register(
     },
   },
   handler: ->(args, ctx) {
-    request = ctx[:user_initiated] && !ctx[:request_text].to_s.empty? ? ctx[:request_text].to_s : args['prompt'].to_s
+    harness = ctx[:harness]
+    request = !harness && ctx[:user_initiated] && ctx[:request_text].present? ? ctx[:request_text].to_s : args['prompt'].to_s
+    if harness && request.blank?
+      next Agent::ToolResult.action(status: :failed, action: 'generate_image', user_text: 'Передай полный prompt для генератора.')
+    end
 
     found_images = Array(ctx[:reference_images])
     if args['reference_ids'].present? && !ctx[:image_reference_key]
@@ -69,10 +76,21 @@ Agent::ToolRegistry.register(
     end
 
     photo_present = ctx[:photo_source_present] || ctx[:image].is_a?(Hash)
-    edit_requested = ImageGen::EditIntent.edit_requested?(args, request: request, photo_present: photo_present)
+    raw_sources = Array(args['source_message_ids'])
+    if harness
+      if raw_sources.any? { |id| !id.is_a?(Integer) || !id.between?(1, 2**63 - 1) }
+        next Agent::ToolResult.action(status: :failed, action: 'generate_image', user_text: 'Укажи корректные номера сообщений с фото.')
+      end
+      explicit_sources = raw_sources.any? || found_images.any?
+      if explicit_sources && args['edit_source'] == false
+        next Agent::ToolResult.action(status: :failed, action: 'generate_image', user_text: 'Исходники несовместимы с edit_source=false.')
+      end
+      edit_requested = args['edit_source'] == true && !explicit_sources
+    else
+      edit_requested = ImageGen::EditIntent.edit_requested?(args, request: request, photo_present: photo_present)
+    end
     inline = (edit_requested && ctx[:image].is_a?(Hash) && !ctx[:image][:data].to_s.empty?) ? [ctx[:image]] : []
     inline_id = ctx[:photo_source_message_id].to_i
-    raw_sources = Array(args['source_message_ids'])
     if raw_sources.size + inline.size + found_images.size > ImageGen::Catalog::MAX_SOURCE_CANDIDATES
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Слишком много исходных сообщений. Выбери не более 24 и попробуй снова.')
@@ -84,20 +102,20 @@ Agent::ToolRegistry.register(
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Слишком много исходных сообщений. Выбери не более 24 и попробуй снова.')
     end
-    if ctx[:user_initiated] && inline.empty? && found_images.empty? && source_ids.empty? && ImageGen::EditIntent.find_photo_then_edit?(request)
+    if !harness && ctx[:user_initiated] && inline.empty? && found_images.empty? && source_ids.empty? && ImageGen::EditIntent.find_photo_then_edit?(request)
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Сначала нужно найти фото. Ответь на выбранное фото, и я смогу его отредактировать.')
     end
-    if edit_requested && inline.empty? && found_images.empty? && source_ids.empty? && !photo_present
+    if !harness && edit_requested && inline.empty? && found_images.empty? && source_ids.empty? && !photo_present
       source_id = ImageGen::EditSource.implicit_message_id(ctx, request)
       source_ids << source_id if source_id
     end
-    stale_deferred_edit = !ctx[:user_initiated] && request.match?(/\A\s*дорисовать через \d+ мин:/i)
+    stale_deferred_edit = !harness && !ctx[:user_initiated] && request.match?(/\A\s*дорисовать через \d+ мин:/i)
     if (edit_requested || stale_deferred_edit) && inline.empty? && found_images.empty? && source_ids.empty?
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Ответь на фото, которое нужно отредактировать.')
     end
-    if ImageGen::Catalog.ambiguous_banana_request?(request)
+    if !harness && ImageGen::Catalog.ambiguous_banana_request?(request)
       choices = ImageGen::Catalog.keys.select { |key| key.start_with?('nano-banana-') }.join(' или ')
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: "Какую модель выбрать: #{choices}?")
@@ -139,14 +157,29 @@ Agent::ToolRegistry.register(
         duplicate
       end
     end
-    requested_model = ImageGen::Catalog.requested_key(request)
-    excluded_models = ImageGen::Catalog.excluded_keys(request)
-    model_key = requested_model || ImageGen::Catalog.allowed_key(args['model'], excluded_models)
+    edit_intended = edit_requested || source_ids.any? || found_images.any?
+    if harness
+      requested_model = args['model']
+      excluded_models = []
+      count = inline.size + source_ids.size + found_images.size
+      model_key = requested_model || (edit_intended ? ImageGen::Catalog.capable_model_for(count) : ImageGen::Catalog.default_key)
+      # Opt-in models require independent evidence of a named user request.
+      if !ImageGen::Catalog.entry(model_key) || (!ImageGen::Catalog.available_without_request?(model_key) &&
+         ImageGen::Catalog.requested_key(ctx[:request_text]) != model_key)
+        next Agent::ToolResult.action(status: :failed, action: 'generate_image', user_text: 'Эта модель недоступна без прямой просьбы пользователя.')
+      end
+      if count > ImageGen::Catalog.image_capacity(model_key)
+        next Agent::ToolResult.action(status: :failed, action: 'generate_image', user_text: 'Выбранная модель не поддерживает столько исходников.')
+      end
+    else
+      requested_model = ImageGen::Catalog.requested_key(request)
+      excluded_models = ImageGen::Catalog.excluded_keys(request)
+      model_key = requested_model || ImageGen::Catalog.allowed_key(args['model'], excluded_models)
+    end
     unless model_key
       next Agent::ToolResult.action(status: :failed, action: 'generate_image',
         user_text: 'Нет доступной модели с учётом указанных исключений.')
     end
-    edit_intended = edit_requested || source_ids.any?
     if edit_intended && !ImageGen::Catalog.edit_supported?(model_key)
       if requested_model
         next Agent::ToolResult.action(status: :failed, action: 'generate_image',
@@ -160,11 +193,16 @@ Agent::ToolRegistry.register(
     end
     params = { request: request, user_uid: ctx[:user]&.uid, origin_user_id: ctx[:user]&.uid, model: model_key,
                user_requested_model: requested_model, model_explicit: !requested_model.nil?, excluded_models: excluded_models, edit_intended: edit_intended,
-               missing_inline_source: !!(edit_requested && photo_present && inline.empty? && !inline_id.positive?),
-               prompt_context: ImageGen::EnqueueSnapshot.capture(ctx[:image_prompt_context], limit: 8000, reply_to: ctx[:reply_to_message_id]),
-               prompt_knowledge: ImageGen::EnqueueSnapshot.capture(ctx[:image_prompt_knowledge], limit: 4000, recent_first: false) }
+               missing_inline_source: !!(edit_requested && photo_present && inline.empty? && !inline_id.positive?) }
+    if harness
+      # Checkpoint the exact render payload before admission, including delayed jobs.
+      params.merge!(prompt: request, harness: true, model_explicit: true)
+    else
+      params[:prompt_context] = ImageGen::EnqueueSnapshot.capture(ctx[:image_prompt_context], limit: 8000, reply_to: ctx[:reply_to_message_id])
+      params[:prompt_knowledge] = ImageGen::EnqueueSnapshot.capture(ctx[:image_prompt_knowledge], limit: 4000, recent_first: false)
+    end
     reply_id = ctx[:reply_to_message_id]
-    if edit_intended && (source_ids.include?(reply_id) || (inline.any? && inline_id == reply_id))
+    if !harness && edit_intended && (source_ids.include?(reply_id) || (inline.any? && inline_id == reply_id))
       prior_brief = ImageGen::EditSource.prior_request(ctx)
       params[:prior_image_brief] = prior_brief if prior_brief
     end

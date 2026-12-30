@@ -70,6 +70,30 @@ class GenerateImageToolTest < BotTest
     end
   end
 
+  def test_harness_uses_final_prompt_and_only_selected_inputs
+    ctx = { chat_id: CHAT, user: @user, harness: true, user_initiated: true, request_text: 'Исправь надпись через Wan',
+            image: { data: 'inline' }, photo_source_message_id: 8 }
+    args = { 'prompt' => 'Плакат «Новая надпись»', 'model' => 'nano-banana-2' }
+    @tool.handler.call(args, ctx)
+    assert_equal [args['prompt'], args['prompt'], args['model'], false, nil],
+                 last_params.values_at('prompt', 'request', 'model', 'edit_intended', 'input_images')
+    add_photos(11)
+    @tool.handler.call(args.merge('edit_source' => true, 'source_message_ids' => [11]), ctx)
+    assert_equal [[11], true, nil], last_params.values_at('source_message_ids', 'edit_intended', 'input_images')
+    @tool.handler.call(args.merge('edit_source' => true), ctx)
+    assert_equal 'inline', last_params.fetch('input_images').first['data']
+  end
+
+  def test_harness_refuses_incompatible_model_without_fallback
+    add_photos(11, 12)
+    ctx = { chat_id: CHAT, user: @user, harness: true }
+    args = { 'prompt' => 'Mix', 'source_message_ids' => [11, 12], 'model' => 'wan-2.7' }
+    assert_equal 'failed', @tool.handler.call(args, ctx).action_status
+    assert_equal 'failed', @tool.handler.call(args.merge('model' => 'unknown'), ctx).action_status
+    assert_equal 'failed', @tool.handler.call({ 'prompt' => 'Edit', 'edit_source' => true }, ctx).action_status
+    refute BackgroundTask.where(chat_id: CHAT, task_type: 'image_generate').exists?
+  end
+
   def test_valid_model_key_persisted
     result = call_tool('prompt' => 'кот', 'model' => 'wan-2.7')
     assert_equal 'wan-2.7', last_params['model']

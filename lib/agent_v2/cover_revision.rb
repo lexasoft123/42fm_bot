@@ -6,6 +6,29 @@ module AgentV2
     REPLACEABLE = %w[title lyrics topic instrumental vocal_gender negative_tags].freeze
     REQUEST = /\A(?:бот[,!]?\s+)?(?:(?:давай|пожалуйста|please)[, ]+)?(?:переделай|сделай|измени|переиграй|перезапиши|запиши|запусти|сгенерируй|повтори|добавь|убери|усложни|упрости|попробуй|доработай|переработай|замени|revise|redo|remake|make|change|add|remove|try|generate)\b/i
 
+    # A Telegram reply selects an asset, never a new operation.
+    CONTROL = /\A\/cover ([1-9]\d{0,17})\z/
+    def self.for_reply(options, feedback_id: nil)
+      return if options.dig(:audio, :source) == :message
+      text = options.fetch(:text).strip
+      reply = options[:reply_to_message_id]
+      rows = Message.where(chat_id: options[:chat_id]).where('message_id < ?', options[:message_id])
+      if options[:forum_chat] || options[:private_chat] || options[:forum_thread_id]
+        rows = rows.where(message_thread_id: options[:forum_thread_id])
+      end
+      if feedback_id
+        feedback = rows.where('created_at >= ?', 30.minutes.ago).find_by(
+          role: 'user', message_id: feedback_id, user_uid: options[:requester_uid],
+          forwarded: [nil, false], edited_at: nil)
+        return unless feedback && (!reply || reply == feedback.reply_to_message_id)
+        reply, text = feedback.reply_to_message_id, feedback.body
+      end
+      return unless reply
+      target = rows.find_by(role: 'bot', message_id: reply)
+      return unless target && !target.forwarded
+      resolve(options.merge(reply_to_message_id: reply), rows, target, text, nil, feedback&.message_id)
+    end
+
     def self.lookup(options)
       return unless options && options[:audio]&.dig(:source) != :message
       text = options[:text].to_s.strip
@@ -39,6 +62,11 @@ module AgentV2
         target = rows.where(role: 'bot').where.not(bg_task_external_id: [nil, '']).order(message_id: :desc).first
       end
 
+      resolve(options, rows, target, text, number, confirmation_id)
+    end
+
+    def self.resolve(options, rows, target, text, number, confirmation_id)
+      chat, uid, topic, reply = options.values_at(:chat_id, :requester_uid, :forum_thread_id, :reply_to_message_id)
       jobs = BackgroundTask.where(chat_id: chat, task_type: 'suno_cover_audio', status: 'done')
       if number
         return unless number.to_i.between?(1, 2**63 - 1)
@@ -50,7 +78,7 @@ module AgentV2
       end
       if target&.role == 'bot' && target.bg_task_external_id.present?
         jobs = jobs.where(external_id: target.bg_task_external_id)
-      elsif reply && !confirmation_id
+      elsif reply && (!confirmation_id || options[:engine] == 'harness')
         origin = target&.role == 'bot' ? target.reply_to_message_id : target&.message_id
         return unless origin
         jobs = BackgroundTask.agent_media_for_message(chat, origin).merge(jobs)

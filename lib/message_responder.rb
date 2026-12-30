@@ -100,7 +100,12 @@ class MessageResponder
     return if TelegramReplyProgress.delivering?(@chat_id, message.message_id)
     return if (already_saved || message.edit_date) && already_answered?
     return if acknowledge_replayed_media
-    unless message.edit_date
+    ctx = CommandContext.new(
+      bot: @bot, message: message, user: @user, chat_id: @chat_id, radio: @radio,
+      reply_master: @reply_master, bot_mention: @bot_mention, agent_engine: Agent.engine_for(@chat_id)
+    )
+    direct = !ctx.harness? || ctx.direct_request?
+    if direct && !message.edit_date
       return if maybe_handle_admin_input
       process_voice_message if message.voice && !super_admin_awaiting_input?
     end
@@ -109,21 +114,9 @@ class MessageResponder
     if text.nil? && TelegramVisualAttachment.present?(message) && Commands::GptChat.addressed?(message)
       text = TelegramVisualAttachment::DEFAULT_PROMPT
     end
-    return run_pending_audio_followup unless text
+    return direct && run_pending_audio_followup(ctx) unless text
 
-    cmd = UnicodeUtils.downcase(text)
-
-    ctx = CommandContext.new(
-      bot: @bot,
-      message: @message,
-      user: @user,
-      chat_id: @chat_id,
-      radio: @radio,
-      reply_master: @reply_master,
-      cmd: cmd,
-      bot_mention: @bot_mention
-    )
-
+    ctx.cmd = UnicodeUtils.downcase(text)
     deliver_response(dispatch(ctx))
   rescue => e
     report_response_error(e)
@@ -271,32 +264,39 @@ class MessageResponder
   # through GptChat with this message's file as the source. Voice notes don't
   # count (process_voice_message owns them); anything else keeps the
   # "no text → no reply" behavior.
-  def run_pending_audio_followup
+  def run_pending_audio_followup(ctx)
     return unless message.chat&.type == 'private' && @user
     return unless message.audio || message.document&.mime_type&.start_with?('audio/')
     if @async_ai
       return unless PendingAudioRequest.pending?(@chat_id, @user.uid)
 
       @matched_command = Commands::GptChat
-      result = enqueue_answer { |turn| pending_audio_command&.execute(turn: turn) }
+      result = enqueue_answer { |turn| pending_audio_command(ctx)&.execute(turn: turn) }
       return deliver_response(result)
     end
 
-    deliver_response(pending_audio_command&.execute)
+    deliver_response(pending_audio_command(ctx)&.execute)
   end
 
-  def pending_audio_command
+  def pending_audio_command(ctx)
     entry = PendingAudioRequest.take(@chat_id, @user.uid)
     return unless entry
+    if ctx.harness?
+      # PendingAudioRequest is keyed by chat and user. Verify the origin in
+      # storage before replaying it with an attachment from this DM topic.
+      return unless entry[:message_id].to_i.positive? && entry[:message_id] < message.message_id
+      return unless Message.exists?(chat_id: @chat_id, role: 'user', user_uid: @user.uid,
+                                    message_id: entry[:message_id], message_thread_id: message.message_thread_id,
+                                    forwarded: [nil, false], edited_at: nil)
+    end
 
     LOGGER.info "[chat=#{@chat_id}] #{self.class.name}#respond: audio follow-up for pending #{entry[:tool]} request"
-    ctx = CommandContext.new(bot: @bot, message: @message, user: @user, chat_id: @chat_id,
-                             radio: @radio, reply_master: @reply_master, cmd: entry[:text])
+    ctx.cmd = entry[:text]
     Commands::GptChat.new(ctx)
   end
 
   def dispatch(ctx)
-    registry = @dispatch_mention_edit ? [Commands::GptChat] : Commands::REGISTRY
+    registry = @dispatch_mention_edit ? [Commands::GptChat] : Commands.registry_for(ctx)
     registry.each do |klass|
       command = klass.new(ctx)
       if command.match?
@@ -304,6 +304,10 @@ class MessageResponder
 
         LOGGER.info "[chat=#{@chat_id}] #{self.class.name}#dispatch: matched #{klass.name}"
         @matched_command = klass
+        if ctx.harness? && AudioAttachment.forum?(message) && Commands::CHAT_WIDE.include?(klass)
+          return CommandResult.text('Эта команда работает со всем чатом и недоступна в темах.',
+                                    reply_to_message_id: message.message_id)
+        end
         if @async_ai && klass == Commands::GptChat
           return enqueue_answer { |turn| command.execute(turn: turn) }
         end

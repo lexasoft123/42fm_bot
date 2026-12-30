@@ -38,7 +38,7 @@ module Agent
     TEXT_ONLY_REQUEST = /\A\s*(?:(?:бот|пожалуйста|please)[,\s]+)*(?:переведи(?:те)?|объясни(?:те)?|что значит|как (?:сказать|перевести|переводится)|что означает|translate|explain|what does|how (?:(?:do|would) you|to) (?:say|translate))\b/i
 
     def image_request_unanswered?
-      return false unless @user_initiated
+      return false unless @user_initiated && @tools_enabled && !@excluded_tools.include?('generate_image')
       return false if existing_photo_lookup?
       return false if @text.nil? || @text.empty?
       draw_requested? || direct_image_edit_request?
@@ -62,32 +62,8 @@ module Agent
       prose.match?(DRAW_DIRECTIVE)
     end
 
-    def dispatch_direct_image_edit
-      dispatch_direct_image_request(force_edit: true)
-    end
-
-    def dispatch_direct_image_request(force_edit: false)
-      if @photo_source_present && !source_image_available? && !@tool_ctx[:photo_source_message_id] && !photo_lookup_requested?
-        @route_rejected = true
-        return 'Не удалось загрузить исходное фото. Пришли его ещё раз.'
-      end
-      args = { 'prompt' => @text, 'edit_source' => true }
-      args.delete('edit_source') unless force_edit || source_image_available? || @photo_source_present
-      model = ImageGen::Catalog.requested_key(@text)
-      args['model'] = model if model
-      mode = args['edit_source'] ? 'image-edit' : 'image-generation'
-      alog :warn, "direct #{mode} fallback: model returned no tool call; " \
-                  "dispatching generate_image#{model ? " model=#{model}" : ''}"
-      execute_tool('generate_image', args, native: true)
-    end
-
     def source_image_available?
       @image.is_a?(Hash) && @image[:data]
-    end
-
-    def direct_image_error_nudge(result)
-      "Прямая попытка вызвать generate_image завершилась ошибкой: #{result}. " \
-        'Учти эту ошибку и дай пользователю нормальный ответ или выбери другой доступный подход.'
     end
 
     def image_call_nudge_text

@@ -9,7 +9,8 @@ module Commands
     def execute
       return admin_denied unless admin?
 
-      content = cmd.match(PATTERN)[:content].strip
+      original = @ctx.harness? ? (message.text || message.caption) : cmd
+      content = original.match(PATTERN)[:content].strip
       topic   = content.split(/\s+/).first(4).join(' ')
 
       KnowledgeBase.add(topic: topic, content: content, chat_id: chat_id, source: 'manual')

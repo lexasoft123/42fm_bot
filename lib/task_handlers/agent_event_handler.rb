@@ -166,11 +166,18 @@ class AgentEventHandler
       return [text, true]
     end
 
-    user_text = build_event_prompt(event_type, summary, parent_task_type: p['parent_task_type'])
     engine = Agent.engine_for(task.chat_id)
+    harness = defined?(AgentV2::Harness) && engine == AgentV2::Harness
+    user_text = if harness
+      JSON.generate(event: event_type, details: summary.first(600), parent_task_id: task.parent_task_id)
+    else
+      build_event_prompt(event_type, summary, parent_task_type: p['parent_task_type'])
+    end
     # A missing topic ID may mean General. Older event payloads don't say which.
     scoped = engine != Agent::Runner && (forum_thread_id.present? || !%w[private group].include?(Chat.find(task.chat_id).chat_type))
-    context = if scoped
+    context = if harness
+      '[]'
+    elsif scoped
       get_chat_context(task.chat_id, thread_id: forum_thread_id, forum_chat: true)
     else
       get_chat_context(task.chat_id, thread_id: forum_thread_id)
@@ -178,14 +185,14 @@ class AgentEventHandler
     runner = engine.new(
       text: user_text,
       context: context, forum_chat: scoped,
-      knowledge: scoped ? '' : get_relevant_knowledge(summary, task.chat_id),
+      knowledge: scoped || harness ? '' : get_relevant_knowledge(summary, task.chat_id),
       radio: nil,
       chat_id: task.chat_id,
       user: synthetic_event_user,
       api: api,
       forum_thread_id: forum_thread_id,
       tools_enabled: event_type != 'runtime_error',
-      excluded_tools: event_excluded_tools(event_type, summary),
+      excluded_tools: harness ? [] : event_excluded_tools(event_type, summary),
       persist_deferred_intents: !image_failure_event?(event_type),
       report_errors: event_type != 'runtime_error',
       user_initiated: false
@@ -200,7 +207,7 @@ class AgentEventHandler
                   "using deterministic fallback: #{e.class}: #{Agent::ErrorReporter.sanitize(e.message)}"
       fallback_text(event_type, p['parent_task_id'])
     end
-    if text.nil? || text.strip.empty? || text == 'жпт не жпт' || text =~ /\A\s*\(skip\)\s*\z/i
+    if text.blank? || (!harness && (text == 'жпт не жпт' || text.match?(/\A\s*\(skip\)\s*\z/i)))
       text = fallback_text(event_type, p['parent_task_id'])
       unless text
         LOGGER.info "[chat=#{task.chat_id}] AgentEventHandler[#{task.id}]: agent chose silence"

@@ -1,5 +1,6 @@
 require_relative 'agent_event_emitter'
 require_relative 'suno_delivery'
+require_relative 'suno_submission'
 require_relative '../media_download'
 
 # Handles `suno_wav_convert` tasks: fetch the audio_id for a given clip of
@@ -15,11 +16,10 @@ class SunoWavConvertHandler
   include AgentEventEmitter
   include MediaDownload
   include SunoDelivery
-
-  MAX_SUBMIT_FAILURES    = 3
-  MAX_GENERATION_RETRIES = 3
+  include SunoSubmission
 
   def call(task, api)
+    return unknown_suno_submit(task) if unresolved_suno_submission?(task)
     return persist_wav_receipt(task) if suno_delivery_receipt(task)
     return deliver_cached_wav(task, api) if suno_delivery_result(task)
     task.external_id.nil? ? submit(task, api) : poll_and_deliver(task, api)
@@ -39,42 +39,19 @@ class SunoWavConvertHandler
     audio_id = p['audio_id'].to_s
     if audio_id.empty?
       ids = SunoClient.new.fetch_audio_ids(source_task_id)
-      idx = (p['clip_index'] || 1).to_i.clamp(1, [ids.size, 1].max)
-      audio_id = ids[idx - 1].to_s
+      idx = p.fetch('clip_index', 1)
+      audio_id = ids[idx - 1].to_s if [1, 2].include?(idx)
       if audio_id.empty?
         LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: cannot resolve audio_id for requested clip_index=#{idx}"
         mark_failed_and_notify(task, api, 'wav_unknown_audio_id')
         return :failed
       end
-      p['audio_id'] = audio_id
-      ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
+      p['audio_id'] = audio_id # persisted with the submission claim
     end
 
-    begin
-      wav_task_id = SunoClient.new.convert_to_wav(task_id: source_task_id, audio_id: audio_id)
-    rescue => e
-      # Permanent Suno rejection: fail now with the detail rather than
-      # re-raising into TaskRunner's raw "Ошибка: …" (no agent_event).
-      if TaskRunner.permanent_error?(e)
-        mark_failed_and_notify(task, api, 'wav_submit_rejected', error_detail: e.message)
-        return :failed
-      end
-      attempts = (p['submit_failures'] || 0) + 1
-      p['submit_failures'] = attempts
-      if attempts >= MAX_SUBMIT_FAILURES
-        ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
-        LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submit_failures=#{attempts} (max #{MAX_SUBMIT_FAILURES}), giving up: #{safe_suno_detail(e.message)}"
-        mark_failed_and_notify(task, api, 'wav_submit_failed_after_retries')
-        return :failed
-      end
-      ActiveRecord::Base.connection_pool.with_connection { task.mark_retrying!(params: p.to_json) }
-      LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submit_failures=#{attempts}/#{MAX_SUBMIT_FAILURES} — will retry: #{safe_suno_detail(e.message)}"
-      raise e
+    submit_suno_once(task, api, prefix: 'wav_') do
+      SunoClient.new.convert_to_wav(task_id: source_task_id, audio_id: audio_id)
     end
-
-    LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submitted wav-convert"
-    ActiveRecord::Base.connection_pool.with_connection { task.update!(external_id: wav_task_id) }
-    :pending
   end
 
   def poll_and_deliver(task, api)
@@ -82,22 +59,9 @@ class SunoWavConvertHandler
     LOGGER.debug "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: poll attempt #{task.attempts + 1}/#{task.max_attempts} → #{result.is_a?(Hash) && result[:wav_url] ? 'wav ready' : safe_suno_detail(result.inspect)}"
 
     case result
-    when :pending
+    when :pending, :retry
+      # Empty success can be transient. Keep polling the same paid job.
       :pending
-    when :retry
-      # SUCCESS but no url — Suno worker hiccup; re-submit fresh.
-      p = task.params_hash
-      retries = (p['generation_retries'] || 0) + 1
-      p['generation_retries'] = retries
-      LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: Suno transient failure for #{task.external_id} (retry #{retries}/#{MAX_GENERATION_RETRIES})"
-      if retries <= MAX_GENERATION_RETRIES
-        ActiveRecord::Base.connection_pool.with_connection do
-          task.mark_retrying!(external_id: nil, params: p.to_json)
-        end
-        return :pending
-      end
-      mark_failed_and_notify(task, api, 'wav_failed_after_retries')
-      :failed
     when :failed
       mark_failed_and_notify(task, api, 'wav_failed')
       :failed

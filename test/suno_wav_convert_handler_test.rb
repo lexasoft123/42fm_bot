@@ -1,5 +1,6 @@
 require_relative 'test_helper'
 require 'tempfile'
+require 'minitest/mock'
 require 'telegram/bot'
 LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
 
@@ -100,22 +101,35 @@ class SunoWavConvertHandlerTest < BotTest
   end
 
 
-  def test_empty_success_resubmit_uses_canonical_retry_lifecycle
+  def test_empty_success_keeps_polling_the_same_wav
     task = make_task
-    assert_equal :pending, stub_poll(:retry) { @handler.send(:poll_and_deliver, task, @api) }
-    persisted = BackgroundTask.find(task.id)
-    assert_nil persisted.external_id
-    assert_equal 'retrying', persisted.lifecycle_phase
-    assert_equal 1, persisted.retry_count
-    assert_equal 1, persisted.params_hash['generation_retries']
+    original = task.external_id
+    2.times { assert_equal :pending, stub_poll(:retry) { @handler.call(task.reload, @api) } }
+    assert_equal original, task.reload.external_id
+    assert_equal 0, task.retry_count
   end
+
+  def test_missing_provider_id_marks_wav_unknown_and_blocks_reentry
+    task = make_task
+    task.update!(external_id: nil)
+    client = Object.new
+    submits = []
+    client.define_singleton_method(:convert_to_wav) { |**payload| submits << payload; ' ' }
+    SunoClient.stub(:new, client) do
+      2.times { TaskRunner.new(@api).process_one(task.id) }
+    end
+    assert_equal 1, submits.length
+    assert_equal 'submit_outcome_unknown', task.reload.result_hash['error']
+    assert_equal 1, BackgroundTask.where(parent_task_id: task.id, task_type: 'failure_notice').count
+  end
+
   def test_permanent_submit_rejection_fails_now_with_agent_event
     task = BackgroundTask.create!(
       task_type: 'suno_wav_convert', chat_id: CHAT, max_attempts: 60,
       params: { source_task_id: 'src-1', source_title: 'X', clip_index: 1, audio_id: 'aud-1', user_uid: 1 }.to_json
     )
     stub = Object.new
-    stub.define_singleton_method(:convert_to_wav) { |**_| raise 'Suno /api/v1/wav/generate failed: 429 insufficient credits' }
+    stub.define_singleton_method(:convert_to_wav) { |**_| raise SunoClient::SubmitError.new(429, 'Suno /api/v1/wav/generate failed: 429 insufficient credits') }
     SunoClient.singleton_class.send(:alias_method, :__new_perm, :new)
     SunoClient.singleton_class.send(:define_method, :new) { stub }
     result = @handler.send(:submit, task, @api)

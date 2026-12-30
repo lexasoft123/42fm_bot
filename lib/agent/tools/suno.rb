@@ -2,6 +2,7 @@ require 'json'
 require 'digest'
 require_relative 'task_status'
 require_relative '_suno_title'
+require_relative '_suno_harness_brief'
 require_relative '../song_revision'
 require_relative '_suno_language_rule'
 require_relative '../../pending_audio_request'
@@ -86,6 +87,53 @@ module SunoSongBrief
     '[]'
   end
 
+  def enqueue(ctx, brief, revision_key: nil, prompt_context: '[]', model: brief[:model])
+    title = brief[:title]
+    keep_take = brief[:cover_source]
+    if ctx[:verified_sources]
+      brief[:verified_sources] = ctx[:verified_sources]
+      brief[:verified_fact_refs] = ctx[:verified_fact_refs] if ctx[:verified_fact_refs]
+      brief[:verified_request] = ctx[:verified_request] if ctx[:verified_request]
+      brief[:verified_kind] = ctx[:verified_kind]
+    end
+    if !revision_key && (source_id = ctx[:song_brief_id])
+      original = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_generate')
+                               .where('song_request_key LIKE ?', "#{Integer(source_id)}:%").order(:id).last
+      return SunoSongBrief.existing_receipt(original) if original
+    end
+    key = SunoSongBrief.request_key(ctx, brief, revision_key)
+    if key && (previous = BackgroundTask.find_by(chat_id: ctx[:chat_id], song_request_key: key))
+      return SunoSongBrief.existing_receipt(previous)
+    end
+    role = ctx[:user]&.role
+    if !ctx[:media_queue] && RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
+      reply = RateLimiter.reply(ctx[:chat_id], 'suno', role: role)
+      return Agent::ToolResult.action(status: :failed, action: 'compose_song',
+        user_text: "#{reply} Повтори полный запрос на песню, когда освободится лимит.")
+    end
+    PendingAudioRequest.clear_for(ctx)
+    task = BackgroundTask.enqueue_agent_media!(ctx, task_type: 'suno_generate', max_attempts: 60,
+      song_request_key: key, params: brief.merge(prompt_context: prompt_context,
+        forum_thread_id: ctx[:forum_thread_id], user_uid: ctx[:user]&.uid))
+    return SunoSongBrief.existing_receipt(task) if key && !task.previously_new_record?
+
+    label = title ? "Песня «#{title}»" : 'Песня'
+    suffix = brief[:with_cover_art] == true ? ' (после песни придёт обложка)' : ''
+    if keep_take
+      suffix += ' Возьму выбранный дубль за основу. Suno может изменить аранжировку.'
+    elsif brief[:score_cover]
+      suffix += ' Передам партитуру в Suno как образец и пришлю оба дубля без обработки. Исполнение может отличаться от нот.'
+    elsif brief[:midi] && !brief[:instrumental]
+      suffix += ' Suno при работе с MIDI может изменить слова и ритм.'
+    end
+    suffix += ' Для MIDI выбрана V6_WILD.' if brief[:midi] && brief[:model] != model
+    Agent::ToolResult.action(
+      status: :queued, action: 'compose_song', task_id: task.id, task_type: task.task_type,
+      phase: :queued, delivery: :pending,
+      user_text: "#{label} поставлена в очередь генерации и скоро будет отправлена в чат#{suffix}"
+    )
+  end
+
   def source_song(ctx, message_id)
     rows = Message.where(chat_id: ctx[:chat_id])
     rows = rows.where(message_thread_id: ctx[:forum_thread_id]) if ctx[:forum_chat] || ctx[:forum_thread_id]
@@ -129,6 +177,12 @@ Agent::ToolRegistry.register(
     'with_cover_art' => { type: 'boolean', description: 'true только по просьбе добавить обложку.' },
   },
   handler: ->(args, ctx) {
+    if ctx[:harness]
+      brief = SunoSongBrief.harness_brief(args, ctx)
+      next brief unless brief.is_a?(Hash)
+      next SunoSongBrief.enqueue(ctx, brief)
+    end
+
     revision = ctx[:song_revision]
     request = revision ? revision.fetch(:request) : ctx[:request_text].to_s
     instrumental = !revision && args['instrumental'] == true
@@ -252,47 +306,6 @@ Agent::ToolRegistry.register(
     brief[:performance_only] = true if prior_lyrics && (revision || args['performance_only'] == true)
     brief[:revision_language_change] = true if prior_lyrics && args['revision_language_change'] == true
     brief[:max_mode] = true if max_mode
-    if ctx[:verified_sources]
-      brief[:verified_sources] = ctx[:verified_sources]
-      brief[:verified_fact_refs] = ctx[:verified_fact_refs] if ctx[:verified_fact_refs]
-      brief[:verified_request] = ctx[:verified_request] if ctx[:verified_request]
-      brief[:verified_kind] = ctx[:verified_kind]
-    end
-    if !revision_key && (source_id = ctx[:song_brief_id])
-      original = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_generate')
-                               .where('song_request_key LIKE ?', "#{Integer(source_id)}:%").order(:id).last
-      next SunoSongBrief.existing_receipt(original) if original
-    end
-    key = SunoSongBrief.request_key(ctx, brief, revision_key)
-    if key && (previous = BackgroundTask.find_by(chat_id: ctx[:chat_id], song_request_key: key))
-      next SunoSongBrief.existing_receipt(previous)
-    end
-    role = ctx[:user]&.role
-    if !ctx[:media_queue] && RateLimiter.exceeded?(ctx[:chat_id], 'suno', role: role)
-      reply = RateLimiter.reply(ctx[:chat_id], 'suno', role: role)
-      next Agent::ToolResult.action(status: :failed, action: 'compose_song',
-        user_text: "#{reply} Повтори полный запрос на песню, когда освободится лимит.")
-    end
-    PendingAudioRequest.clear_for(ctx)
-    task = BackgroundTask.enqueue_agent_media!(ctx, task_type: 'suno_generate', max_attempts: 60,
-      song_request_key: key, params: brief.merge(prompt_context: prompt_context,
-        forum_thread_id: ctx[:forum_thread_id], user_uid: ctx[:user]&.uid))
-    next SunoSongBrief.existing_receipt(task) if key && !task.previously_new_record?
-
-    label = title ? "Песня «#{title}»" : 'Песня'
-    suffix = args['with_cover_art'] == true ? ' (после песни придёт обложка)' : ''
-    if keep_take
-      suffix += ' Возьму выбранный дубль за основу. Suno может изменить аранжировку.'
-    elsif brief[:score_cover]
-      suffix += ' Передам партитуру в Suno как образец и пришлю оба дубля без обработки. Исполнение может отличаться от нот.'
-    elsif brief[:midi] && !instrumental
-      suffix += ' Suno при работе с MIDI может изменить слова и ритм.'
-    end
-    suffix += ' Для MIDI выбрана V6_WILD.' if brief[:midi] && brief[:model] != model
-    Agent::ToolResult.action(
-      status: :queued, action: 'compose_song', task_id: task.id, task_type: task.task_type,
-      phase: :queued, delivery: :pending,
-      user_text: "#{label} поставлена в очередь генерации и скоро будет отправлена в чат#{suffix}"
-    )
+    SunoSongBrief.enqueue(ctx, brief, revision_key: revision_key, prompt_context: prompt_context, model: model)
   }
 )

@@ -1,5 +1,6 @@
 require_relative 'agent_event_emitter'
 require_relative 'suno_delivery'
+require_relative 'suno_submission'
 require_relative '../media_download'
 require_relative '../telegram_file'
 
@@ -19,13 +20,14 @@ class SunoSeparateVocalsHandler
   include AgentEventEmitter
   include MediaDownload
   include SunoDelivery
+  include SunoSubmission
 
-  MAX_SUBMIT_FAILURES = 3
   MEDIA_GROUP_MAX     = 10 # Bot API sendMediaGroup limit
 
   AUDIO_MIME = { '.mp3' => 'audio/mpeg', '.wav' => 'audio/wav', '.flac' => 'audio/flac', '.m4a' => 'audio/mp4' }.freeze
 
   def call(task, api)
+    return unknown_suno_submit(task) if unresolved_suno_submission?(task)
     return persist_stem_receipts(task) if suno_delivery_receipt(task)
     return deliver_cached_stem_batch(task, api) if suno_delivery_result(task)
     task.external_id.nil? ? submit(task, api) : poll_and_deliver(task, api)
@@ -50,53 +52,25 @@ class SunoSeparateVocalsHandler
 
     if audio_url.empty? && audio_id.empty?
       ids = SunoClient.new.fetch_audio_ids(source_task_id)
-      idx = (p['clip_index'] || 1).to_i.clamp(1, [ids.size, 1].max)
-      audio_id = ids[idx - 1].to_s
+      idx = p.fetch('clip_index', 1)
+      audio_id = ids[idx - 1].to_s if [1, 2].include?(idx)
       if audio_id.empty?
         LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: cannot resolve audio_id for requested clip_index=#{idx}"
         mark_failed_and_notify(task, api, 'separation_unknown_audio_id')
         return :failed
       end
-      p['audio_id'] = audio_id
-      ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
+      p['audio_id'] = audio_id # persisted with the submission claim
     end
 
-    begin
-      sep_task_id = SunoClient.new.separate_vocals(
+    submit_suno_once(task, api, prefix: 'separation_') do
+      SunoClient.new.separate_vocals(
         type:      p['type'],
         audio_url: audio_url.empty? ? nil : audio_url,
         task_id:   audio_url.empty? ? source_task_id : nil,
         audio_id:  audio_url.empty? ? audio_id : nil,
         stem_name: p['stem_name']
       )
-    rescue ArgumentError => e
-      LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: invalid separation params: #{safe_suno_detail(e.message)}"
-      mark_failed_and_notify(task, api, 'separation_invalid_params', error_detail: e.message)
-      return :failed
-    rescue => e
-      # Permanent Suno rejection (bad input, out of credits, …): fail with
-      # the detail now instead of letting TaskRunner post a raw "Ошибка:"
-      # that skips the agent_event. The message is already URL-redacted.
-      if TaskRunner.permanent_error?(e)
-        mark_failed_and_notify(task, api, 'separation_submit_rejected', error_detail: e.message)
-        return :failed
-      end
-      attempts = (p['submit_failures'] || 0) + 1
-      p['submit_failures'] = attempts
-      if attempts >= MAX_SUBMIT_FAILURES
-        ActiveRecord::Base.connection_pool.with_connection { task.update!(params: p.to_json) }
-        LOGGER.error "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submit_failures=#{attempts} (max #{MAX_SUBMIT_FAILURES}), giving up: #{safe_suno_detail(e.message)}"
-        mark_failed_and_notify(task, api, 'separation_submit_failed_after_retries', error_detail: e.message)
-        return :failed
-      end
-      ActiveRecord::Base.connection_pool.with_connection { task.mark_retrying!(params: p.to_json) }
-      LOGGER.warn "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submit_failures=#{attempts}/#{MAX_SUBMIT_FAILURES} — will retry: #{safe_suno_detail(e.message)}"
-      raise e
     end
-
-    LOGGER.info "[chat=#{task.chat_id}] #{self.class.name}[#{task.id}]: submitted #{p['type']}"
-    ActiveRecord::Base.connection_pool.with_connection { task.update!(external_id: sep_task_id) }
-    :pending
   end
 
   def poll_and_deliver(task, api)

@@ -1,5 +1,6 @@
 require_relative 'agent_event_handler'
 require_relative '../agent_v2'
+require_relative '../agent_v2/harness'
 require_relative '../radio'
 
 # Reuse event delivery checkpoints, but never run with a synthetic event identity.
@@ -33,8 +34,10 @@ class AgentWakeupHandler < AgentEventHandler
     unless text
       restored = AgentV2::Wakeup.restore(options, task, api)
       if restored
-        runner = AgentV2::Engine.new(**restored)
-        text = runner.telegram_answer(runner.run)
+        engine = params['engine'] == 'harness' ? AgentV2::Harness : AgentV2::Engine
+        runner = engine.new(**restored)
+        text = runner.run
+        text = runner.telegram_answer(text) if runner.respond_to?(:telegram_answer)
       else
         text = 'Не удалось загрузить исходное фото. Повтори запрос ответом на фото.'
       end
@@ -43,7 +46,7 @@ class AgentWakeupHandler < AgentEventHandler
       scope.update_all(status: 'cancelled', lifecycle_phase: 'cancelled')
       return [nil, false]
     end
-    if text.blank? || text.strip == '(skip)'
+    if text.blank? || (params['engine'] != 'harness' && text.strip == '(skip)')
       task.mark_done!(replied: false)
       return [nil, false]
     end

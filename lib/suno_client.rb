@@ -105,6 +105,16 @@ class SunoClient
   # Used only when settings carry no `suno.model`. The old 'V4' fallback had
   # tighter limits (lyrics 3000 / style 200 / title 80) than our prompts assume.
   DEFAULT_MODEL = 'V6_1_WILD'
+  RETRYABLE_SUBMIT_CODES = [405, 430, 455].freeze
+  class SubmitError < RuntimeError
+    attr_reader :code
+
+    def initialize(code, message)
+      @code = code
+      super(message)
+    end
+  end
+
   class UnsupportedOptions < ArgumentError; end
   class UnsupportedMaxMode < UnsupportedOptions; end
   MAX_MODE_MODELS = %w[V6 V6_MINI V6_WILD V6_1 V6_1_WILD].freeze
@@ -334,10 +344,10 @@ class SunoClient
   # — the API rejects both at once. `stem_name` only applies to
   # split_stem_advanced. Each call is billed; there is no server-side cache.
   def separate_vocals(type:, audio_url: nil, task_id: nil, audio_id: nil, stem_name: nil)
-    raise ArgumentError, "unknown separation type: #{type.inspect}" unless SEPARATION_TYPES.include?(type)
+    raise UnsupportedOptions, "unknown separation type: #{type.inspect}" unless SEPARATION_TYPES.include?(type)
     body = { type: type, callBackUrl: 'https://example.com/noop' }
     if audio_url.to_s.empty?
-      raise ArgumentError, 'separate_vocals needs audio_url or task_id+audio_id' if task_id.to_s.empty? || audio_id.to_s.empty?
+      raise UnsupportedOptions, 'separate_vocals needs audio_url or task_id+audio_id' if task_id.to_s.empty? || audio_id.to_s.empty?
       body[:taskId]  = task_id
       body[:audioId] = audio_id
     else
@@ -406,7 +416,8 @@ class SunoClient
       query: { taskId: task_id }, headers: headers, timeout: 30)
     return [] unless resp.code == 200
     songs = resp.parsed_response.dig('data', 'response', 'sunoData') || []
-    songs.map { |s| s['id'] }.compact
+    # Preserve missing positions so a request for clip 1 never bills clip 2.
+    songs.map { |s| s['id'] }
   rescue => e
     LOGGER.warn "#{self.class.name} fetch_audio_ids: #{e.class}: #{redact_urls(e.message)}"
     []
@@ -513,12 +524,7 @@ class SunoClient
           model_name: song['modelName'] || song['model_name'] }
       end
     when 'CREATE_TASK_FAILED', 'GENERATE_AUDIO_FAILED'
-      # Suno-side generation failure. Whether resubmitting is worth it depends
-      # on the task type, so the handler decides
-      # (SunoTaskHandler#handle_generation_failure): a song composed from
-      # scratch usually goes through on a fresh job; an uploaded source
-      # (cover / add-vocals) fails again on immediate resubmits. The reason
-      # used to be dropped here — log it and pass it on.
+      # Keep the provider ID and report the terminal error to the worker.
       err_code = data['errorCode']
       err_msg  = data['errorMessage'].to_s.strip
       LOGGER.warn "#{self.class.name}#poll_once #{data['status']}: code=#{err_code.inspect} msg=#{redact_urls(err_msg).inspect}"
@@ -606,12 +612,8 @@ class SunoClient
     raise submit_error(path, parsed && parsed['code'], "No taskId in response#{parsed && parsed['msg'] ? ": #{parsed['msg']}" : ''}")
   end
 
-  # Message format is load-bearing: TaskRunner#process_one classifies a raised
-  # error by regex — `\s5\d{2}[\s{]` transient, `\s4\d{2}[\s{]` permanent.
-  # Permanent codes and 5xx are rendered " <code> " so those regexes see them;
-  # other codes (405 rate limit, 430 call frequency, 455 maintenance) are
-  # rendered "code=<n>" so they are NOT marked permanent and the handler's
-  # submit-failure cap decides. URLs are redacted and the detail is capped.
+  # Workers use the structured code. Preserve the diagnostic format for
+  # pre-submission uploads that may propagate to the generic task runner.
   def submit_error(path, code, detail)
     n = code.to_s[/\A\d+\z/] && code.to_i
     code_part = if n.nil? then nil
@@ -620,7 +622,7 @@ class SunoClient
                 end
     text = redact_urls(detail).gsub(/\s+/, ' ').strip[0, 300]
     msg = ["Suno #{path} failed:", code_part, text].compact.reject(&:empty?).join(' ')
-    text.empty? && code_part ? "#{msg} " : msg # the code must be followed by whitespace for the regexes
+    SubmitError.new(n, text.empty? && code_part ? "#{msg} " : msg)
   end
 
   # Pull stem URLs out of a separation record-info `response`. Named fields

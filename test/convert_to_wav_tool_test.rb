@@ -23,6 +23,26 @@ require_relative '../lib/agent/tools/convert_to_wav'
 class ConvertToWavToolTest < BotTest
   CHAT = -1234567893
 
+  def test_harness_uses_only_the_replied_take_in_scope
+    song = make_song(external_id: 'chosen', title: 'На мосту')
+    params = { forum_thread_id: 7, delivery_receipt: [{ message_id: 501 }, { message_id: 502 }],
+               delivery_result: [{ audio_id: 'first' }, { audio_id: 'second' }] }
+    song.update!(params: params.to_json)
+    Message.create!(role: 'bot', chat_id: CHAT, message_id: 502, message_thread_id: 7,
+                    body: '[песня: На мосту (1/2)]', bg_task_external_id: song.external_id)
+    make_song(external_id: 'other', title: 'Unrelated')
+    ctx = { chat_id: CHAT, user: @user, harness: true, reply_to_message_id: 502, forum_thread_id: 7 }
+    @tool.handler.call({ 'suno_task_id' => 'other' }, ctx)
+    @tool.handler.call({ 'clip_index' => 1 }, ctx)
+    @tool.handler.call({ 'suno_task_id' => 'unknown', 'clip_index' => 1 }, ctx.merge(reply_to_message_id: nil))
+    @tool.handler.call({ 'suno_task_id' => 'chosen', 'clip_index' => 1 }, ctx.merge(reply_to_message_id: nil, forum_thread_id: 8))
+    @tool.handler.call({}, ctx.merge(reply_to_message_id: nil, forum_thread_id: nil))
+    refute BackgroundTask.pending.exists?
+    result = @tool.handler.call({}, ctx)
+    assert_equal 'queued', result.action_status
+    assert_equal ['chosen', 2, 'second'], BackgroundTask.pending.sole.params_hash.values_at('source_task_id', 'clip_index', 'audio_id')
+  end
+
   def test_native_score_cover_uses_provider_source
     song = make_song(external_id: 'native-cover', title: 'Луна')
     song.update!(params: { score_cover: true,

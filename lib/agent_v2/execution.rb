@@ -1,0 +1,278 @@
+require_relative 'operations'
+
+module AgentV2
+  # The catalog is only a projection. Authorization runs again on the final
+  # operation, including calls fabricated by a provider or replayed after edits.
+  class Execution
+    include Operations
+
+    PUBLIC_READS = %w[calculate radio_current_track radio_listeners radio_queue].freeze
+    NETWORK = %w[google_search fetch_page weather horoscope].freeze
+    OPEN_RESULTS = (PUBLIC_READS + NETWORK + ['load_skill']).freeze
+    LIMITED = %w[knowledge_add knowledge_delete remember forget set_rule repeal_rule challenge_rule court_rule].freeze
+    MAX_RESULT = 12_000
+    attr_reader :images, :receipts
+    attr_writer :private_input
+
+    def initialize(options, context, metrics, checkpoint)
+      @options, @ctx, @metrics, @checkpoint = options, context, metrics, checkpoint
+      @user, @chat, @text = context.values_at(:user, :chat_id, :request_text)
+      @excluded = Array(options[:excluded_tools]).map(&:to_s)
+      @interactive = context[:user_initiated] && !options[:wakeup] && !options[:forwarded] &&
+        options[:requester_uid].to_i.positive? && options[:requester_uid] == @user&.uid
+      @refs, @images, @receipts, @executed, @references = {}, [], {}, {}, {}
+      @memory = Memory.new(@chat, @refs)
+      @sources = Agent::ReadDependencies.new
+      @user_urls = URI::DEFAULT_PARSER.extract(@text, %w[http https])
+      @urls = @user_urls.dup
+      @outputs = {}
+      @prerequisites = {}
+      @control = @text.strip.match(CoverRevision::CONTROL)
+      if @interactive && options[:message_id].to_i.positive? && !@excluded.include?('cover_audio')
+        @ctx[:cover_revision] = CoverRevision.for_reply(options, feedback_id: @control && @control[1].to_i)
+      end
+    end
+
+    def invalid_confirmation?
+      @control && !@ctx[:cover_revision]&.confirmation_id
+    end
+
+    def current?
+      @memory.current?
+    end
+
+    def revise!
+      @corrected = true
+      @private_input = true
+      @ctx.delete(:cover_revision)
+      @images.clear
+      @refs.clear
+      @urls.clear
+    end
+
+    def discovery(conversation, api_type)
+      names = eligible
+      Discovery.new(conversation, names, []) do |name|
+        case name
+        when 'load_skill' then Skills.definition(conversation)
+        when Wakeup::NAME then Wakeup.definition(conversation)
+        else
+          tool = Agent::ToolRegistry.find(name)
+          definition = Agent::ToolRegistry.definition_for(tool, api_type: api_type)
+          fields = (definition[:input_schema] || definition.dig(:function, :parameters))[:properties]
+          if defined?(SunoSource::DESCRIPTIONS) && SunoSource::DESCRIPTIONS.key?(name)
+            (definition[:function] || definition)[:description] = SunoSource::DESCRIPTIONS.fetch(name)
+          elsif name == 'generate_image' && defined?(ImageGen::HARNESS_DESCRIPTION)
+            (definition[:function] || definition)[:description] = ImageGen::HARNESS_DESCRIPTION
+            fields.fetch('prompt')[:description] = ImageGen::HARNESS_PROMPT_DESCRIPTION
+          elsif name == 'compose_song' && defined?(SunoSongBrief::HARNESS_STYLE_DESCRIPTION)
+            fields.fetch('music_requirements')[:description] = SunoSongBrief::HARNESS_STYLE_DESCRIPTION
+            fields.fetch('model')[:description] = SUNO_MODEL_PARAM[:description]
+          elsif name == 'google_search' && !writable?
+            fields['media_type'][:enum] = ['text']
+          elsif name == 'cover_audio' && @ctx[:cover_revision]
+            fields['replace_fields'] = { type: 'array', items: { type: 'string', enum: CoverRevision::REPLACEABLE },
+              description: 'Поля, которые пользователь прямо попросил изменить. Остальные наследуются.' }
+          end
+          definition
+        end
+      end
+    end
+
+    def batch(calls, catalog)
+      calls.each do |call|
+        name = call[:name]
+        label = catalog.offered?(name) ? name : 'unavailable'
+        @metrics[:attempted][label] += 1
+      end
+      errors = calls.map { |c| catalog.reject_reason(c[:name], c[:input]) }
+      if errors.any?
+        return errors.map { |error| deny(error || 'invalid_batch') }
+      end
+      if calls.size > 1 && calls.any? { |c| !read?(c[:name], c[:input]) }
+        return calls.map { deny('call_effects_separately') }
+      end
+      return parallel(calls) if parallel?(calls)
+
+      calls.map { |c| execute(c[:name], c[:input]) }
+    end
+
+    private
+
+    def writable?
+      @interactive && !@corrected && @options[:message_id].to_i.positive?
+    end
+
+    def read?(name, input)
+      return true if name == 'load_skill'
+      return %w[text reference].include?(input['media_type']) if name == 'google_search'
+
+      %i[read external_read].include?(Agent::ToolRegistry.find(name)&.effect)
+    end
+
+    def eligible
+      return [] unless @options.fetch(:tools_enabled, true)
+      names = Agent::ToolRegistry.available_for(user_role: @user&.role, exclude_names: @excluded).map(&:name)
+      names -= %w[radio_current_track radio_queue radio_listeners radio_history radio_meta radio_request radio_remove] unless @ctx[:radio]
+      return writable? && !invalid_confirmation? ? names & ['cover_audio'] : [] if @control
+      return names & PUBLIC_READS unless @interactive || @options[:wakeup]
+
+      names -= %w[cancel_task get_random_phrase]
+      names.delete('inspect_bot_state') if @memory.restricted?(@ctx) || @options[:wakeup]
+      names.delete('generate_video') unless defined?(VideoGen) && VideoGen.enabled?
+      names.delete('view_image') unless @ctx[:can_view_image]
+      names -= Memory::LOOKUPS + LIMITED if @memory.restricted?(@ctx)
+      names -= HindsightMemory::TOOLS unless HindsightMemory.available_for_lookup?(@chat) && !HindsightMemory.fact_search?(@chat)
+      names -= NETWORK if @corrected || @private_results
+      unless writable?
+        names.select! { |name| read?(name, 'media_type' => 'text') }
+      end
+      names << 'load_skill' if @interactive && !@excluded.include?('load_skill')
+      names << Wakeup::NAME if writable? && !@excluded.include?(Wakeup::NAME)
+      names
+    end
+
+    def deny(reason)
+      @metrics[:denied][reason] += 1
+      JSON.generate(status: reason)
+    end
+
+    def allowed?(name, input)
+      return false unless current? && eligible.include?(name)
+      return false unless read?(name, input) || writable?
+      if name == 'fetch_page'
+        return @urls.include?(input['url']) && WebSearch::PublicFetch.public_url?(input['url'])
+      end
+      if input['upload_url'].present?
+        url = input['upload_url']
+        return false unless @user_urls.include?(url) && WebSearch::PublicFetch.public_url?(url)
+      end
+      return true unless NETWORK.include?(name)
+      query = input['query'] || input['city'] || input['username']
+      return false unless query.is_a?(String) && query.strip.length.between?(1, 600)
+      return true unless @private_input
+
+      @text.include?(query) && (name != 'google_search' || input.dig('routing', 'public_query') == query)
+    end
+
+    def execute(name, input)
+      @checkpoint.call
+      return deny('denied') unless allowed?(name, input)
+      if name == 'load_skill'
+        @metrics[:dispatched][name] += 1
+        return Skills.load(input).to_json
+      end
+      return schedule(input) if name == Wakeup::NAME
+
+      tool = Agent::ToolRegistry.find(name)
+      route = Agent::ToolRouting.parse(@ctx, @text, input.fetch('routing', {}), tool: tool)
+      return deny('invalid_routing') unless route
+      return deny('confirmation_scope') if @control && (route.deliverables || route.source || input['retry_of_task_id'] || input['upload_url'].present? || input['with_cover_art'] || input['max_mode'])
+      args = input.except('routing')
+      if tool.resolve_target
+        resolved = tool.resolve_target.call(args, @ctx)
+        return resolved.user_text if resolved.is_a?(Agent::ToolResult)
+        return deny('target_conflict') unless args.all? { |field, value| value.blank? || resolved[field] == value }
+        args = resolved
+      end
+      if tool.effect == :paid
+        outputs = Array(route.deliverables).map { |id, range| [id, range.begin, range.end] }
+        @outputs[name] ||= outputs
+        return deny('output_conflict') unless @outputs[name] == outputs
+        if name == 'cover_audio' && (revision = @ctx[:cover_revision]) && !revision.confirmation_id
+          @receipts[:confirmation] = "Для платной правки кавера ##{revision.job.id} отправь «бот /cover #{@ctx[:message_id]}»."
+          return deny('confirmation_required')
+        end
+      end
+      scope = [name, *route.deliverable]
+      key = [name, args] if !read?(name, input)
+      key = scope if tool.effect == :paid
+      return @executed[key] if key && @executed.key?(key)
+
+      context = operation_context(tool, args, route, scope)
+      return deny('missing_dependency_or_source') unless context
+      @checkpoint.call
+      return deny('stale') unless current?
+      return deny('unauthorized') if key && !authorized?
+      @executed[key] = JSON.generate(status: 'outcome_unknown') if key
+      @metrics[:dispatched][name] += 1
+      @private_results = true unless OPEN_RESULTS.include?(name)
+      result = invoke(tool, args, context)
+      output = render(name, args, result, context[:media_queue]&.task)
+      if key
+        # A local rejection before queue admission is safe to correct. An
+        # exception or an uncertain result retains the reservation.
+        if context[:media_queue] && !context[:media_queue].task &&
+           (result.is_a?(String) || (result.is_a?(Agent::ToolResult) && result.action_status == 'failed'))
+          @executed.delete(key)
+        else
+          @executed[key] = output
+        end
+      end
+      output
+    rescue MediaQueue::Rejected
+      deny('queue_rejected')
+    rescue StandardError => e
+      LOGGER.warn "[chat=#{@chat}] tool #{name} failed: #{e.class}" if defined?(LOGGER)
+      deny(key ? 'outcome_unknown' : 'tool_failed')
+    end
+
+    def authorized?
+      return false unless writable?
+      if @control
+        revision = @ctx.fetch(:cover_revision)
+        fresh = CoverRevision.for_reply(@options, feedback_id: revision.confirmation_id)
+        return false unless fresh && fresh.job.id == revision.job.id && fresh.feedback == revision.feedback
+      end
+      origin = Wakeup.origin(@options)
+      return false unless origin && !origin.edited_at
+      principal = User.find_by(uid: @user.uid)
+      principal && principal.role == @user.role &&
+        (Chat.where(chat_id: @chat, authorized: true).exists? || (@ctx[:private_chat] && principal.super_admin?))
+    end
+
+    def schedule(input)
+      return deny('unauthorized') unless authorized?
+      task = Wakeup.schedule(@options, input)
+      return deny('schedule_failed') unless task&.run_at
+      @metrics[:dispatched][Wakeup::NAME] += 1
+      @receipts[task.id] = "Таймер установлен. Вернусь к запросу через #{[(task.run_at - Time.now).ceil, 1].max} сек."
+      JSON.generate(status: 'scheduled', task_id: task.id, due: task.run_at.iso8601)
+    end
+
+    def invoke(tool, args, context)
+      progress = @options[:progress]
+      progress.tool_started(tool.name) if progress.respond_to?(:tool_started)
+      result = tool.handler.call(args, context)
+      result
+    ensure
+      if progress.respond_to?(:tool_finished)
+        outcome = result.is_a?(Agent::ToolResult) ? result.action_status&.to_sym : nil
+        progress.tool_finished(tool.name, outcome: outcome || (result ? :finished : :failed))
+      end
+    end
+
+    def render(name, args, result, task)
+      if task&.run_at && task.status == 'pending'
+        @receipts[task.id] = MediaQueue.receipt(task)
+        return JSON.generate(status: 'deferred', task_id: task.id, due: task.run_at.iso8601)
+      end
+      if task && !task.previously_new_record?
+        result = Agent::TaskStatus.action_result(status: 'ok', found: true, tasks: [Agent::TaskStatus.serialize(task)])
+      end
+      if result.is_a?(Agent::ToolResult)
+        if result.action?
+          @receipts[result.task_id] = result.display_text || result.user_text if result.task_id && name != 'task_status'
+          return JSON.generate(result.action_payload)
+        elsif result.image?
+          @images << result.image.merge(message_id: args['message_id'])
+        end
+        return result.user_text
+      end
+      if %w[knowledge_search load_messages].include?(name) && result.is_a?(String) && !Agent::ParallelReads.failed?(name, result)
+        @sources.record(:read, "#{name} #{args.to_json}", result)
+      end
+      result.to_s.first(MAX_RESULT)
+    end
+  end
+end

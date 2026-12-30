@@ -227,7 +227,7 @@ class CoverAudioToolTest < BotTest
                            params: { upload_url: 'https://api.telegram.org/file/botX/music/file_1667.mp3',
                                      upload_file_id: 'FID-1667', style: 'rhythm and blues', title: 'Остаться собой',
                                      lyrics: "[Verse]\nСколько печальных историй", topic: '', instrumental: false,
-                                     model: 'V5_5', forum_thread_id: forum_thread_id, user_uid: 1 }.to_json)
+                                     model: 'V5_5', forum_thread_id: forum_thread_id, user_uid: @user.uid }.to_json)
   end
 
   def call_retry(args, forum_thread_id: nil)
@@ -258,25 +258,36 @@ class CoverAudioToolTest < BotTest
     assert_equal 'Остаться собой', p['title']
   end
 
-  def test_retry_inherits_source_forum_when_current_context_has_no_topic
-    src = make_failed_cover(forum_thread_id: 81)
-    call_retry({ 'retry_of_task_id' => src.id })
-    retry_task = BackgroundTask.where(chat_id: CHAT, task_type: 'suno_cover_audio', status: 'pending').last
-    assert_equal 81, retry_task.params_hash['forum_thread_id']
-
-    vocals_src = make_failed_cover(task_type: 'suno_add_vocals', forum_thread_id: 82)
-    vocals_tool = Agent::ToolRegistry.find('add_vocals')
-    vocals_tool.handler.call({ 'retry_of_task_id' => vocals_src.id },
-                             { chat_id: CHAT, user: @user, audio: nil, forum_thread_id: nil })
-    vocals_retry = BackgroundTask.where(chat_id: CHAT, task_type: 'suno_add_vocals', status: 'pending').last
-    assert_equal 82, vocals_retry.params_hash['forum_thread_id']
+  def test_failed_audio_retries_require_same_owner_and_exact_forum
+    %w[cover_audio add_vocals].each do |name|
+      tool = Agent::ToolRegistry.find(name)
+      source = make_failed_cover(task_type: "suno_#{name}", forum_thread_id: 81)
+      args = { 'retry_of_task_id' => source.id }
+      ctx = { chat_id: CHAT, user: @user, forum_thread_id: 81 }
+      [ctx.merge(forum_thread_id: nil), ctx.merge(forum_thread_id: 91),
+       ctx.merge(user: OpenStruct.new(uid: 22, role: 'admin')), ctx.merge(user: nil),
+       ctx.merge(user_initiated: false), ctx.merge(requester_uid: 22)].each do |other|
+        assert_match(/повторять нечего/, tool.handler.call(args, other))
+      end
+      assert_match(/повторять нечего/, tool.handler.call(args.merge('upload_url' => 'https://other.invalid'), ctx))
+      refute BackgroundTask.where(chat_id: CHAT, task_type: source.task_type, status: 'pending').exists?
+      task = BackgroundTask.find(tool.handler.call(args, ctx).task_id)
+      assert_equal 81, task.params_hash['forum_thread_id']
+      assert_equal source.params_hash['upload_file_id'], task.params_hash['upload_file_id']
+      task.mark_failed!('submit_outcome_unknown')
+      [source.id, task.id].each do |id|
+        assert_match(/списать кредиты/, tool.handler.call({ 'retry_of_task_id' => id }, ctx))
+      end
+    end
   end
 
-  def test_retry_prefers_current_forum_over_source_forum
-    src = make_failed_cover(forum_thread_id: 81)
-    call_retry({ 'retry_of_task_id' => src.id }, forum_thread_id: 91)
-    retry_task = BackgroundTask.where(chat_id: CHAT, task_type: 'suno_cover_audio', status: 'pending').last
-    assert_equal 91, retry_task.params_hash['forum_thread_id']
+  def test_harness_respects_explicit_voice_despite_other_voices_in_user_text
+    %w[cover_audio add_vocals].each do |name|
+      tool = Agent::ToolRegistry.find(name)
+      ctx = { chat_id: CHAT, user: @user, harness: true, request_text: 'Сделай с женским вокалом' }
+      args = { 'upload_url' => 'https://example.com/song.mp3', 'style' => 'blues', 'vocal_gender' => 'm' }
+      assert_equal 'm', BackgroundTask.find(tool.handler.call(args, ctx).task_id).params_hash['vocal_gender']
+    end
   end
 
   def test_retry_rejects_other_chat_non_failed_and_non_cover_tasks

@@ -172,7 +172,7 @@ module AgentV2
             schema[:properties]['replace_fields'] = { type: 'array', items: { type: 'string', enum: CoverRevision::REPLACEABLE },
               description: 'Только поля, которые пользователь прямо попросил поменять. Остальные наследуются.' }
           end
-          if name == 'google_search' && @route && !@route.domains.include?('image')
+          if name == 'google_search' && (@wakeup || !@user_initiated || (@route && !@route.domains.include?('image')))
             schema = definition[:input_schema] || definition.dig(:function, :parameters)
             schema[:properties]['media_type'][:enum] = ['text']
           end
@@ -253,6 +253,9 @@ module AgentV2
       return super unless @catalog && @tools_enabled
 
       name, input = call.name, call.input
+      if (@wakeup || !@user_initiated) && name == 'google_search' && input['media_type'] != 'text'
+        return JSON.generate(status: 'denied')
+      end
       if defined?(SunoClient) && %w[compose_song cover_audio add_vocals].include?(name) && input['model'].is_a?(String)
         input = input.merge('model' => SunoClient.match_model(input['model']) || input['model'])
         call.input = input

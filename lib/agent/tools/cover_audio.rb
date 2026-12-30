@@ -1,4 +1,5 @@
 require_relative '_suno_language_rule'
+require_relative '_suno_retry'
 require_relative '../../pending_audio_request'
 
 Agent::ToolRegistry.register(
@@ -21,35 +22,32 @@ Agent::ToolRegistry.register(
   handler: ->(args, ctx) {
     revision = ctx[:cover_revision]
     if revision
-      next revision.offer unless revision.requested?
+      if ctx[:harness]
+        job = revision.job
+        uid = ctx[:user]&.uid
+        unless uid && job.chat_id == ctx[:chat_id] && job.task_type == 'suno_cover_audio' && job.status == 'done' &&
+               job.params_hash['user_uid'] == uid && job.params_hash['forum_thread_id'] == ctx[:forum_thread_id]
+          next 'Исходный кавер недоступен.'
+        end
+        next 'Для правки используется исходная запись кавера.' if args['retry_of_task_id'] || args['upload_url'].present?
+      else
+        next revision.offer unless revision.requested?
+      end
       args = revision.arguments(args)
       unless args['style'].to_s.strip.length.between?(1, 1000)
         next 'Передай полное описание изменённого стиля в пределах 1000 знаков.'
       end
     end
-    retry_src = nil
-    if (retry_id = args['retry_of_task_id'].to_s[/\A\d+\z/])
-      retry_src = BackgroundTask.where(id: retry_id.to_i, chat_id: ctx[:chat_id],
-                                       task_type: 'suno_cover_audio', status: 'failed').first
-      next "Неудавшегося кавера task ##{retry_id} в этом чате нет — повторять нечего. Попроси пользователя прислать трек заново." unless retry_src
-      # A failed task stays 'failed' forever, so without this the same source
-      # could be retried twice — e.g. the user says "повтори" after a
-      # rate-limited retry already left a due intention for cron — and Suno
-      # bills both. Same dedup shape as SunoTaskHandler#maybe_chain_cover_art.
-      prior = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'suno_cover_audio', status: %w[pending done])
-                            .where("json_extract(params, '$.retry_of_task_id') = ?", retry_src.id).order(id: :desc).first
-      if prior
-        next prior.status == 'done' ?
-          "Повтор task ##{retry_src.id} уже сделан (task ##{prior.id}) — второй раз не запускаю." :
-          "Повтор task ##{retry_src.id} уже в работе (task ##{prior.id}) — дождись результата, второй раз не запускаю."
-      end
-    end
+    retry_src, retry_key, retry_error, retry_root = SunoRetry.resolve(args, ctx, 'suno_cover_audio')
+    next retry_error if retry_error
+
     rp = retry_src ? retry_src.params_hash : {}
     previous = revision&.job&.params_hash || rp
     arg = ->(key) { v = args[key].to_s; v.strip.empty? ? rp[key].to_s : v }
     max_mode = args['max_mode'] == true
     model, model_error = SunoToolModel.resolve(args['model'], inherited: previous['model'], max_mode: max_mode)
     next model_error if model_error
+    model ||= Settings.suno['model'] || SunoClient::DEFAULT_MODEL if ctx[:harness]
 
     upload_url = args['upload_url'].to_s.strip
     upload_file_id = nil
@@ -57,7 +55,8 @@ Agent::ToolRegistry.register(
       upload_file_id = previous['upload_file_id']
       upload_url = previous['upload_url'].to_s unless revision && upload_file_id.present?
     end
-    if !revision && upload_url.empty? && ctx[:audio] && ctx[:audio][:file_id]
+    if !revision && upload_url.empty? && !retry_src && ctx[:audio] && ctx[:audio][:file_id] &&
+       (!ctx[:harness] || %i[message reply].include?(ctx[:audio_source] || ctx[:audio][:source]))
       upload_file_id = ctx[:audio][:file_id]
       upload_url = TelegramFile.public_url(ctx[:api], upload_file_id, chat_id: ctx[:chat_id]).to_s
       next 'Не получилось забрать этот файл из Telegram (бот может скачивать файлы только до 20 МБ). Пришли файл поменьше или прямую ссылку.' if upload_url.empty?
@@ -94,14 +93,14 @@ Agent::ToolRegistry.register(
     # locally-composed text) → first clip's :lyrics in source.result
     # (add_vocals/cover_audio paths, mapped from Suno's response).
     resolved_lyrics = arg.call('lyrics')
-    if !revision && resolved_lyrics.strip.empty? && ctx[:reply_to_message_id]
+    if !retry_src && !revision && resolved_lyrics.strip.empty? && ctx[:reply_to_message_id] && (!ctx[:harness] || args['topic'].blank?)
       bot_msg = Message.find_by(chat_id: ctx[:chat_id], role: 'bot',
                                 message_id: ctx[:reply_to_message_id])
       if bot_msg && bot_msg.bg_task_external_id
         source = BackgroundTask.where(chat_id: ctx[:chat_id],
                                       task_type: SONG_TASK_TYPES, status: 'done')
                                .where(external_id: bot_msg.bg_task_external_id).first
-        if source
+        if source && source.params_hash['forum_thread_id'] == ctx[:forum_thread_id]
           clips = begin
             JSON.parse(source.result.to_s)
           rescue JSON::ParserError
@@ -114,14 +113,20 @@ Agent::ToolRegistry.register(
     end
 
     instrumental = args['instrumental'] == true || rp['instrumental'] == true
+    voice = if ctx[:harness]
+      args['vocal_gender'] || rp['vocal_gender'] unless instrumental
+    else
+      SunoVoice.resolve(args, ctx, request: revision&.feedback || ctx[:request_text], inherited: rp['vocal_gender'], instrumental: instrumental)
+    end
     PendingAudioRequest.clear_for(ctx) # a task is being created — the follow-up is moot
     task = BackgroundTask.enqueue_agent_media!(ctx,
       task_type: 'suno_cover_audio',
-      song_request_key: revision && "cover-revision:#{revision.confirmation_id || ctx.fetch(:message_id)}",
+      song_request_key: retry_key || (revision && "cover-revision:#{revision.confirmation_id || ctx.fetch(:message_id)}"),
       max_attempts: 60,
       params: {
         revision_of_task_id: revision&.job&.id,
         cover_requirements: revision ? revision.requirements + [revision.feedback] : rp['cover_requirements'] || [ctx[:request_text]].compact,
+        harness:          ctx[:harness] == true,
         upload_url:       upload_url,
         # Lets the handler resolve a fresh Telegram link at submit time
         # (getFile links expire; a retry may run much later).
@@ -130,14 +135,15 @@ Agent::ToolRegistry.register(
         title:            arg.call('title').strip.empty? ? 'Кавер от 42FM' : arg.call('title'),
         lyrics:           resolved_lyrics,
         topic:            arg.call('topic'),
-        vocal_gender:     SunoVoice.resolve(args, ctx, request: revision&.feedback || ctx[:request_text], inherited: rp['vocal_gender'], instrumental: instrumental),
+        vocal_gender:     voice,
         negative_tags:    arg.call('negative_tags'),
         instrumental:     instrumental,
         with_cover_art:   args['with_cover_art'] == true,
         model:            model, # validated; a retry keeps the failed task's model unless overridden
         max_mode:         max_mode,
         retry_of_task_id: retry_src&.id,
-        forum_thread_id:  ctx[:forum_thread_id] || rp['forum_thread_id'],
+        retry_root_id:    retry_root,
+        forum_thread_id:  ctx[:forum_thread_id],
         user_uid:         ctx[:user]&.uid,
       }
     )

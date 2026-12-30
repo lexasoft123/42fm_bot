@@ -10,7 +10,7 @@ module AgentV2
 
     def restricted?(context)
       # A bank currently covers a whole chat, including the General topic.
-      context[:forum_chat] || !context[:forum_thread_id].nil?
+      (context[:forum_chat] && !(context[:harness] && context[:private_chat])) || !context[:forum_thread_id].nil?
     end
 
     def current?

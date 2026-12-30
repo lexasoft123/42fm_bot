@@ -445,6 +445,18 @@ class AdminMenuCallbackHandlerTest < BotTest
     assert_equal 'v2', chat.reload.agent_engine
   end
 
+  def test_harness_can_be_selected_per_chat
+    chat = Chat.create!(chat_id: CHAT, authorized: true)
+    buttons = AdminMenu::Views.chat_detail(chat_id: CHAT)[:reply_markup].inline_keyboard.flatten
+    data = buttons.find { |b| b.callback_data&.end_with?(':harness') }.callback_data
+    bot = FakeBot.new
+    AdminMenu::CallbackHandler.handle(bot, make_query(uid: 999, data: data))
+    assert_equal 'v2', chat.reload.agent_engine
+    AdminMenu::CallbackHandler.handle(bot, make_query(uid: ME, data: data))
+    assert_equal 'harness', chat.reload.agent_engine
+    assert_includes AdminMenu::Views.chat_detail(chat_id: CHAT)[:text], 'Harness'
+  end
+
   def test_invalid_engine_callbacks_are_rejected
     ["#{CHAT}:unknown", "#{CHAT}abc:v2", "#{CHAT}:v2:extra", "#{CHAT}", '0:v2'].each do |args|
       assert AdminMenu::Router.parse("adm:chat_engine:#{args}").unknown?

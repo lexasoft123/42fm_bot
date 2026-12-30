@@ -1,3 +1,4 @@
+require_relative '_suno_source'
 require_relative '../../suno_client'
 require_relative '../../audio_attachment'
 require_relative '../../pending_audio_request'
@@ -96,7 +97,41 @@ module SeparateVocalsTool
     nil
   end
 
-  # Source resolution, most specific first:
+  def harness_source(args, ctx)
+    audio = ctx[:audio]
+    kind = ctx[:audio_source] || audio&.dig(:source)
+    explicit = args['source_message_id']
+    provider = args['suno_task_id'].present?
+    url = args['upload_url'].to_s.strip
+    if kind == :message && audio
+      return if provider || args['clip_index'] || url.present? || (explicit && explicit != audio[:message_id])
+      return audio_source(audio)
+    end
+
+    reply = ctx[:reply_to_message_id]
+    return if explicit && reply && explicit != reply
+    id = reply || explicit
+    if url.present?
+      return if id || provider || args['clip_index']
+      return { kind: :url, url: url, title: nil, performer: '' }
+    end
+    row = SunoSource.message(ctx, id) if id
+    if provider || row&.role == 'bot'
+      song, index = SunoSource.clip(args, ctx, id: id)
+      return suno_source(song.external_id, index, song) if song
+      return
+    end
+    return if args['clip_index']
+    if kind == :reply && audio && reply && audio[:message_id] == reply
+      return audio_source(audio)
+    end
+    return unless row&.role == 'user' && row.attachment_file_id.present?
+
+    { kind: :telegram, file_id: row.attachment_file_id, message_id: row.message_id,
+      title: row.attachment_title, performer: row.attachment_performer.to_s }
+  end
+
+  # Legacy source resolution, most specific first:
   #   1. explicit suno_task_id
   #   2. explicit source_message_id (user upload row or bot song row)
   #   3. reply to a bot song message — unless this message carries its own
@@ -110,6 +145,8 @@ module SeparateVocalsTool
   #      those carry no audio/reply context, so "latest song" would bill a
   #      track the user never pointed at.
   def resolve_source(args, ctx, now: Time.now)
+    return harness_source(args, ctx) if ctx[:harness]
+
     chat_id  = ctx[:chat_id]
     clip_arg = normalize_clip_index(args['clip_index'])
     explicit = args['suno_task_id'].to_s.strip

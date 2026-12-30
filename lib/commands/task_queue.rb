@@ -18,20 +18,38 @@ module Commands
     end
 
     def execute
-      tasks = BackgroundTask.where(chat_id: chat_id)
+      scope = visible_tasks
+      tasks = scope
         .order(created_at: :desc, id: :desc)
         .limit(10)
 
       return CommandResult.text("Задач нет") if tasks.empty?
 
       lines = tasks.map { |t| format_task(t) }
-      pending = BackgroundTask.where(chat_id: chat_id, status: 'pending').count
+      pending = scope.where(status: 'pending').count
 
       header = pending > 0 ? "📋 **Очередь задач** (активных: #{pending})" : "📋 **Последние задачи**"
       CommandResult.text("#{header}\n\n#{lines.join("\n")}")
     end
 
     private
+
+    def visible_tasks
+      scope = BackgroundTask.where(chat_id: chat_id)
+      return scope unless @ctx.harness?
+
+      topic = TelegramReplyControls.topic(message)
+      scope.where(<<~SQL, user.uid, user.uid, topic)
+        CASE WHEN json_valid(params) THEN
+          CASE WHEN json_type(params, '$.origin_user_id') IS NULL
+            THEN json_type(params, '$.user_uid') = 'integer' AND json_extract(params, '$.user_uid') IS ?
+            ELSE json_type(params, '$.origin_user_id') = 'integer' AND json_extract(params, '$.origin_user_id') IS ?
+          END AND
+          COALESCE(json_type(params, '$.forum_thread_id'), 'null') IN ('integer', 'null') AND
+          json_extract(params, '$.forum_thread_id') IS ?
+        ELSE 0 END
+      SQL
+    end
 
     def format_task(t)
       emoji = STATUS_EMOJI[t.status] || '❓'

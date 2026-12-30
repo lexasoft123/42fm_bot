@@ -82,11 +82,11 @@ class ImageGenTaskHandler
     end
     # Did the user ask to edit/combine? (inline image, history message_ids, or a
     # legacy single-image task enqueued before this deploy.)
-    edit_intended = p['edit_intended'] || task.image_reference_key.present? || ImageGen::EditIntent.source_required?(request) ||
-                    ImageGen::EditIntent.text_change?(request) ||
-                    !p['input_image'].to_s.empty? ||
-                    Array(p['input_images']).any? ||
-                    Array(p['source_message_ids']).any?
+    edit_intended = p['edit_intended'] || task.image_reference_key.present? ||
+                    p['input_image'].present? || Array(p['input_images']).any? || Array(p['source_message_ids']).any?
+    unless p['harness']
+      edit_intended ||= ImageGen::EditIntent.source_required?(request) || ImageGen::EditIntent.text_change?(request)
+    end
     if explicit_model && edit_intended && !ImageGen::Catalog.edit_supported?(model_key)
       mark_failed_and_notify(task, api, 'image_model_unavailable')
       return :failed

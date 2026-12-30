@@ -469,7 +469,7 @@ class SunoHandlerChainTest < BotTest
         SunoClient.stub(:new, client) do
           assert_raises(RuntimeError) { @handler.send(:compose_and_submit_generate, task, nil) }
           assert_empty submissions
-          assert_raises(Net::OpenTimeout) { @handler.send(:compose_and_submit_generate, BackgroundTask.find(task.id), nil) }
+          assert_equal :pending, @handler.send(:compose_and_submit_generate, BackgroundTask.find(task.id), nil)
           assert_equal :pending, @handler.send(:compose_and_submit_generate, BackgroundTask.find(task.id), nil)
         end
       end
@@ -479,6 +479,20 @@ class SunoHandlerChainTest < BotTest
                  submissions.first.values_at(:title, :lyrics, :tags, :negative_tags, :instrumental, :model, :max_mode)
     assert_equal verified.last, submissions.first
     assert_equal submissions.first, submissions.last
+  end
+
+  def test_harness_song_submits_the_selected_style_and_lyrics_without_reinterpretation
+    params = { harness: true, model: 'V6_1', title: 'Title', lyrics: 'One short line',
+               music_requirements: 'choir, solo, tempo change', explicit_style: true, controls: { vocal_gender: 'm' } }
+    task = BackgroundTask.create!(task_type: 'suno_generate', chat_id: CHAT, max_attempts: 60, params: params.to_json)
+    client = Object.new
+    submits = []
+    client.define_singleton_method(:submit) { |**payload| submits << payload; 'provider-id' }
+    SunoClient.stub(:match_model, 'V6_1') do
+      SunoClient.stub(:new, client) { assert_equal :pending, @handler.call(task, silent_api) }
+    end
+    assert_equal ['choir, solo, tempo change', 'One short line', 'V6_1'], submits.first.values_at(:tags, :lyrics, :model)
+    refute BackgroundTask.find(task.id).params_hash['submit_in_flight']
   end
 
   def test_song_submission_timeout_never_resubmits_or_prompts_for_a_retry
@@ -1098,13 +1112,13 @@ class SunoHandlerChainTest < BotTest
       client = Object.new
       client.define_singleton_method(:submit) do |**payload|
         payloads << payload
-        raise 'Suno /api/v1/generate failed: code=430 call frequency too high' if payloads.one?
+        raise SunoClient::SubmitError.new(430, 'Suno /api/v1/generate failed: code=430 call frequency too high') if payloads.one?
         'accepted'
       end
       @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
         @handler.stub(:song_composer_response, composer) do
           SunoClient.stub(:new, client) do
-            assert_raises(RuntimeError) { @handler.call(BackgroundTask.find(task.id), silent_api) }
+            assert_equal :pending, @handler.call(BackgroundTask.find(task.id), silent_api)
             assert_equal :pending, @handler.call(BackgroundTask.find(task.id), silent_api)
           end
         end
@@ -1140,13 +1154,13 @@ class SunoHandlerChainTest < BotTest
       client = Object.new
       client.define_singleton_method(:submit) do |**payload|
         submits << payload
-        raise 'Suno /api/v1/generate failed: code=430 call frequency too high' if submits.one?
+        raise SunoClient::SubmitError.new(430, 'Suno /api/v1/generate failed: code=430 call frequency too high') if submits.one?
         "accepted-#{mode}"
       end
       @handler.stub(:lyrics_prompt, 'Write {REQUEST}.') do
         @handler.stub(:song_composer_response, composer) do
           SunoClient.stub(:new, client) do
-            assert_raises(RuntimeError) { @handler.call(BackgroundTask.find(task.id), silent_api) }
+            assert_equal :pending, @handler.call(BackgroundTask.find(task.id), silent_api)
             assert_equal name, BackgroundTask.find(task.id).params_hash['title']
             assert_equal :pending, @handler.call(BackgroundTask.find(task.id), silent_api)
           end
@@ -1558,7 +1572,7 @@ class SunoHandlerChainTest < BotTest
     SunoClient.singleton_class.send(:remove_method, :__new)      rescue nil
   end
 
-  def test_locked_chorus_and_music_requirements_survive_submit_retry_and_resubmit
+  def test_locked_chorus_and_music_requirements_survive_submit_retry_and_repoll
     Settings.singleton_class.send(:define_method, :suno) { { 'model' => 'V6_WILD' } } unless Settings.respond_to?(:suno)
     chorus = 'Beware! The Dorian day is coming!'
     requirement = 'D Dorian; melody and harmony: D E F G A B C'
@@ -1580,14 +1594,14 @@ class SunoHandlerChainTest < BotTest
     client = Object.new
     client.define_singleton_method(:submit) do |**kwargs|
       submits << kwargs
-      raise 'Suno /api/v1/generate failed: code=430 call frequency too high' if submits.length == 1
+      raise SunoClient::SubmitError.new(430, 'Suno /api/v1/generate failed: code=430 call frequency too high') if submits.length == 1
       "suno-submission-#{submits.length}"
     end
     client.define_singleton_method(:poll_once) { |_| :retry }
     @handler.stub(:lyrics_prompt, 'Write {REQUEST}; context: {CONTEXT}') do
       GptMaster.stub(:new, composer) do
         SunoClient.stub(:new, client) do
-          assert_raises(RuntimeError) { @handler.call(task, silent_api) }
+          assert_equal :pending, @handler.call(task, silent_api)
           assert_equal :pending, @handler.call(task.reload, silent_api)
           assert_equal :pending, @handler.call(task.reload, silent_api)
           assert_equal :pending, @handler.call(task.reload, silent_api)
@@ -1598,7 +1612,7 @@ class SunoHandlerChainTest < BotTest
     assert_includes prompts.first.first, chorus
     assert_includes prompts.first.first, requirement
     assert_includes prompts.first.first, 'Same topic'
-    assert_equal 3, submits.length
+    assert_equal 2, submits.length
     assert_equal 1, submits.uniq.length
     assert_equal lyrics, submits.first[:lyrics]
     assert_includes submits.first[:tags], requirement
@@ -1709,14 +1723,14 @@ class SunoHandlerChainTest < BotTest
     client = Object.new
     client.define_singleton_method(:add_vocals) do |**kwargs|
       submissions << kwargs
-      raise 'temporary submit error' if submissions.one?
+      raise SunoClient::SubmitError.new(430, 'call frequency too high') if submissions.one?
 
       'provider-id'
     end
 
     GptMaster.stub(:new, composer) do
       SunoClient.stub(:new, client) do
-        assert_raises(RuntimeError) { @handler.call(task, silent_api) }
+        assert_equal :pending, @handler.call(task, silent_api)
         assert_equal :pending, @handler.call(task.reload, silent_api)
       end
     end
@@ -1753,7 +1767,7 @@ class SunoHandlerChainTest < BotTest
 
   def test_permanent_submit_rejection_fails_now_with_agent_event
     task = make_add_vocals_task
-    msg = 'Suno /api/v1/generate/add-vocals failed: 400 No taskId in response: negativeTags is required'
+    msg = SunoClient::SubmitError.new(400, 'Suno /api/v1/generate/add-vocals failed: 400 No taskId in response: negativeTags is required')
     result = with_raising_client(:add_vocals, msg) { @handler.send(:submit_add_vocals, task, silent_api) }
     assert_equal :failed, result
     fresh = BackgroundTask.find(task.id)
@@ -1764,13 +1778,11 @@ class SunoHandlerChainTest < BotTest
     assert_match(/negativeTags is required/, event.params_hash['summary'])
   end
 
-  # Negative control: a retryable code keeps the old re-raise + counter path.
-  def test_retryable_submit_error_still_reraises_and_counts
+  def test_retryable_submit_error_counts_without_leaking_to_generic_error_classifier
     task = make_add_vocals_task
-    msg = 'Suno /api/v1/generate/add-vocals failed: code=430 call frequency too high'
-    assert_raises(RuntimeError) do
-      with_raising_client(:add_vocals, msg) { @handler.send(:submit_add_vocals, task, silent_api) }
-    end
+    error = SunoClient::SubmitError.new(430, 'throttled, wait 400 seconds')
+    result = with_raising_client(:add_vocals, error) { @handler.send(:submit_add_vocals, task, silent_api) }
+    assert_equal :pending, result
     fresh = BackgroundTask.find(task.id)
     assert_equal 'pending', fresh.status
     assert_equal 1, fresh.params_hash['submit_failures']
@@ -1831,31 +1843,17 @@ class SunoHandlerChainTest < BotTest
     assert_equal 'add_vocals_failed', last_event['event_type']
   end
 
-  # Negative control: a song composed from scratch still resubmits — with or
-  # without a reason from Suno — and each fresh job gets a fresh poll budget.
-  def test_song_generation_failure_resubmits_with_fresh_poll_budget
-    task = make_polling_task('suno_generate', topic: 'про шефа', genre: 'pop', artist: '')
+  def test_song_generation_failure_preserves_accepted_job_and_reports_detail
     [GEN_FAIL, { generation_failed: true, error: 'Suno [500]: worker crashed' }].each do |failure|
-      result = with_poll(failure) { @handler.send(:poll_and_deliver, BackgroundTask.find(task.id), silent_api) }
-      assert_equal :pending, result
+      task = make_polling_task('suno_generate', topic: 'про шефа', genre: 'pop', artist: '')
+      assert_equal :failed, with_poll(failure) { @handler.call(task, silent_api) }
+      assert_equal 'suno-job-1', task.reload.external_id
+      assert_equal 'failed', task.status
+      assert_equal 42, task.attempts
+      assert_equal 0, task.retry_count
+      assert_equal 'song_failed', last_event['event_type']
+      assert_includes last_event['summary'], failure[:error]
     end
-    fresh = BackgroundTask.find(task.id)
-    assert_nil fresh.external_id, 'external_id cleared so the next call resubmits'
-    assert_equal 2, fresh.params_hash['generation_retries']
-    assert_equal 0, fresh.attempts, 'resubmit resets the poll budget (prod task 3715 timed out mid-resubmit)'
-    assert_equal 'retrying', fresh.lifecycle_phase
-    assert_equal 2, fresh.retry_count
-    assert_nil last_event
-  end
-
-  def test_song_generation_failure_at_cap_fails_with_detail
-    task = make_polling_task('suno_generate', topic: 'про шефа', generation_retries: SunoTaskHandler::MAX_GENERATION_RETRIES)
-    with_poll({ generation_failed: true, error: 'Suno [500]: worker crashed' }) do
-      @handler.send(:poll_and_deliver, task, silent_api)
-    end
-    ev = last_event
-    assert_equal 'song_failed_after_retries', ev['event_type']
-    assert_match(/worker crashed/, ev['summary'])
   end
 
   def test_empty_success_repolls_the_same_cover_revision
@@ -1866,26 +1864,32 @@ class SunoHandlerChainTest < BotTest
     assert_equal accepted, task.reload.external_id
   end
 
-  # Ordinary uploads keep their existing SUCCESS-without-clips policy.
-  def test_empty_success_retry_resubmits_uploads_too
-    task = make_polling_task('suno_cover_audio', style: 'jazz')
-    assert_equal :pending, with_poll(:retry) { @handler.send(:poll_and_deliver, task, silent_api) }
-    fresh = BackgroundTask.find(task.id)
-    assert_nil fresh.external_id
-    assert_equal 'retrying', fresh.lifecycle_phase
-    assert_equal 1, fresh.retry_count
+  def test_empty_success_keeps_polling_the_accepted_song_or_upload
+    %w[suno_generate suno_cover_audio suno_add_vocals].each do |type|
+      task = make_polling_task(type, style: 'jazz')
+      2.times { assert_equal :pending, with_poll(:retry) { @handler.call(task.reload, silent_api) } }
+      assert_equal 'suno-job-1', task.reload.external_id
+      assert_equal 0, task.retry_count
+    end
   end
 
-  # Driven through TaskRunner#process_one: a resubmit near the attempt cap
-  # must not time the task out.
-  def test_resubmit_near_attempt_cap_survives_task_runner_accounting
+  def test_empty_success_at_cap_times_out_without_clearing_provider_id
     task = make_polling_task('suno_generate', topic: 'x')
     task.update_columns(attempts: 59, max_attempts: 60)
-    runner = TaskRunner.new(silent_api)
-    with_poll(GEN_FAIL) { runner.process_one(BackgroundTask.find(task.id)) }
-    fresh = BackgroundTask.find(task.id)
-    assert_equal 'pending', fresh.status, 'the fresh job must get its own poll budget, not inherit 59/60'
-    assert_equal 1, fresh.attempts
+    with_poll(:retry) { TaskRunner.new(silent_api).process_one(task.id) }
+    assert_equal 'failed', task.reload.status
+    assert_equal 'suno-job-1', task.external_id
+    assert_equal 60, task.attempts
+  end
+
+  def test_no_retry_of_ambiguous_add_vocals_submit_or_untyped_error
+    [Net::ReadTimeout.new, RuntimeError.new('Suno /api/v1/generate/add-vocals failed: code=430')].each do |error|
+      task = make_add_vocals_task
+      with_raising_client(:add_vocals, error) { assert_equal :failed, @handler.call(task, silent_api) }
+      assert_equal 'submit_outcome_unknown', task.reload.result_hash['error']
+      assert task.params_hash['submit_in_flight']
+      assert_equal 1, BackgroundTask.where(parent_task_id: task.id, task_type: 'failure_notice').count
+    end
   end
 
   def test_song_summary_topic_falls_back_past_empty_strings

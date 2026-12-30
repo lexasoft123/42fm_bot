@@ -6,7 +6,7 @@ module AgentV2
     FIELDS = %i[text original_request_text memory_question context chat_id message_id requester_uid
                 reply_to_message_id forum_chat forum_thread_id private_chat photo_source_present
                 photo_source_message_id audio video_references visual_preview image excluded_tools
-                local_chat_lookup public_nickname_search].freeze
+                local_chat_lookup public_nickname_search engine].freeze
     module_function
 
     def definition(conversation)
@@ -20,7 +20,7 @@ module AgentV2
     def origin(options)
       scope = Message.where(chat_id: options[:chat_id], message_id: options[:message_id],
                             user_uid: options[:requester_uid], role: 'user', forwarded: [nil, false])
-      scope = scope.where(message_thread_id: options[:forum_thread_id]) if options[:forum_chat] || options[:forum_thread_id]
+      scope = scope.where(message_thread_id: options[:forum_thread_id]) if options[:forum_chat] || options[:forum_thread_id] || (options[:private_chat] && options[:engine] == 'harness')
       message = scope.first
       if options[:original_request_text].present? && message&.body != options[:original_request_text]
         # A DM pending-audio follow-up carries the prior command on a captionless upload.
@@ -42,7 +42,7 @@ module AgentV2
       chat_id = request.fetch(:chat_id)
       id = request.fetch(:message_id)
       params = { event_type: TYPE, request: request, reason: input['reason'].strip,
-                 role: options[:user].role, original_row: message.id, edited_at: message.edited_at,
+                 engine: options[:engine], role: options[:user].role, original_row: message.id, edited_at: message.edited_at,
                  request_date: message.created_at.getlocal.to_date.iso8601,
                  forum_thread_id: request[:forum_thread_id], origin_message_id: id }
       BackgroundTask.create!(task_type: TYPE, chat_id: chat_id, external_id: "wake:#{id}",
@@ -59,7 +59,7 @@ module AgentV2
     def authorize(chat_id, options, p)
       return unless options[:chat_id] == chat_id && options[:message_id] == p['origin_message_id']
       user = User.find_by(uid: options[:requester_uid])
-      chat = Chat.find_by(chat_id: chat_id, agent_engine: 'v2')
+      chat = Chat.find_by(chat_id: chat_id, agent_engine: p['engine'] || 'v2')
       return unless user && chat && (chat.authorized || (options[:private_chat] && user.super_admin?))
       message = origin(options)
       return unless message && message.id == p['original_row'] && message.edited_at.as_json == p['edited_at']

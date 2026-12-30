@@ -38,6 +38,14 @@ module AgentV2
       raise Invalid
     end
 
+    def tool_result(id, text)
+      if @anthropic
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text }] }
+      else
+        { role: 'tool', tool_call_id: id, content: text }
+      end
+    end
+
     def group_results(messages, start)
       return unless @anthropic && messages.size > start + 1
 

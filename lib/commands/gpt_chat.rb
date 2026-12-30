@@ -8,6 +8,7 @@ require_relative '../chat_history_window'
 require_relative '../hindsight_memory'
 require_relative '../chat_context/local_lookup'
 require_relative '../agent/engine'
+require_relative '../agent_v2/telegram'
 
 module Commands
   class GptChat < Base
@@ -54,9 +55,10 @@ module Commands
     end
 
     def execute(turn: nil)
-      # Any new request cancels a pending "send the audio next" follow-up —
-      # a track shared after "бот погода" must not replay an old cover request.
-      PendingAudioRequest.clear(chat_id, user.uid) if user
+      engine = @ctx.agent_engine || Agent.engine_for(chat_id)
+      harness = @ctx.harness?(engine)
+      # A forwarded message cannot cancel or complete an earlier request.
+      PendingAudioRequest.clear(chat_id, user.uid) if user && (!harness || @ctx.direct_request?)
 
       original = message.text || message.caption || cmd
       addressed_text = @ctx.bot_mention || original
@@ -67,14 +69,15 @@ module Commands
         return CommandResult.text('Я здесь. Чем помочь?', reply_to_message_id: message.message_id)
       end
 
-      m = cmd&.match(PATTERN)
       original_match = addressed_text&.match(PATTERN)
       text = original_match ? original_match[:text] : addressed_text
+
+      return execute_harness(text, original, turn) if harness
 
       # Phrase harvesting stays gated on explicit addressing (prefix or
       # reply-to-bot) — bare DM small talk («ты молодец») must not feed
       # the Phrase collection.
-      explicitly_addressed = !m.nil? || !@ctx.bot_mention.nil? || reply_to_bot?
+      explicitly_addressed = !original_match.nil? || !@ctx.bot_mention.nil? || reply_to_bot?
       phrase = explicitly_addressed ? maybe_save_phrase(text) : nil
       forum_chat = AudioAttachment.forum?(message)
       thread_id = message.message_thread_id if forum_chat
@@ -82,22 +85,15 @@ module Commands
           forum_chat: forum_chat, thread_id: thread_id, reply_id: message.reply_to_message&.message_id)
       return CommandResult.text(archived, reply_to_message_id: message.message_id) if archived
 
-      photo_message, file_id = photo_source(thread_id, forum_chat: forum_chat)
-      replied_image = download_photo(file_id) if file_id
-      visual_message = visual_source(forum_chat: forum_chat) unless photo_message
-      if visual_message
-        visual_preview = TelegramVisualAttachment.preview(bot&.api, visual_message, chat_id: chat_id)
-        unless visual_preview
-          return CommandResult.text(TelegramVisualAttachment::UNAVAILABLE_REPLY, reply_to_message_id: message.message_id)
-        end
-      end
+      media = media_options(thread_id, forum_chat: forum_chat)
+      return media if media.is_a?(CommandResult)
+      visual = media[:photo_source_present] || media[:visual_preview]
       reply_source = live_reply_context(thread_id, forum_chat: forum_chat)
       history = context_with_live_reply(get_chat_context, reply_source)
-      if HindsightMemory.fact_search?(chat_id) || !(photo_message || visual_message)
+      if HindsightMemory.fact_search?(chat_id) || !visual
         history = context_with_reply_chain(history, reply_source, thread_id, forum_chat: forum_chat,
-                                           link_photo: !(photo_message || visual_message))
+                                           link_photo: !visual)
       end
-      engine = Agent.engine_for(chat_id)
       v2 = engine != Agent::Runner
       audio = attached_audio
       local_lookup = ChatContext::LocalLookup.resolve(text, history: history, chat_id: chat_id,
@@ -120,11 +116,9 @@ module Commands
           local_chat_lookup: !local_lookup.nil?,
           public_nickname_search: local_lookup&.public_search,
           radio: radio, chat_id: chat_id, user: user, requester_uid: requester_uid, api: bot&.api,
-          image: replied_image, visual_preview: visual_preview, phrase: phrase, audio: audio,
-          photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,
+          **media, phrase: phrase, audio: audio,
           reply_to_message_id: message.reply_to_message&.message_id,
           message_id: message.message_id,
-          video_references: video_references(photo_message, file_id, forum_chat: forum_chat),
           forum_thread_id: thread_id, forum_chat: forum_chat,
           private_chat: message.chat&.type == 'private', progress: progress, telegram_job_status: { thread_id: TelegramReplyControls.topic(message) }
         )
@@ -138,8 +132,64 @@ module Commands
 
     private
 
-    def live_reply_context(thread_id, forum_chat:)
-      target = message.reply_to_message
+    # Resolve authority before consulting history or downloading files.
+    # A reply is a reference in the current chat/topic, never a new grant.
+    def execute_harness(text, original, turn)
+      forum = AudioAttachment.forum?(message)
+      topic = TelegramReplyControls.topic(message)
+      scoped = forum || message.chat.type == 'private'
+      direct = @ctx.direct_request?
+      verified = AgentV2::Telegram.verified_sender?(@ctx)
+      excluded = AgentV2::Telegram.excluded_tools(@ctx)
+      with_reply_progress(forum_chat: forum, turn: turn) do |progress|
+        if direct
+          result = AgentV2::Telegram.cancel(@ctx, progress)
+          return result if result
+          reply = message.reply_to_message
+          reply = nil if reply && (reply.chat&.id != chat_id || (scoped && reply.message_thread_id != topic))
+          media = media_options(topic, forum_chat: scoped, reply: reply)
+          return media if media.is_a?(CommandResult)
+
+          source = live_reply_context(topic, forum_chat: scoped, target: reply)
+          if source
+            history = context_with_live_reply(get_chat_context(topic_scoped: scoped), source)
+            history = context_with_reply_chain(history, source, topic, forum_chat: scoped, link_photo: false,
+                                               full_chain: true)
+          end
+          audio = AudioAttachment.from_message(message, source: :message)
+          audio ||= AudioAttachment.from_message(reply, source: :reply) if reply
+        end
+        runner = AgentV2::Harness.new(
+          text: text, original_request_text: original, memory_question: text, context: history || '[]',
+          excluded_tools: excluded, forwarded: !!message.try(:forward_origin),
+          radio: radio, chat_id: chat_id, user: user, requester_uid: (requester_uid if verified), api: bot&.api,
+          **(media || { video_references: {} }), audio: audio,
+          reply_to_message_id: reply&.message_id, message_id: message.message_id,
+          forum_thread_id: topic, forum_chat: forum, private_chat: message.chat.type == 'private',
+          progress: progress, telegram_job_status: { thread_id: topic }
+        )
+        CommandResult.text(runner.run, reply_to_message_id: message.message_id, reply_progress: progress)
+      end
+    end
+
+    def media_options(thread_id, forum_chat:, reply: message.reply_to_message)
+      photo_message, file_id = photo_source(thread_id, forum_chat: forum_chat, reply: reply)
+      replied_image = download_photo(file_id) if file_id
+      visual_message = visual_source(forum_chat: forum_chat, reply: reply) unless photo_message
+      if visual_message
+        visual_preview = TelegramVisualAttachment.preview(bot&.api, visual_message, chat_id: chat_id)
+        unless visual_preview
+          return CommandResult.text(TelegramVisualAttachment::UNAVAILABLE_REPLY, reply_to_message_id: message.message_id)
+        end
+      end
+      {
+        image: replied_image, visual_preview: visual_preview,
+        photo_source_present: !photo_message.nil?, photo_source_message_id: photo_message&.message_id,
+        video_references: video_references(photo_message, file_id, forum_chat: forum_chat, reply: reply)
+      }
+    end
+
+    def live_reply_context(thread_id, forum_chat:, target: message.reply_to_message)
       return unless target&.message_id.is_a?(Integer) && target.message_id.positive?
       return if target.chat && target.chat.id != chat_id
       return if forum_chat && target.message_thread_id != thread_id
@@ -211,9 +261,9 @@ module Commands
     # Telegram's embedded reply may omit its own parent. Reconstruct the
     # actual chain from persisted links so a correction can still refer to
     # the original image, even after several text-only replies.
-    def context_with_reply_chain(context, reply_source, thread_id, forum_chat:, link_photo:)
+    def context_with_reply_chain(context, reply_source, thread_id, forum_chat:, link_photo:, full_chain: false)
       return context unless reply_source
-      native = HindsightMemory.fact_search?(chat_id)
+      native = full_chain || HindsightMemory.fact_search?(chat_id)
       bot_reply = reply_source['role'] == 'bot'
       return context unless native || bot_reply
 
@@ -262,9 +312,9 @@ module Commands
       text
     end
 
-    def visual_source(forum_chat:)
+    def visual_source(forum_chat:, reply: message.reply_to_message)
       topic_scoped = forum_chat || message.chat&.type == 'private'
-      [message, message.reply_to_message].compact.find do |candidate|
+      [message, reply].compact.find do |candidate|
         next if candidate.chat && candidate.chat.id != chat_id
         next if topic_scoped && candidate.message_thread_id != message.message_thread_id
 
@@ -272,17 +322,16 @@ module Commands
       end
     end
 
-    def photo_source(thread_id, forum_chat: false)
+    def photo_source(thread_id, forum_chat: false, reply: message.reply_to_message)
       return if TelegramVisualAttachment.present?(message)
 
-      [message, message.reply_to_message].compact.each do |candidate|
+      [message, reply].compact.each do |candidate|
         next if forum_chat && candidate.message_thread_id != thread_id
 
         photos = candidate.photo
         return [candidate, photos.last.file_id] if photos.is_a?(Array) && !photos.empty?
       end
 
-      reply = message.reply_to_message
       return unless reply&.respond_to?(:document) && reply.document && reply_to_bot?
       return if forum_chat && reply.message_thread_id != thread_id
 
@@ -292,12 +341,12 @@ module Commands
       [reply, file_id] if file_id && file_id == reply.document.file_id
     end
 
-    def video_references(photo_message, photo_id, forum_chat:)
+    def video_references(photo_message, photo_id, forum_chat:, reply: message.reply_to_message)
       refs = {}
       if photo_id && (!photo_message.chat || photo_message.chat.id == chat_id)
         refs[photo_message.message_id] = { image_file_id: photo_id }
       end
-      [message, message.reply_to_message].compact.each do |source|
+      [message, reply].compact.each do |source|
         next if source.chat && source.chat.id != chat_id
         next if forum_chat && source.message_thread_id != message.message_thread_id
 

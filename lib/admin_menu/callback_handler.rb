@@ -120,7 +120,7 @@ module AdminMenu
         chat = Chat.find_by(chat_id: action.params[:chat_id])
         return '❌ чат не найден' unless chat
         chat.update!(agent_engine: action.params.fetch(:engine))
-        "✓ Движок агента: #{chat.agent_engine == 'v2' ? 'V2' : 'Legacy'}"
+        "✓ Движок агента: #{Chat::ENGINE_LABELS.fetch(chat.agent_engine)}"
       when :toggle_audio
         chat = Chat.find_by(chat_id: action.params[:chat_id])
         return '❌ чат не найден' unless chat

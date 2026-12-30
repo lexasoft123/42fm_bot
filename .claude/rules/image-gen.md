@@ -8,7 +8,9 @@ paths:
   - "lib/agent/tools/award.rb"
 ---
 
-For a context-dependent drawing, pass the user request and supporting visual brief to the composer separately. Submit only the validated composition and never prefix it with the original message. A failed composition must not lose the resolved subject through a raw fallback. A verified research brief takes precedence. A precise design without an agent brief keeps the literal directive. For a redraw, preserve requested details and avoid locking the framing just because the renderer changed.
+Harness jobs use the final tool prompt verbatim. Validate selected inputs and model capacity before rendering. Keep the saved model through quota delays. Missing edits must fail.
+
+For a legacy context-dependent drawing, pass the user request and supporting visual brief to the composer separately. Submit only the validated composition and never prefix it with the original message. A failed composition must not lose the resolved subject through a raw fallback. A verified research brief takes precedence. A precise design without an agent brief keeps the literal directive. For a redraw, preserve requested details and avoid locking the framing just because the renderer changed.
 
 # Image generation gotchas
 

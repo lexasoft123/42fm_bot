@@ -424,6 +424,7 @@ class SunoClientTest < Minitest::Test
         SunoClient.new.cover_art(suno_task_id: 'x')
       end
     end
+    assert_equal 500, err.code
     assert_match(/Suno .* failed: 500/, err.message)
   end
 
@@ -644,6 +645,11 @@ class SunoClientTest < Minitest::Test
                  with_stubbed_get(body: body) { SunoClient.new.fetch_audio_ids('any-id') }
   end
 
+  def test_fetch_audio_ids_preserves_missing_clip_positions
+    body = { 'data' => { 'response' => { 'sunoData' => [{}, { 'id' => 'aud-2' }] } } }
+    assert_equal [nil, 'aud-2'], with_stubbed_get(body: body) { SunoClient.new.fetch_audio_ids('any-id') }
+  end
+
   def test_fetch_audio_ids_returns_empty_on_missing_data
     assert_equal [], with_stubbed_get(body: {}) { SunoClient.new.fetch_audio_ids('any-id') }
   end
@@ -805,6 +811,7 @@ class SunoClientTest < Minitest::Test
       end
     end
     assert_match(/No taskId/, err.message)
+    assert_equal 400, err.code
     assert_match(/negativeTags is required/, err.message)
     assert_match(/ 400 /, err.message)
     refute_match(/SECRETTOKEN/, err.message)
@@ -815,16 +822,16 @@ class SunoClientTest < Minitest::Test
     permanent = TaskRunner::PERMANENT_ERROR_RE
     transient = TaskRunner::TRANSIENT_ERROR_RE
     [400, 401, 404, 413, 429].each do |code|
-      assert_match permanent, c.send(:submit_error, '/p', code, ''), "#{code} must classify as permanent"
-      assert_match permanent, c.send(:submit_error, '/p', code, 'detail'), "#{code} must classify as permanent"
+      assert_match permanent, c.send(:submit_error, '/p', code, '').message, "#{code} must classify as permanent"
+      assert_match permanent, c.send(:submit_error, '/p', code, 'detail').message, "#{code} must classify as permanent"
     end
     [405, 430, 455].each do |code|
-      msg = c.send(:submit_error, '/p', code, 'try later')
+      msg = c.send(:submit_error, '/p', code, 'try later').message
       refute_match permanent, msg, "#{code} (rate/maintenance) must NOT classify as permanent"
       assert_match(/code=#{code}/, msg)
     end
-    assert_match transient, c.send(:submit_error, '/p', 503, 'upstream down')
-    assert_match transient, c.send(:submit_error, '/p', 500, '')
+    assert_match transient, c.send(:submit_error, '/p', 503, 'upstream down').message
+    assert_match transient, c.send(:submit_error, '/p', 500, '').message
   end
   # GENERATE_AUDIO_FAILED / CREATE_TASK_FAILED are no longer a bare :retry —
   # the handler decides by task type, and needs Suno's reason to report it.

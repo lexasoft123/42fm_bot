@@ -47,6 +47,18 @@ class CoverArtToolTest < BotTest
     @tool.handler.call(args, ctx)
   end
 
+  def test_harness_never_selects_latest_or_overrides_the_reply
+    make_song(external_id: 'one', title: 'First')
+    make_song(external_id: 'two', title: 'Second')
+    make_bot_audio_msg(message_id: 10, body: 'First', bg_task_external_id: 'one')
+    ctx = { chat_id: CHAT, user: @user, harness: true }
+    @tool.handler.call({}, ctx)
+    @tool.handler.call({ 'suno_task_id' => 'two' }, ctx.merge(reply_to_message_id: 10))
+    refute BackgroundTask.pending.exists?
+    @tool.handler.call({}, ctx.merge(reply_to_message_id: 10))
+    assert_equal 'one', BackgroundTask.pending.sole.params_hash['source_task_id']
+  end
+
   def test_forum_thread_is_persisted
     make_song(external_id: 'thread-source', title: 'Topic song', topic: 42)
     call_tool({ 'suno_task_id' => 'thread-source' }, forum_thread_id: 42)

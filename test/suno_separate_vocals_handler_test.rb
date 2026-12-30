@@ -80,6 +80,21 @@ class SunoSeparateVocalsHandlerTest < BotTest
 
   # --- submit ---
 
+  def test_timeout_keeps_the_submission_claim_across_restarts
+    task = make_task(audio_url: 'https://example.com/a.mp3')
+    submits = 0
+    with_client(separate_vocals: ->(**_) {
+      submits += 1
+      assert fresh(task).params_hash['submit_in_flight']
+      raise Net::ReadTimeout
+    }) do
+      2.times { TaskRunner.new(@api).process_one(task.id) }
+    end
+    assert_equal 1, submits
+    assert_equal 'submit_outcome_unknown', fresh(task).result_hash['error']
+    assert_equal 1, BackgroundTask.where(parent_task_id: task.id, task_type: 'failure_notice').count
+  end
+
   def test_submit_with_audio_url_sends_url_and_stores_external_id
     task = make_task(audio_url: 'https://example.com/a.mp3')
     captured = nil
@@ -110,6 +125,15 @@ class SunoSeparateVocalsHandlerTest < BotTest
     assert_equal 'fresh', captured[:audio_url]
   end
 
+  def test_unavailable_second_clip_does_not_start_a_paid_job_for_the_first
+    task = make_task(source_task_id: 'song-1', clip_index: 2)
+    with_client(fetch_audio_ids: ->(_id) { ['only-take'] },
+                separate_vocals: ->(**_) { flunk 'submitted wrong clip' }) do
+      assert_equal :failed, @handler.call(fresh(task), @api)
+    end
+    assert_equal 'separation_unknown_audio_id', fresh(task).result_hash['error']
+  end
+
   def test_submit_with_suno_source_resolves_audio_id_for_clip
     task = make_task(source_task_id: 'song-1', clip_index: 2)
     captured = nil
@@ -125,7 +149,7 @@ class SunoSeparateVocalsHandlerTest < BotTest
 
   def test_permanent_submit_error_fails_now_with_agent_event
     task = make_task(audio_url: 'https://example.com/a.mp3')
-    with_client(separate_vocals: ->(**_) { raise 'Suno /api/v1/vocal-removal/generate failed: 429 insufficient credits' }) do
+    with_client(separate_vocals: ->(**_) { raise SunoClient::SubmitError.new(429, 'Suno /api/v1/vocal-removal/generate failed: 429 insufficient credits') }) do
       assert_equal :failed, @handler.call(task, @api)
     end
     assert_equal 'failed', fresh(task).status
@@ -137,11 +161,11 @@ class SunoSeparateVocalsHandlerTest < BotTest
 
   # Each attempt loads a fresh row, like TaskRunner does per poll — the
   # submit_failures counter must survive in the DB, not in a shared object.
-  def test_transient_submit_error_reraises_then_gives_up_at_cap
+  def test_transient_submit_error_retries_then_gives_up_at_cap
     task = make_task(audio_url: 'https://example.com/a.mp3')
-    with_client(separate_vocals: ->(**_) { raise 'Suno /api/v1/vocal-removal/generate failed: code=455 maintenance' }) do
+    with_client(separate_vocals: ->(**_) { raise SunoClient::SubmitError.new(455, 'Suno /api/v1/vocal-removal/generate failed: code=455 maintenance') }) do
       (SunoSeparateVocalsHandler::MAX_SUBMIT_FAILURES - 1).times do |i|
-        assert_raises(RuntimeError) { @handler.call(fresh(task), @api) }
+        assert_equal :pending, @handler.call(fresh(task), @api)
         persisted = fresh(task)
         assert_equal i + 1, persisted.params_hash['submit_failures']
         assert_equal 'retrying', persisted.lifecycle_phase

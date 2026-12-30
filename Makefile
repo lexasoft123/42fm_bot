@@ -8,6 +8,8 @@ BACKUP_KEEP ?= 5
 TEST_FILES := \
 	test/song_search_test.rb \
 	test/agent_test.rb \
+	test/harness_test.rb \
+	test/agent_v2_harness_context_test.rb \
 	test/agent_v2_test.rb \
 	test/agent_factual_grounding_test.rb \
 	test/bot_state_tool_test.rb \
@@ -80,6 +82,7 @@ TEST_FILES := \
 	test/access_request_test.rb \
 	test/telegram_rich_client_test.rb \
 	test/message_sender_rich_test.rb \
+	test/agent_v2_harness_entry_test.rb \
 	test/gpt_chat_test.rb \
 	test/production_agent_quality_eval_test.rb
 

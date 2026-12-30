@@ -1,0 +1,319 @@
+require_relative 'test_helper'
+require 'ostruct'
+require 'telegram/bot'
+require_relative '../lib/settings'
+require_relative '../lib/message_responder'
+require_relative '../lib/agent_v2/harness'
+require_relative '../lib/task_runner'
+require_relative '../lib/task_handlers/agent_wakeup_handler'
+
+LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
+
+class HarnessTest < BotTest
+  CHAT = -743
+  TEXT = 'Нарисуй рыжего кота'.freeze
+
+  def setup
+    super
+    Settings.instance_variable_set(:@_settings, OpenStruct.new(
+      chat_gpt: { 'context_messages_size' => 10 }, telegram: { 'token' => '42:fake' },
+      auth: { 'rate_limits' => {}, 'super_admins' => [] }, knowledge: { 'extract_every' => 100 }, suno: {},
+      image_gen: { 'models' => { 'wan-2.7' => { 'edit' => 'fake/wan-edit' } } }))
+    @chat = Chat.create!(chat_id: CHAT, authorized: true, agent_engine: 'harness')
+    @user = User.create!(uid: 7, name: 'kat', role: 'member')
+    @requests = []
+    @id = 0
+  end
+
+  def origin(text = TEXT)
+    Message.create!(chat_id: CHAT, message_id: 100, user_uid: @user.uid, role: 'user', body: text)
+  end
+
+  def proposal(name, args, id: nil)
+    { 'id' => id || "call_#{@id += 1}", 'type' => 'function',
+      'function' => { 'name' => name, 'arguments' => args.to_json } }
+  end
+
+  def reply(*calls, text: nil)
+    { 'choices' => [{ 'message' => { 'role' => 'assistant', 'content' => text, 'tool_calls' => calls },
+      'finish_reason' => calls.empty? ? 'stop' : 'tool_calls' }] }
+  end
+
+  def discover(*names)
+    reply(proposal('load_tools', { names: names }))
+  end
+
+  def scripted(*responses, api: 'openai')
+    factory = lambda do |messages, **options|
+      instance = Object.new
+      calls = @requests
+      instance.define_singleton_method(:call_raw) do |tools:, **|
+        calls << { messages: messages.dup, tools: tools, options: options }
+        raise 'Unexpected provider request' if responses.empty?
+        raw = responses.shift
+        raw.respond_to?(:call) ? raw.call : raw
+      end
+      instance
+    end
+    GptMaster.stub(:resolve_setting, { api_type: api }) do
+      GptMaster.stub(:new, factory) { yield }
+    end
+  end
+
+  def answer(*responses, text: TEXT, api: 'openai', **options)
+    scripted(*responses, api: api) do
+      @engine = Agent.engine_for(CHAT).new(text: text, context: '[]', chat_id: CHAT, user: @user,
+        requester_uid: 7, message_id: 100, radio: nil, **options)
+      @engine.run
+    end
+  end
+
+  def dispatched
+    @engine.last_turn_metrics[:dispatched]
+  end
+
+  def test_real_dispatch_preserves_clarification_and_does_not_infer_image_call
+    refute_includes AgentV2::Harness.ancestors, Agent::Turn
+    message = OpenStruct.new(text: "бот #{TEXT}", message_id: 100, date: Time.now.to_i,
+      chat: OpenStruct.new(id: CHAT, type: 'supergroup'), from: OpenStruct.new(id: 7, is_bot: false))
+    responder = MessageResponder.new(bot: nil, message: message, radio: nil)
+    responder.define_singleton_method(:report_response_error) { |error| raise error }
+    responder.define_singleton_method(:deliver_response) { |result| result }
+    scripted(reply(text: 'Какого цвета?')) { assert_equal 'Какого цвета?', responder.respond.payload }
+    assert_equal 1, @requests.size
+    assert_equal ['load_tools'], @requests.first[:tools].map { |d| AgentV2::Tools.tool_name(d) }
+    assert_empty BackgroundTask.all
+  end
+
+  def test_event_silence_is_a_typed_control_and_literal_text_survives
+    dismiss = reply(proposal('dismiss_event', {}))
+    assert_equal '', answer(dismiss, user_initiated: false)
+    assert_equal 'silent', @engine.last_turn_metrics[:status]
+    names = @requests.last[:tools].first.dig(:function, :parameters, :properties, 'names', :items, :enum)
+    assert_equal ['calculate'], names
+    assert_equal '(skip)', answer(reply(text: '(skip)'))
+    assert_equal 'ok', answer(dismiss, reply(text: 'ok'))
+    assert_empty dispatched
+  end
+
+  def test_visible_blocks_and_literal_content_survive
+    raw = { 'content' => [{ 'type' => 'text', 'text' => 'Первая часть' },
+      { 'type' => 'thinking', 'thinking' => 'private' }, { 'type' => 'text', 'text' => 'Вторая часть' }] }
+    assert_equal "Первая часть\nВторая часть", answer(raw, api: 'anthropic')
+    ['Analysis: data are missing.', '{"task_id": 42}', '«вернусь через минуту»',
+     'Задача на собеседовании — обрабатывать события в очереди.'].each do |text|
+      assert_equal text, answer(reply(text: text))
+    end
+    assert_equal 5, @requests.size
+  end
+
+  def test_anthropic_batch_results_are_grouped_and_ordered
+    select = { 'content' => [{ 'type' => 'tool_use', 'id' => 'load', 'name' => 'load_tools',
+      'input' => { 'names' => ['calculate'] } }] }
+    calls = [2, 3].map do |n|
+      { 'type' => 'tool_use', 'name' => 'calculate', 'id' => "id#{n}",
+        'input' => { 'operation' => 'add', 'operands' => [n, 1] } }
+    end
+    answer(select, { 'content' => calls }, { 'content' => [{ 'type' => 'text', 'text' => 'ok' }] }, api: 'anthropic')
+    assert_equal %w[3.0 4.0], @requests.last[:messages].last[:content].map { |r| r[:content] }
+    assert_equal 2, dispatched['calculate']
+  end
+
+  def test_public_query_and_graph_answer_are_unmodified_without_review
+    seen = []
+    handler = ->(args, _) { seen << args.fetch('query'); 'data' }
+    text = "График\n[источник](https://example.org/a_(b))"
+    Agent::ToolRegistry.find('google_search').stub(:handler, -> { handler }) do
+      assert_equal text, answer(discover('google_search'),
+        reply(proposal('google_search', { query: 'Ерофеев', media_type: 'text' })), reply(text: text), text: 'Найди Ерофеева')
+    end
+    assert_equal ['Ерофеев'], seen
+    assert_equal 3, @requests.size
+  end
+
+  def test_rejects_malformed_batch_before_first_effect_and_mixed_discovery
+    origin
+    draw = proposal('generate_image', { prompt: 'кот' })
+    answer(discover('generate_image'), reply(draw, proposal('calculate', {})), reply(text: 'no'))
+    assert_empty dispatched
+    answer(reply(draw, proposal('load_tools', { names: ['generate_image'] })), reply(text: 'no'))
+    assert_empty dispatched
+    assert_empty BackgroundTask.all
+  end
+
+  def test_private_read_taints_later_search_and_page_requires_actual_source
+    answer(discover('load_messages', 'google_search', 'fetch_page'),
+      reply(proposal('fetch_page', { url: 'https://example.org/private' })),
+      reply(proposal('load_messages', { anchor_id: 100 })),
+      reply(proposal('google_search', { query: 'private', media_type: 'text' })), reply(text: 'ok'))
+    assert_equal({ 'load_messages' => 1 }, dispatched)
+    assert_equal 2, @engine.last_turn_metrics[:denied]['denied']
+  end
+
+  def test_scope_and_revocation
+    origin
+    draw = [discover('generate_image'), reply(proposal('generate_image', { prompt: 'кот' })), reply(text: 'no')]
+    [{ requester_uid: nil }, { forwarded: true }, { user_initiated: false }, { excluded_tools: ['generate_image'] }].each do |options|
+      answer(*draw, **options)
+      assert_empty dispatched
+    end
+    @chat.update!(authorized: false)
+    answer(*draw)
+    assert_empty dispatched
+    assert_empty BackgroundTask.all
+  end
+
+  def test_paid_dedup_at_quota_with_original_prompt_and_no_last_turn
+    origin
+    RateLimiter.stub(:exceeded?, true) do
+      RateLimiter.stub(:minutes_until_free, 2) do
+        2.times do
+          result = answer(discover('generate_image'),
+            *2.times.map { reply(proposal('generate_image', { prompt: 'red cat in amber light' })) }, nil)
+          assert_includes result, 'через 2 мин'
+          assert_equal 1, dispatched['generate_image']
+        end
+      end
+    end
+    job = BackgroundTask.sole
+    assert_equal 'image_generate', job.task_type
+    assert_equal 'harness', job.params_hash.dig('paid_retry', 'engine')
+    assert_in_delta 120, job.run_at - Time.now, 2
+    job.update!(run_at: Time.now - 1)
+    assert AgentV2::MediaQueue.admit(job)
+    refute AgentV2::MediaQueue.admit(job)
+  end
+
+  def test_timer_scope_and_gif_denial
+    text = 'напомни через минуту'
+    origin(text)
+    result = answer(discover('schedule_wakeup'),
+      reply(proposal('schedule_wakeup', { delay_seconds: 60, reason: 'note' })), nil, text: text)
+    assert_includes result, 'Таймер установлен'
+    timer = BackgroundTask.sole
+    options = AgentV2::Wakeup.authorized_request(timer)
+    assert_equal text, options[:text]
+    answer(discover('google_search'), reply(proposal('google_search', { media_type: 'gif', query: 'gif' })),
+      reply(text: 'ok'), wakeup: timer)
+    assert_empty dispatched
+    @chat.update!(agent_engine: 'legacy')
+    refute AgentV2::Wakeup.authorized_request(timer)
+  end
+
+  def test_correction_discards_pending_call_and_allows_scoped_reads
+    progress = Object.new
+    pending = false
+    progress.define_singleton_method(:correction_pending?) { pending }
+    progress.define_singleton_method(:finish_corrections) do
+      next [] unless pending
+      pending = false
+      ['Не ищи. Просто скажи «привет».']
+    end
+    assert_equal 'Привет', answer(-> { pending = true; discover('google_search') }, reply(text: 'Привет'),
+      text: 'Проверь новости о Марсе', progress: progress)
+    assert_empty dispatched
+    assert_equal 1, @engine.last_turn_metrics[:corrections]
+  end
+
+  def test_invalid_args_can_be_corrected_but_the_output_partition_is_stable
+    origin
+    variants = { deliverables: %w[рыжего кота], deliverable: 'рыжего' }
+    image = ->(args) { reply(proposal('generate_image', args)) }
+    answer(discover('generate_image'), image.call(prompt: ''), image.call(prompt: 'amber cat'),
+      image.call(prompt: 'another cat', routing: variants), reply(text: 'ok'))
+    assert_equal 'amber cat', BackgroundTask.sole.params_hash['prompt']
+    assert_equal 2, dispatched['generate_image']
+    assert_equal 1, @engine.last_turn_metrics[:denied]['output_conflict']
+
+    answer(discover('generate_image'), image.call(prompt: 'duplicate', routing: variants), reply(text: 'ok'))
+    assert_equal 1, @engine.last_turn_metrics[:denied]['queue_rejected']
+    assert_equal 1, BackgroundTask.count
+  end
+
+  def test_multiple_outputs_cannot_be_merged_to_drop_a_prerequisite
+    origin
+    parts = { deliverables: %w[рыжего кота], deliverable: 'рыжего', prerequisite: 'web' }
+    answer(discover('generate_image'), reply(proposal('generate_image', { prompt: 'cat', routing: parts })),
+      reply(proposal('generate_image', { prompt: 'cat' })), reply(text: 'no'))
+    assert_equal 1, @engine.last_turn_metrics[:denied]['missing_dependency_or_source']
+    assert_equal 1, @engine.last_turn_metrics[:denied]['output_conflict']
+    assert_empty BackgroundTask.all
+  end
+
+  def test_source_controls_and_scoped_catalog
+    origin
+    answer(discover('cover_audio'), reply(proposal('cover_audio', cover_args.merge(upload_url: 'https://example.org/private'))),
+      reply(text: 'no'), forum_chat: true)
+    assert_empty dispatched
+    names = @requests.first[:tools].first.dig(:function, :parameters, :properties, 'names', :items, :enum)
+    assert_empty names & %w[inspect_bot_state get_random_phrase knowledge_search remember]
+    assert_includes names, 'load_messages'
+    assert_empty BackgroundTask.all
+  end
+
+  def cover_args
+    { style: 'brass', title: 'horns', instrumental: true, upload_url: '', lyrics: '',
+      negative_tags: '', topic: '', with_cover_art: false }
+  end
+
+  def test_cover_revision_uses_verified_user_control_and_preserves_original_take
+    Message.create!(chat_id: CHAT, message_id: 80, role: 'bot', body: 'take 2',
+      bg_task_external_id: 'take', message_thread_id: 55)
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_cover_audio', status: 'done',
+      external_id: 'take', params: { user_uid: 7, upload_file_id: 'original-telegram-id', style: 'old',
+        cover_requirements: ['Keep tempo'], instrumental: true, title: 'Title' }.to_json)
+    feedback = origin('Add brass')
+    feedback.update!(reply_to_message_id: 80)
+    request = -> { [discover('cover_audio'), reply(proposal('cover_audio', cover_args)), nil] }
+    result = answer(*request.call, text: feedback.body, reply_to_message_id: 80)
+    assert_includes result, 'бот /cover 100'
+    assert_equal 1, BackgroundTask.count
+    confirm = 'бот /cover 100'
+    Message.create!(chat_id: CHAT, message_id: 101, user_uid: 7, role: 'user', body: confirm)
+    answer(discover('generate_image'), reply(proposal('generate_image', { prompt: 'wrong' })), nil,
+      text: '/cover 100', original_request_text: confirm, message_id: 101)
+    assert_empty dispatched
+    RateLimiter.stub(:exceeded?, true) do
+      RateLimiter.stub(:minutes_until_free, 2) do
+        answer(*request.call, text: '/cover 100', original_request_text: confirm, message_id: 101)
+      end
+    end
+    assert_equal 1, dispatched['cover_audio']
+    job = BackgroundTask.where(status: 'pending').sole
+    assert_equal 'original-telegram-id', job.params_hash['upload_file_id']
+    assert_equal ['Keep tempo', 'Add brass'], job.params_hash['cover_requirements']
+    assert_equal 'brass', job.params_hash['style']
+    assert job.run_at
+    feedback.update!(edited_at: Time.now)
+    job.update!(run_at: Time.now - 1)
+    refute AgentV2::MediaQueue.admit(job)
+    assert_equal 'cancelled', job.reload.status
+    assert_includes answer(text: '/cover 100', original_request_text: confirm, message_id: 101), 'Не удалось подтвердить'
+    assert_empty dispatched
+  end
+
+  def test_conflicting_explicit_rule_target_is_not_rewritten
+    origin
+    tool = Agent::ToolRegistry.find('repeal_rule')
+    resolver = ->(args, _) { args.merge('id' => 'r-002') }
+    tool.stub(:resolve_target, -> { resolver }) do
+      answer(discover('repeal_rule'), reply(proposal('repeal_rule', { id: 'r-001' })), reply(text: 'no'))
+    end
+    assert_empty dispatched
+    assert_equal 1, @engine.last_turn_metrics[:denied]['target_conflict']
+  end
+
+  def test_discovery_can_materialize_every_authorized_schema
+    answer(reply(text: 'ok'), radio: Object.new)
+    names = @requests.first[:tools].first.dig(:function, :parameters, :properties, 'names', :items, :enum)
+    answer(discover(*names), reply(text: 'ok'), radio: Object.new)
+    tools = @requests.last[:tools]
+    assert_equal names.sort, tools.map { |d| AgentV2::Tools.tool_name(d) }.sort
+    tools.each do |definition|
+      tool = Agent::ToolRegistry.find(AgentV2::Tools.tool_name(definition))
+      next unless tool
+      required = Agent::ToolRegistry.definition_for(tool, api_type: 'openai').dig(:function, :parameters, :required)
+      assert_equal required, definition.dig(:function, :parameters, :required)
+    end
+  end
+end
