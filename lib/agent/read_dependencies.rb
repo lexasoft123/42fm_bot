@@ -38,7 +38,8 @@ module Agent
 
     attr_reader :missing
 
-    def initialize
+    def initialize(source_chars: 9000)
+      @source_chars = source_chars
       @sources = { web: {}, read: {} }
     end
 
@@ -52,7 +53,7 @@ module Agent
 
       entries.delete(source)
       entries.shift if entries.size >= 8
-      entries[source] = text.to_s.first(9000)
+      entries[source] = text.to_s.first(@source_chars)
     rescue URI::InvalidURIError
       nil
     end

@@ -23,8 +23,10 @@ module AgentV2
         @turn_llm_calls += 1
         attachments = { photo: @photo_source_present, audio: !!@audio, video: @tool_ctx[:video_references].any? }
         attachments[:completed_cover] = @cover_revision.job.id if @cover_revision
-        @route = Route.choose(@text, reply: proof_reply, attachments: attachments,
+        @linked_question = linked_question
+        @route = Route.choose(@text, reply: proof_reply, previous_question: @linked_question&.first(1200), attachments: attachments,
                               chat_id: @chat_id, user_uid: @user.uid, available: eligible_tools.keys)
+        @previous_question = @linked_question if @route&.continue_question
         @route_source = @route ? 'model' : 'fallback'
         interrupt_for_correction!
       end
@@ -43,7 +45,7 @@ module AgentV2
       domains.delete('web') if @direct_answer_requested || supplied_text_for_explanation?
       domains << 'chat' if domains.empty?
       @implicit_web = domains.include?('web') && !factual_search_required?
-      @route = Route.new(domains.uniq, @route.selected)
+      @route = @route.with(domains: domains.uniq)
       allowed = @route.tools
       @excluded_tools |= (Agent::ToolRegistry.tools.map(&:name) + ['load_skill']) - allowed
       @compound_recall = true if domains.include?('memory') && allowed.include?('google_search')
@@ -53,29 +55,32 @@ module AgentV2
     # search tool already resolves a proof follow-up to the cited claim.
     def factual_clauses_for_evidence
       return [] if @route&.domains == ['memory'] && !medical_factual_request? && !routing_text.match?(Agent::Turn::EXPLICIT_RESEARCH)
-      return super unless @implicit_web
+      return [@previous_question] if @previous_question
+      return super unless @implicit_web || (@route_source == 'fallback' && @text_search_count.to_i.positive?)
       return [proof_subject].compact if proof_followup?
 
       # Mixed questions have a private part. Only the validated, actually
       # dispatched public fragment is eligible for external verification.
       return @text_search_queries.presence || [@text] if @compound_recall
 
-      @implicit_needs ||= split_request_clauses(routing_text).flat_map do |clause|
-        quoted_passages(clause.gsub(/„([^“]+)“/, '«\1»')).presence || [clause]
-      end
+      split_request_clauses(routing_text)
     end
 
-    # Resolve a pronoun only against the scoped reply. A query rewrite must
-    # never silently remove any named subject from the original question.
-    def search_subject(clause, query_words, normalize)
-      terms = super
-      return terms unless @implicit_web && clause.match?(Agent::Turn::SUBJECT_PRONOUN) && (parent = proof_reply)
+    # A linked question provides context, never tool arguments or authority.
+    def linked_question
+      reply = proof_reply
+      return unless reply && reply['role'] == 'bot' && reply['reply_to'] && !reply['fwd'] && !reply['quote']
+      return if proof_subject || @local_chat_lookup || @public_nickname_search
 
-      source = normalize.call(parent['quote'].presence || parent['msg'])
-      resolved = source.select { |term| query_words.any? { |word| entity_token_match?(term, word) } }
-      return terms if resolved.empty?
+      parent = Agent::ToolRouting.linked_replies(@tool_ctx)[1]
+      return unless parent && parent['role'] == 'user' && !parent['fwd'] && parent['msg'].present?
+      return if parent['msg'].match?(Agent::Turn::PRIVATE_PROOF_SUBJECT) || reply['msg'].to_s.match?(Agent::Turn::PRIVATE_PROOF_SUBJECT)
 
-      terms.reject { |term| term.match?(Agent::Turn::SUBJECT_PRONOUN) } | resolved
+      parent['msg']
+    end
+
+    def proof_followup?
+      !@previous_question && super
     end
   end
 end

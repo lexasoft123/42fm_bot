@@ -88,7 +88,7 @@ module Agent
         @search_nudged = true
         return :retry
       end
-      if factual_search_required? && !search_evidence_complete? && (!trusted_simple_acknowledgement || medical_factual_request?) && @text_search_queries.size < 2 && !@search_nudged && i < MAX_ITERATIONS - 1
+      if factual_search_required? && !search_evidence_complete?(draft: text) && (!trusted_simple_acknowledgement || medical_factual_request?) && @text_search_queries.size < 2 && !@search_nudged && i < MAX_ITERATIONS - 1
         @search_nudged = true
         messages << build_assistant_message(raw)
         if @search_result_urls.any? && evidence_needs.any? { |clause| current_external_question?(clause) }

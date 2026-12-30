@@ -40,7 +40,9 @@ class AgentV2Test < BotTest
     Commands::GptChat.new(ctx)
   end
 
-  def scripted(*responses, api: 'openai')
+  SUPPORTED = '{"ready":true,"citation_ids":[1]}'.freeze
+
+  def scripted(*responses, api: 'openai', verification: '{"ready":false}')
     factory = lambda do |messages, **options|
       instance = Object.new
       calls = @requests
@@ -52,7 +54,13 @@ class AgentV2Test < BotTest
       end
       instance.define_singleton_method(:call) { call_raw(tools: []) }
       instance.define_singleton_method(:call_with_outcome) do
-        GptMaster::CallOutcome.new(status: :ok, text: call_raw(tools: []))
+        if options[:purpose] == 'web_verification'
+          calls << { messages: messages.dup, tools: [], options: options }
+          verdict = verification.respond_to?(:call) ? verification.call(JSON.parse(messages.first[:content])) : verification
+          GptMaster::CallOutcome.new(status: :ok, text: verdict)
+        else
+          GptMaster::CallOutcome.new(status: :ok, text: call_raw(tools: []))
+        end
       end
       instance
     end
@@ -203,7 +211,7 @@ class AgentV2Test < BotTest
       HindsightMemory.stub(:search_facts, ->(*) { flunk 'public question reached the bank' }) do
         scripted(route, openai(call('knowledge_search', { query: question })),
                  openai(call('google_search', { query: 'Ерофеев Слеза комсомолки', media_type: 'text' }, id: 'b')),
-                 openai(text: 'В тексте указаны количества.')) do
+                 openai(text: 'В тексте указаны количества.'), verification: SUPPORTED) do
           assert_equal 'В тексте указаны количества.', run_engine(question, context: [{ id: 11, msg: 'PRIVATE' }].to_json)
         end
       end
@@ -223,6 +231,128 @@ class AgentV2Test < BotTest
     assert_equal({ 'google_search' => 1 }, metrics[:dispatched])
   ensure
     search.handler = old if search
+  end
+
+  def with_web_source
+    tool = Agent::ToolRegistry.find('google_search')
+    old = tool.handler
+    tool.handler = lambda do |args, ctx|
+      ctx[:record_text_search].call(args.fetch('query'), [
+        { title: 'Психоанализ', snippet: 'Фрейд описывал фиксацию на анальной стадии.', link: 'https://example.org/stage' }
+      ])
+      'Фрейд описывал фиксацию на анальной стадии.'
+    end
+    yield openai(call('google_search', { query: 'Freud anal fixation', media_type: 'text' }))
+  ensure
+    tool.handler = old
+  end
+
+  def test_web_continuation_resolves_the_persisted_original_in_command_and_verifier
+    enable_router
+    question = 'Бот расскажи про застревание на анальной стадии по Фрейду'
+    Message.create!(chat_id: CHAT, message_id: 2, message_thread_id: 7, role: 'user', user: @user, body: question)
+    Message.create!(chat_id: CHAT, message_id: 90, message_thread_id: 7, role: 'bot', body: 'Пока не знаю ответа.', reply_to_message_id: 2)
+    Settings.chat_gpt['context_messages_size'] = 1
+    answer = 'Фрейд называл такое застревание фиксацией.'
+    route = '{"routes":["web"],"tools":["google_search"],"continue_question":true}'
+    with_web_source do |query|
+      ['Так загугли, заебал', 'Загугли'].each do |request|
+        @requests.clear
+        cmd = command(request, topic: 7)
+        cmd.send(:message).reply_to_message = OpenStruct.new(message_id: 90, message_thread_id: 7, text: 'Пока не знаю ответа.',
+          photo: [], from: OpenStruct.new(id: 42, is_bot: true))
+        scripted(route, query, openai(text: answer), verification: SUPPORTED) do
+          assert_equal answer, cmd.execute.payload
+        end
+        assert_equal question, JSON.parse(@requests.first[:messages].first[:content])['previous_question']
+        assert_includes @requests[1][:messages].to_json, question
+        checks = @requests.select { |r| r[:options][:purpose] == 'web_verification' }
+        payload = JSON.parse(checks.sole[:messages].first[:content])
+        assert_equal question, payload['request']
+        assert_equal answer, payload.dig('arguments', 'answer')
+        refute_includes payload.to_json, request
+        refute checks.sole[:options][:debug_dump]
+      end
+    end
+    assert_empty BackgroundTask.all
+  end
+
+  def test_web_continuation_cannot_export_an_ineligible_parent
+    enable_router
+    route = '{"routes":["web"],"tools":["google_search"],"continue_question":true}'
+    [{ thread: 8 }, { fwd: true }, { msg: 'Какой мой пароль в чате? PRIVATE' }].each do |attributes|
+      rows = [{ id: 2, role: 'user', msg: 'PRIVATE', thread: 7 }.merge(attributes),
+              { id: 90, role: 'bot', msg: 'Пока не знаю ответа.', reply_to: 2, thread: 7 }]
+      scripted(route) do
+        assert_equal Agent::Turn::PROOF_CLARIFICATION, run_engine('Так загугли', context: rows.to_json,
+          forum_chat: true, forum_thread_id: 7, reply_to_message_id: 90)
+      end
+      assert_empty @engine.last_turn_metrics[:dispatched]
+      refute_includes @requests.to_json, 'PRIVATE'
+    end
+  end
+
+  def test_web_capable_prompts_exclude_ineligible_ancestors_even_on_router_failure
+    enable_router
+    rows = [{ id: 2, role: 'user', msg: 'Какой мой пароль в чате? PRIVATE' },
+            { id: 90, role: 'bot', msg: 'Пока не знаю ответа.', reply_to: 2 }]
+    ['invalid', '{"routes":["web","chat"],"tools":["google_search"]}'].each do |route|
+      draft = openai(text: 'Какой вопрос?')
+      scripted(route, draft, draft) do
+        run_engine('Так загугли', context: rows.to_json, reply_to_message_id: 90)
+      end
+      refute_includes @requests.to_json, 'PRIVATE'
+    end
+  end
+
+  def test_semantic_review_uses_the_whole_opened_excerpt_and_preserves_url_parentheses
+    url = 'https://example.org/Rock_(music)'
+    verify = lambda do |payload|
+      span = payload['source_spans'].find { |item| item['quote'].include?('в 2020 году') }
+      assert_equal url, span.fetch('source')
+      {ready: true, citation_ids: [span['id']]}.to_json
+    end
+    scripted(verification: verify) do
+      engine = AgentV2::Engine.new(text: 'Проверь, когда вышел альбом', context: '[]', knowledge: '',
+        chat_id: CHAT, user: @user, radio: nil)
+      engine.send(:record_page, url, 'a' * 10_000 + 'Альбом вышел в 2020 году.')
+      assert engine.send(:search_evidence_complete?, draft: "В 2020 году [источник](#{url}).")
+      refute engine.send(:search_evidence_complete?, draft: "В 2020 году [источник](#{url}/another).")
+    end
+  end
+
+  def test_semantic_review_keeps_all_subjects_and_rejects_bad_verdicts_even_in_fallback
+    enable_router
+    request = 'Проверь, когда вышли «Солярис» и «Дюна»? Кто их написал?'
+    draft = openai(text: 'Оба вышли вчера.')
+    with_web_source do |query|
+      ['{"ready":false}', 'malformed', '{"ready":true,"citation_ids":[22]}', nil].each do |verdict|
+        @requests.clear
+        scripted('invalid', select_tools('google_search'), query, draft, draft, verification: verdict) do
+          assert_equal 'Пока не знаю ответа.', run_engine(request)
+        end
+        checks = @requests.select { |r| r[:options][:purpose] == 'web_verification' }
+        assert_equal request, JSON.parse(checks.sole[:messages].first[:content])['request']
+      end
+      scripted('invalid', select_tools('google_search'), query, draft, draft) do
+        assert_equal 'Пока не знаю ответа.', run_engine('Расскажи о застревании по Фрейду')
+      end
+      assert_equal 'unverified', @engine.last_turn_metrics[:search_outcome]
+    end
+  end
+
+  def test_semantic_approval_is_specific_to_the_draft_and_retrieved_urls
+    enable_router
+    request = 'Расскажи про застревание по Фрейду'
+    answer = 'В теории Фрейда это фиксация.'
+    with_web_source do |query|
+      verifier = ->(payload) { payload.dig('arguments', 'answer').start_with?(answer) ? SUPPORTED : '{"ready":false}' }
+      scripted('{"routes":["web"],"tools":["google_search"]}', query, openai(text: answer), verification: verifier) do
+        assert_equal answer, run_engine(request)
+        refute @engine.send(:search_evidence_complete?, draft: 'Другое утверждение.')
+        refute @engine.send(:search_evidence_complete?, draft: "#{answer} https://example.org/invented")
+      end
+    end
   end
 
   def test_implicit_search_preserves_each_title_and_rejects_an_unrelated_novel
@@ -261,13 +391,13 @@ class AgentV2Test < BotTest
     end
     context = [{ id: 20, role: 'bot', msg: 'Марс покрыт пылью (https://science.nasa.gov/mars/).' }].to_json
     scripted('{"routes":["chat"]}', select_tools('google_search'), openai(call('google_search', { query: 'пруф', media_type: 'text' })),
-             openai(text: 'Марс покрыт пылью.')) do
+             openai(text: 'Марс покрыт пылью.'), verification: SUPPORTED) do
       assert_equal 'Марс покрыт пылью.', run_engine('пруфани', context: context, reply_to_message_id: 20)
     end
     assert_equal ['Марс покрыт пылью.'], queries
     assert_equal 'evidence', @engine.last_turn_metrics[:search_outcome]
     scripted('{"routes":["chat"]}', select_tools('google_search'), openai(call('google_search', { query: 'Марс', media_type: 'text' })),
-             openai(text: 'Марс покрыт пылью.')) { run_engine('погугли Марс') }
+             openai(text: 'Марс покрыт пылью.'), verification: SUPPORTED) { run_engine('погугли Марс') }
     assert_equal 'Марс', queries.last
     assert_equal 1, @engine.last_turn_metrics[:search_count]
   ensure
@@ -282,7 +412,7 @@ class AgentV2Test < BotTest
     search.handler = lambda do |args, ctx|
       queries << args.fetch('query')
       ctx[:record_text_search].call(queries.last, [
-        { title: 'Афиша фестиваля Ледяная Комета', link: 'https://example.org/program' }
+        { title: 'Афиша фестиваля Ледяная Комета', snippet: 'Зал Медная Сфера.', link: 'https://example.org/program' }
       ])
       'Зал Медная Сфера.'
     end
@@ -290,7 +420,7 @@ class AgentV2Test < BotTest
     private_query = { query: 'талисман ночного эфира', media_type: 'text' }
     public_query = private_query.merge(routing: { public_query: 'фестиваля «Ледяная Комета»' })
     scripted('{"routes":["memory","web"],"tools":["google_search"]}', openai(call('google_search', private_query)),
-             openai(call('google_search', public_query, id: 'b')), openai(text: 'Зал Медная Сфера.')) do
+             openai(call('google_search', public_query, id: 'b')), openai(text: 'Зал Медная Сфера.'), verification: SUPPORTED) do
       assert_equal 'Зал Медная Сфера.', run_engine(request)
     end
     assert_equal ['фестиваля «Ледяная Комета»'], queries
@@ -312,7 +442,7 @@ class AgentV2Test < BotTest
       'В 1921.'
     end
     scripted('{"routes":["web"],"tools":["google_search"]}', openai(call('google_search', { query: 'Лем дата рождения', media_type: 'text' })),
-             openai(text: 'В 1921.')) do
+             openai(text: 'В 1921.'), verification: SUPPORTED) do
       assert_equal 'В 1921.', run_engine('А когда он родился?', reply_to_message_id: 1,
         context: [{ id: 1, role: 'bot', msg: 'Автор — Станислав Лем.' }].to_json)
     end
@@ -423,15 +553,15 @@ class AgentV2Test < BotTest
     assert_equal 'not_required', @engine.last_turn_metrics[:search_outcome]
   end
 
-  def test_invalid_route_degrades_to_authorized_catalog_and_counts_optional_search
+  def test_invalid_route_degrades_to_authorized_catalog_and_checks_text_search
     enable_router
     tool = Agent::ToolRegistry.find('google_search')
     old = tool.handler
     tool.handler = ->(*) { 'Ничего не найдено' }
     scripted('{"routes":["invented"]}', select_tools('google_search'), openai(call('google_search', { query: 'проверка', media_type: 'text' })),
-             openai(text: 'Не знаю.')) { run_engine('Что скажешь?') }
+             openai(text: 'Не знаю.'), openai(text: 'Не знаю.')) { run_engine('Что скажешь?') }
     assert_equal 1, @engine.last_turn_metrics[:search_count]
-    assert_equal 'no_results', @engine.last_turn_metrics[:search_outcome]
+    assert_equal 'unverified', @engine.last_turn_metrics[:search_outcome]
     assert_equal 'fallback', @engine.last_turn_metrics[:route_source]
     assert_equal 'web', @engine.last_turn_metrics[:route]
     refute_includes @requests.last[:tools].map { |d| AgentV2::Tools.tool_name(d) }, 'radio_remove'

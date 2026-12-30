@@ -163,11 +163,12 @@ module Commands
       if role == 'bot' && target.caption.blank?
         scope = Message.where(chat_id: chat_id, role: 'bot', message_id: target.message_id)
         scope = scope.where(message_thread_id: message.message_thread_id) if forum_chat || message.chat.type == 'private'
-        body = scope.pick(:body).presence || body
+        saved_body, saved_parent = scope.pick(:body, :reply_to_message_id)
+        body = saved_body.presence || body
       end
       { 'id' => target.message_id, 'thread' => thread_id, 'role' => role, 'who' => author,
         'msg' => body,
-        'quote' => quote_text, 'reply_to' => parent&.message_id,
+        'quote' => quote_text, 'reply_to' => parent&.message_id || saved_parent,
         'fwd' => (true if forward), 'edited' => (true if edited) }.compact
     end
 

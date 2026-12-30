@@ -3,6 +3,7 @@ require_relative 'agent/tool_registry'
 require_relative 'agent_v2/route'
 require_relative 'agent_v2/context'
 require_relative 'agent_v2/routing'
+require_relative 'agent_v2/web_evidence'
 require_relative 'agent_v2/conversation'
 require_relative 'agent_v2/tools'
 require_relative 'agent_v2/discovery'
@@ -16,6 +17,7 @@ module AgentV2
   class Engine < Agent::Turn
     include Context
     include Routing
+    include WebEvidence
 
     MAX_CALLS = 32
 
@@ -40,6 +42,7 @@ module AgentV2
 
     def run_inner
       select_route
+      return PROOF_CLARIFICATION if @route&.continue_question && !@previous_question && !proof_subject
       @tool_ctx[:cover_revision] = @cover_revision if @cover_revision && !@excluded_tools.include?('cover_audio')
       if @route&.domains&.include?('cover_revision') || (@cover_revision && @route&.selected&.include?('cover_audio'))
         return 'Ответь на свой готовый кавер или укажи номер его задачи.' unless @cover_revision

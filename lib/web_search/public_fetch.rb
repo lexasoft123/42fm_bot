@@ -14,6 +14,7 @@ module WebSearch
     MAX_PAGE_BYTES = 1_048_576
     MAX_IMAGE_BYTES = 8 * 1_048_576
     MAX_PAGE_TEXT_CHARS = 24_000
+    TOOL_EXCERPT_CHARS = 15_000
     PAGE_TYPES = %w[text/html application/xhtml+xml text/plain].freeze
     IMAGE_EXTENSIONS = {
       'image/jpeg' => '.jpg',

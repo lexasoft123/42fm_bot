@@ -282,7 +282,7 @@ module Agent
           @image_failure_notice || (@last_action_tool == 'generate_image' && deterministic_action_fallback) || 'Иллюстрация не запущена.'
         end
         if (result == notice || result == SAFE_FAILURE_REPLY || result.blank?) && @compound_image_draft &&
-           (!factual_search_required? || search_evidence_complete?)
+           (!factual_search_required? || search_evidence_complete?(draft: @compound_image_draft))
           result = @compound_image_draft
         end
         notices = @compound_image_receipts.presence || [notice]

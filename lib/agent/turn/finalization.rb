@@ -23,6 +23,7 @@ module Agent
       end
       return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page && !@text_search_evidence
       text = sanitize_telegram_identity_links(text.to_s)
+      verified = !factual_search_required? || search_evidence_complete?(draft: text)
       if private_proof_followup? && proof_reply&.fetch('quote', nil).present? &&
          !recognizes_private_quote?(text)
         return 'Вижу выделенную цитату. Для подтверждения авторства нужна исходная реплика в истории этой темы.'
@@ -41,12 +42,12 @@ module Agent
       end
       if @last_action_tool.to_s == 'generate_image' && !compound_image_reply? && text.match?(/(?:переписал|изменил|скорректировал|адаптировал|смягчил|переформулировал|rewrite|rewrote|modified|revised|adjusted).{0,80}(?:промпт|запрос|описани|prompt|request)|(?:рисую|генерирую|передал).{0,20}\bбез\s/iu)
         acknowledgement = trusted_simple_acknowledgement
-        return factual_search_required? && !search_evidence_complete? ? "#{acknowledgement}\n#{unverified_fact_notice}" : acknowledgement if acknowledgement
+        return verified ? acknowledgement : "#{acknowledgement}\n#{unverified_fact_notice}" if acknowledgement
       end
       action_text = action_outcome_message(text)
       if action_text
         action_text = append_trusted_task_ids(action_text)
-        return action_text + "\n#{unverified_fact_notice}" if factual_search_required? && !search_evidence_complete?
+        return action_text + "\n#{unverified_fact_notice}" unless verified
         return action_text
       end
       if (text == SAFE_FAILURE_REPLY || integrity_violation?(text)) && (acknowledgement = deterministic_action_fallback)
@@ -72,7 +73,7 @@ module Agent
       target_missing ||= @current_photo_required && @tool_ctx[:photo_source_message_id].nil? && @vision_image.nil?
       if target_missing && (@explicit_photo_ids.any? || @unavailable_view || (@photo_source_present && visual_inspection_request?))
         if @explicit_photo_ids.any? && ImageGen::EditIntent.requested?(@text) && (acknowledgement = trusted_simple_acknowledgement)
-          return acknowledgement + "\n#{unverified_fact_notice}" if factual_search_required? && !search_evidence_complete?
+          return acknowledgement + "\n#{unverified_fact_notice}" unless verified
           return acknowledgement
         end
         return 'Не удалось посмотреть фото: изображение недоступно модели. Попробуй отправить его ещё раз.'
@@ -94,7 +95,7 @@ module Agent
         return acknowledgement + "\n#{unverified_fact_notice}" if acknowledgement
         return 'Точной цитаты у меня нет.'
       end
-      if factual_search_required? && !search_evidence_complete?
+      unless verified
         acknowledgement = trusted_simple_acknowledgement
         return acknowledgement + "\n#{unverified_fact_notice}" if acknowledgement
         return unverified_search_reply

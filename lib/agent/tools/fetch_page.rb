@@ -12,7 +12,7 @@ Agent::ToolRegistry.register(
     page = WebSearch::PublicFetch.new.page(url, deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 6)
     next WebSearch::PAGE_UNAVAILABLE if page.to_s.empty?
 
-    excerpt = page.slice(0, 15_000)
+    excerpt = page.slice(0, WebSearch::PublicFetch::TOOL_EXCERPT_CHARS)
     ctx[:record_page]&.call(url, excerpt)
     JSON.generate(url: url, page_text: excerpt)
   }

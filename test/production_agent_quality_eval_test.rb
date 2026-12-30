@@ -50,6 +50,7 @@ when 'agent'
                      anthropic_text('Талисман — янтарный барсук. Зал — Медная Сфера.')]
         if TEST_ENGINE != Agent::Runner
           Settings.chat_gpt['settings']['agent_router'] = Settings.chat_gpt['settings'].fetch('agent')
+          FakeGptMaster.support_web_answer(1)
           responses.unshift('{"routes":["memory","web"],"tools":["google_search","hindsight_recall"]}')
         end
         FakeGptMaster.enqueue(*responses)
