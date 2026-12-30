@@ -70,8 +70,8 @@ module Agent
       false
     end
 
-    def medical_factual_request?
-      prose = routing_text.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
+    def medical_factual_request?(request = routing_text)
+      prose = request.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
       medical = prose.match?(/симптом|леч(?:и|е|ат|ит|у)|лекарств|диагноз|дозиров|болезн|препарат|medical|symptom|treatment/i)
       return false unless medical
       return false if personal_event_context?

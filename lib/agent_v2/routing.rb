@@ -24,7 +24,7 @@ module AgentV2
         attachments = { photo: @photo_source_present, audio: !!@audio, video: @tool_ctx[:video_references].any? }
         attachments[:completed_cover] = @cover_revision.job.id if @cover_revision
         @linked_question = linked_question
-        @route = Route.choose(@text, reply: proof_reply, previous_question: @linked_question&.first(1200), attachments: attachments,
+        @route = Route.choose(@text, reply: proof_reply, previous_question: @linked_question, attachments: attachments,
                               chat_id: @chat_id, user_uid: @user.uid, available: eligible_tools.keys)
         @previous_question = @linked_question if @route&.continue_question
         @route_source = @route ? 'model' : 'fallback'

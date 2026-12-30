@@ -247,6 +247,71 @@ class AgentV2Test < BotTest
     tool.handler = old
   end
 
+  def test_ordinary_web_checks_retrieved_links_without_another_model_call
+    enable_router
+    route = '{"routes":["web"],"tools":["google_search"],"web_risk":"ordinary"}'
+    answer = 'Фрейд описывал фиксацию. [Источник](https://example.org/stage).'
+    with_web_source do |query|
+      scripted(route, query, openai(text: answer), verification: ->(*) { flunk 'unexpected verifier' }) do
+        assert_equal answer, run_engine('Расскажи о теории Фрейда')
+        assert_equal 3, @requests.size
+        assert_equal 3, @engine.last_turn_metrics[:llm_calls]
+        assert_equal 'evidence', @engine.last_turn_metrics[:search_outcome]
+        assert @engine.send(:search_evidence_complete?, draft: 'Фрейд [1](https://example.org/stage)[2](https://example.org/stage)')
+        refute @engine.send(:search_evidence_complete?, draft: 'Без источника.')
+        refute @engine.send(:search_evidence_complete?, draft: answer.sub('stage', 'stageПРИМЕР'))
+        refute @engine.send(:search_evidence_complete?, draft: answer.sub('stage', 'stage!'))
+        refute @engine.send(:search_evidence_complete?, draft: "#{answer} https://example.org/stage/other")
+        @engine.send(:record_search_discovery, 'Freud', [{ link: 'https://example.org/empty' },
+          { link: 'http://127.0.0.1/private', snippet: 'Фрейд' }])
+        refute @engine.send(:search_evidence_complete?, draft: 'См. https://example.org/empty')
+        refute @engine.send(:search_evidence_complete?, draft: 'См. http://127.0.0.1/private')
+        assert @engine.send(:search_evidence_complete?, draft: answer)
+      end
+    end
+  end
+
+  def test_web_risk_requires_explicit_ordinary_and_cannot_downgrade_protected_turns
+    enable_router
+    answer = 'Фрейд описывал фиксацию. https://example.org/stage'
+    with_web_source do |query|
+      [['high', ['web'], 'Проверь спорное утверждение о Фрейде'],
+       ['unknown', ['web'], 'Расскажи о теории Фрейда'],
+       ['ordinary', ['web'], 'Как лечить болезнь по Фрейду?'],
+       ['ordinary', %w[web image], 'Расскажи о теории Фрейда и нарисуй иллюстрацию']].each do |risk, domains, question|
+        @requests.clear
+        route = { routes: domains, tools: ['google_search'], web_risk: risk }.to_json
+        scripted(route, query, openai(text: answer), verification: SUPPORTED) do
+          assert_includes run_engine(question), answer
+        end
+        assert_equal 'web_verification', @requests.last[:options][:purpose], question
+      end
+    end
+    assert_empty BackgroundTask.all
+  end
+
+  def test_ordinary_continuation_needs_the_complete_question_and_keeps_medical_review
+    enable_router
+    route = '{"routes":["web"],"tools":["google_search"],"continue_question":true,"web_risk":"ordinary"}'
+    answer = 'Фрейд описывал фиксацию. https://example.org/stage'
+    with_web_source do |query|
+      ['Расскажи о теории Фрейда', 'Как лечить болезнь?', 'История ' * 151 + 'Платить ли налог?'].each_with_index do |question, index|
+        @requests.clear
+        history = [{ id: 2, role: 'user', msg: question }, { id: 90, role: 'bot', msg: 'Пока не знаю ответа.', reply_to: 2 }]
+        scripted(route, query, openai(text: answer), verification: SUPPORTED) do
+          assert_equal answer, run_engine('Загугли', context: history.to_json, reply_to_message_id: 90)
+        end
+        assert_equal question.first(1200), JSON.parse(@requests.first[:messages].first[:content])['previous_question']
+        checks = @requests.select { |r| r[:options][:purpose] == 'web_verification' }
+        if index.zero?
+          assert_empty checks
+        else
+          assert_equal question, JSON.parse(checks.sole[:messages].first[:content])['request']
+        end
+      end
+    end
+  end
+
   def test_web_continuation_resolves_the_persisted_original_in_command_and_verifier
     enable_router
     question = 'Бот расскажи про застревание на анальной стадии по Фрейду'

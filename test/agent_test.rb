@@ -2313,6 +2313,7 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Проанализируй доклад и нарисуй иллюстрацию.', user: @user)
     url = 'https://museum-example.org/report'
     fact = 'По данным museum-example.org, выставка открылась в пятницу.'
+    runner.send(:record_search_discovery, 'выставка', [{ link: url, snippet: fact }])
     assert_includes runner.send(:execute_tool, 'generate_image', { 'routing' => { 'prerequisite' => 'web', 'also_reply' => true }, 'prompt' => fact }), Agent::ReadDependencies::RETRY
     assert_empty started
     runner.send(:record_page, url, 'Выставка открылась в пятницу.')

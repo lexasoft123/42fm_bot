@@ -27,6 +27,7 @@ module AgentV2
       @answer_sources ||= {}
       rows.reverse_each do |row|
         url = row[:link]
+        next if row[:title].blank? && row[:snippet].blank?
         next if discovery && @answer_sources.dig(url, :opened)
 
         @answer_sources.delete(url)
@@ -48,6 +49,32 @@ module AgentV2
       @previous_question || @text
     end
 
+    def ordinary_web_answer?
+      return false unless @route&.ordinary_web
+      return false if @previous_question && medical_factual_request?(@previous_question)
+      return false if proof_followup? || medical_factual_request? || exact_quote_request? ||
+                      quote_request?(web_question) || attribution_request?(web_question)
+
+      @route.tools.none? { |name| Agent::ToolRegistry.find(name)&.effect == :paid }
+    end
+
+    def cited_urls(text)
+      rest = text
+      URI::RFC2396_PARSER.extract(text, %w[http https]).map do |link|
+        before, _, rest = rest.partition(link)
+        # URI extraction can stop halfway through a destination at a non-ASCII character.
+        markdown = before.end_with?('](')
+        next unless markdown || rest[0].blank? || %w[> » ”].include?(rest[0])
+
+        @answer_sources.keys.select do |url|
+          next unless link.start_with?(url)
+
+          suffix = link.delete_prefix(url)
+          suffix.delete(')].,;!?').empty? && (!markdown || suffix.start_with?(')'))
+        end.max_by(&:size)
+      end
+    end
+
     def verify_web_answer(text)
       @verified_draft = text
       @web_supported = @text_search_evidence = false
@@ -58,10 +85,12 @@ module AgentV2
       needs_page = current_external_question?(web_question)
       return if needs_page && pages.empty?
 
-      links = URI::DEFAULT_PARSER.extract(text, %w[http https]).map do |link|
-        @answer_sources.keys.select { |url| link.start_with?(url) && link.delete_prefix(url).match?(/\A[)\].,;!?]*\z/) }.max_by(&:size)
-      end
+      links = cited_urls(text)
       return if links.include?(nil)
+      if !needs_page && ordinary_web_answer?
+        @web_supported = @text_search_evidence = links.any?
+        return
+      end
 
       evidence = Agent::ReadDependencies.new(source_chars: WebSearch::PublicFetch::TOOL_EXCERPT_CHARS)
       # ReadDependencies retains the last eight sources. Prioritize pages and links used in the draft.
