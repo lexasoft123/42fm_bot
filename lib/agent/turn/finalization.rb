@@ -23,7 +23,7 @@ module Agent
       end
       return WebSearch::PAGE_UNAVAILABLE if @failed_direct_page && !@text_search_evidence
       text = sanitize_telegram_identity_links(text.to_s)
-      verified = !factual_search_required? || search_evidence_complete?(draft: text)
+      verified = !factual_search_required? || search_evidence_complete?
       if private_proof_followup? && proof_reply&.fetch('quote', nil).present? &&
          !recognizes_private_quote?(text)
         return 'Вижу выделенную цитату. Для подтверждения авторства нужна исходная реплика в истории этой темы.'
@@ -78,7 +78,7 @@ module Agent
         end
         return 'Не удалось посмотреть фото: изображение недоступно модели. Попробуй отправить его ещё раз.'
       end
-      if exact_quote_request? || (attribution_request?(@text) && quoted_passages(text).any?)
+      if !model_web_answer? && (exact_quote_request? || (attribution_request?(@text) && quoted_passages(text).any?))
         quote_text, companion = split_quote_answer(text)
         quote_reply = sourced_quote_reply(quote_text)
         if compound_quote_request? && !quote_explanation_requested?

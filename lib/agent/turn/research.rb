@@ -70,8 +70,8 @@ module Agent
       false
     end
 
-    def medical_factual_request?(request = routing_text)
-      prose = request.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
+    def medical_factual_request?
+      prose = routing_text.gsub(/```.*?```|`[^`]*`|«[^»]*»|"[^"]*"/m, ' ')
       medical = prose.match?(/симптом|леч(?:и|е|ат|ит|у)|лекарств|диагноз|дозиров|болезн|препарат|medical|symptom|treatment/i)
       return false unless medical
       return false if personal_event_context?
@@ -158,7 +158,6 @@ module Agent
         next unless city.all? { |token| words.any? { |word| entity_token_match?(token, word) } }
         requested = weather_requested_cities(clause)
         next if requested.empty?
-        (@weather_observations ||= {})[input['city']] = result
         coverage = @weather_city_coverage[clause]
         coverage << city unless coverage.include?(city)
         all_cities = requested.all? do |name_tokens|
@@ -197,7 +196,13 @@ module Agent
       clauses.map { |clause| clause.sub(SUBJECT_PRONOUN) { subject } }
     end
 
-    def search_evidence_complete?(draft: nil)
+    def model_web_answer?
+      false
+    end
+
+    def search_evidence_complete?
+      return true if model_web_answer?
+
       needs = evidence_needs
       needs.any? && (needs - @text_search_covered).empty?
     end

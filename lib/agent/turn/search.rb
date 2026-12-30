@@ -137,7 +137,7 @@ module Agent
     end
 
     def statistic_answer_ready?
-      @single_public_statistic && !@compound_recall && @pending_prerequisites.empty? &&
+      @single_public_statistic && !model_web_answer? && !@compound_recall && @pending_prerequisites.empty? &&
         !@last_action_payload && @opened_search_pages.any?
     end
 

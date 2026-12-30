@@ -110,6 +110,10 @@ module Agent
       @parallel_evidence.each_value.any?(&:failed)
     end
 
+    def discovery_page?(url)
+      @search_queries_by_url.key?(url) && !referenced_urls.include?(url)
+    end
+
     def partial_parallel_reply
       @parallel_evidence.map do |(name, args), result|
         if name == 'weather'
@@ -122,7 +126,7 @@ module Agent
           result.failed ? 'Не удалось получить факты чата.' : result.text
         else
           url = args.fetch('url')
-          if @search_queries_by_url.key?(url) && !referenced_urls.include?(url)
+          if discovery_page?(url)
             unverified_search_reply
           elsif result.failed
             "Не удалось прочитать #{url}."
@@ -140,11 +144,18 @@ module Agent
          @parallel_evidence.values.any? { |result| !result.failed && result.evidence.present? }
         return text.present? && !integrity_violation?(text)
       end
-      return false if @opened_search_pages.empty? || text.blank? || integrity_violation?(text)
+      return false if text.blank?
+      if model_web_answer?
+        return @parallel_evidence.all? do |(name, args), result|
+          !result.failed || (name == 'google_search' && @search_result_urls.any?) ||
+            (name == 'fetch_page' && discovery_page?(args['url']))
+        end
+      end
+
+      return false if @opened_search_pages.empty? || integrity_violation?(text)
       return false unless @parallel_evidence.keys.all? do |name, args|
         (name == 'knowledge_search' && @parallel_evidence[[name, args]].failed) ||
-          name == 'google_search' || (name == 'fetch_page' && @search_queries_by_url.key?(args['url']) &&
-          !referenced_urls.include?(args['url']))
+          name == 'google_search' || (name == 'fetch_page' && discovery_page?(args['url']))
       end
 
       # A failed discovery read does not invalidate a draft grounded in

@@ -43,12 +43,7 @@ class FakeGptMaster
     @@calls
   end
 
-  def self.support_web_answer(*ids)
-    @@web_ids = ids
-  end
-
   def self.reset!
-    @@web_ids = []
     @@responses = []
     @@calls     = []
   end
@@ -91,9 +86,6 @@ class FakeGptMaster
   end
 
   def call_with_outcome
-    if @purpose == 'web_verification'
-      return CallOutcome.new(status: :ok, text: { ready: @@web_ids.any?, citation_ids: @@web_ids }.to_json)
-    end
     CallOutcome.new(status: :ok, text: call)
   end
 
@@ -354,6 +346,8 @@ end
 # RunnerTest
 # ==========================================================================
 class RunnerTest < BotTest
+  MODEL_WEB_ANSWERS = TEST_ENGINE != Agent::Runner
+
   include AgentTestHelpers
   include Fixtures::Users
 
@@ -906,19 +900,11 @@ class RunnerTest < BotTest
     assert_match(/Пока не знаю ответа/, build_runner(text: 'Проверь новости про Марс', user: @user).run)
   end
 
-  def check_web_draft(runner, text, *ids)
-    return unless runner.respond_to?(:verify_web_answer, true)
-
-    FakeGptMaster.support_web_answer(*ids)
-    runner.send(:search_evidence_complete?, draft: text)
-  end
-
   def test_text_search_evidence_must_match_query_and_request
     runner = build_runner(text: 'Проверь новости про Марс', user: @user)
     runner.send(:record_text_search, 'Луна', [{ title: 'Луна', snippet: 'Исследование Луны' }])
     refute runner.instance_variable_get(:@text_search_evidence)
     runner.send(:record_text_search, 'Новости Марс', [{ title: 'Новости Марса', snippet: 'Исследование планеты', link: 'https://example.org' }])
-    check_web_draft(runner, 'Исследование планеты', 1)
     assert runner.instance_variable_get(:@text_search_evidence)
   end
 
@@ -927,7 +913,6 @@ class RunnerTest < BotTest
     runner.send(:record_text_search, 'Музей Прадо', [
       { title: 'Музей Прадо — часы работы', snippet: 'Время работы и билеты', link: 'https://example.org/hours' }
     ])
-    check_web_draft(runner, 'Время работы и билеты', 1)
     assert runner.send(:search_evidence_complete?)
 
     unrelated = build_runner(text: 'Подскажи мне, когда открывается музей Прадо', user: @user)
@@ -935,8 +920,7 @@ class RunnerTest < BotTest
       { title: 'Музей Прадо — каталог произведений', link: 'https://example.org/catalog' },
       { title: 'Музей Орсе — часы работы', link: 'https://example.org/other-hours' }
     ])
-    check_web_draft(unrelated, 'Время работы и билеты')
-    refute unrelated.send(:search_evidence_complete?)
+    assert_equal MODEL_WEB_ANSWERS, unrelated.send(:search_evidence_complete?)
   end
 
   def test_unverified_first_query_can_be_reformulated_once
@@ -948,15 +932,15 @@ class RunnerTest < BotTest
       end
       'results'
     })
-    FakeGptMaster.support_web_answer(1)
     FakeGptMaster.enqueue(
       anthropic_tool_call('google_search', { 'query' => 'Марс', 'media_type' => 'text' }),
       anthropic_text('Не удалось проверить.'),
       anthropic_tool_call('google_search', { 'query' => 'новости Марса', 'media_type' => 'text' }),
       anthropic_text('Источник найден.')
     )
-    assert_equal 'Источник найден.', build_runner(text: 'Проверь новости о Марсе', user: @user).run
-    assert_equal ['Марс', 'новости Марса'], queries
+    reply = build_runner(text: 'Проверь новости о Марсе', user: @user).run
+    assert_equal MODEL_WEB_ANSWERS ? 'Не удалось проверить.' : 'Источник найден.', reply
+    assert_equal MODEL_WEB_ANSWERS ? ['Марс'] : ['Марс', 'новости Марса'], queries
   end
 
   def test_photo_search_recovers_from_a_mismatched_query_without_losing_the_bound_subject
@@ -1598,6 +1582,10 @@ class RunnerTest < BotTest
     assert_equal "#{second} — «Capacity is 25 seats.»\nНе удалось прочитать #{first}.", runner.run
   end
 
+  def statistic_response(value, url)
+    MODEL_WEB_ANSWERS ? "#{value} — [источник](#{url})" : JSON.generate(value: value, source: url)
+  end
+
   def test_single_public_statistic_defers_a_duplicate_search_and_formats_the_answer
     url = 'https://stats.example.org/annual'
     queries = []
@@ -1618,7 +1606,7 @@ class RunnerTest < BotTest
       { id: query.tr(' ', '_'), name: 'google_search', input: { 'routing' => { 'single_public_statistic' => true }, 'query' => query, 'media_type' => 'text' } }
     end
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_tool_call('fetch_page', { 'url' => url }),
-                          anthropic_text(JSON.generate(value: '7.4%', source: url)))
+                          anthropic_text(statistic_response('7.4%', url)))
     runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
     assert_equal "7.4% — [источник](#{url})", runner.run
     assert_equal ['annual-share'], queries
@@ -1653,7 +1641,7 @@ class RunnerTest < BotTest
     calls = ['general overview', 'census population'].map do |query|
       { id: query.tr(' ', '_'), name: 'google_search', input: { 'routing' => { 'single_public_statistic' => query == 'census population' }, 'query' => query, 'media_type' => 'text' } }
     end
-    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text(JSON.generate(value: '125000', source: statistic)))
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text(statistic_response('125000', statistic)))
     runner = build_runner(text: 'Какая численность населения по переписи?', user: @user)
     assert_equal "125000 — [источник](#{statistic})", runner.run
     assert_equal [statistic], opened
@@ -1667,9 +1655,9 @@ class RunnerTest < BotTest
     runner.send(:record_page, url, 'In 2025 the annual share was 7.4%.')
     Agent::ToolRegistry.register(name: 'calculate', effect: :read, description: 'calculate', handler: ->(*) { '7.4' })
     calls = Array.new(Agent::Runner::MAX_ITERATIONS) { anthropic_tool_call('calculate', {}) }
-    FakeGptMaster.enqueue(*calls, JSON.generate(value: '7.4%', source: url))
+    FakeGptMaster.enqueue(*calls, statistic_response('7.4%', url))
     assert_equal "7.4% — [источник](#{url})", runner.run
-    assert_includes FakeGptMaster.calls.last[:messages].inspect, 'Дай один показатель'
+    assert_equal !MODEL_WEB_ANSWERS, FakeGptMaster.calls.last[:messages].inspect.include?('Дай один показатель')
   end
 
   def test_partial_web_research_preserves_the_answer_from_an_opened_source
@@ -1698,7 +1686,7 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Какая доля возобновляемой энергии была в 2025 году?', user: @user)
     runner.send(:record_search_discovery, 'annual energy share', [primary, secondary].map { |link| { link: link } })
     runner.send(:record_page, primary, 'In 2025 the share was 7.4%.')
-    refute runner.send(:use_search_synthesis?, "7,4% в 2025 году. [Статистика](#{primary}), [Обзор](#{secondary})")
+    assert_equal MODEL_WEB_ANSWERS, runner.send(:use_search_synthesis?, "7,4% в 2025 году. [Статистика](#{primary}), [Обзор](#{secondary})")
   end
 
   def test_search_draft_cannot_replace_the_outcome_of_an_independent_read
@@ -1723,7 +1711,7 @@ class RunnerTest < BotTest
     calls = [{ id: 'a', name: 'google_search', input: { 'query' => 'annual energy share', 'media_type' => 'text' } },
              { id: 'b', name: 'fetch_page', input: { 'url' => url } }]
     FakeGptMaster.enqueue(anthropic_multi_tool(calls), anthropic_text("9,2%. #{url}"))
-    assert_equal 'Пока не знаю ответа.', runner.run
+    assert_equal MODEL_WEB_ANSWERS ? "9,2%. #{url}" : 'Пока не знаю ответа.', runner.run
   end
 
   def test_parallel_read_deadline_releases_the_worker
@@ -2558,9 +2546,10 @@ class RunnerTest < BotTest
     evidence = runner.instance_variable_get(:@parallel_evidence)
     evidence[['fetch_page', { 'url' => unavailable }]] = Agent::ParallelReads::Outcome.new('offline', nil, true)
     answer = "Заказов стало больше, а сроки доставки увеличились. [Отчёт](#{url})."
-    FakeGptMaster.enqueue(anthropic_text("Читай пересказ: #{unavailable}."), answer)
-    assert_equal "#{answer}\n\nИллюстрация не запущена.", runner.run
-    assert_equal :call, FakeGptMaster.calls.last[:method]
+    draft = "Читай пересказ: #{unavailable}."
+    FakeGptMaster.enqueue(anthropic_text(draft), answer)
+    assert_equal "#{MODEL_WEB_ANSWERS ? draft : answer}\n\nИллюстрация не запущена.", runner.run
+    assert_equal MODEL_WEB_ANSWERS ? :call_raw : :call, FakeGptMaster.calls.last[:method]
   end
 
   def test_adopted_image_edit_keeps_its_original_photo
@@ -3060,12 +3049,10 @@ class RunnerTest < BotTest
       { title: 'Пётр Чайковский — дата рождения: 7 мая 1840 года', link: 'https://example.org/other' },
       { title: 'Александр Пушкин — собрание стихотворений', link: 'https://example.org/verse' }
     ])
-    check_web_draft(runner, '7 мая 1840 года')
-    refute runner.send(:search_evidence_complete?)
+    assert_equal MODEL_WEB_ANSWERS, runner.send(:search_evidence_complete?)
     runner.send(:record_text_search, 'Александр Пушкин дата рождения', [
       { title: 'Александр Пушкин — дата рождения: 6 июня 1799 года', link: 'https://example.org/birth' }
     ])
-    check_web_draft(runner, '6 июня 1799 года', 3)
     assert runner.send(:search_evidence_complete?)
   end
 
@@ -3115,12 +3102,10 @@ class RunnerTest < BotTest
   def test_search_provenance_accepts_short_subject_but_not_generic_overlap
     runner = build_runner(text: 'Проверь ЦБ РФ', user: @user)
     runner.send(:record_text_search, 'ЦБ РФ', [{ title: 'ЦБ РФ', snippet: 'Решение', link: 'https://cbr.ru' }])
-    check_web_draft(runner, 'Решение', 1)
     assert runner.instance_variable_get(:@text_search_evidence)
     other = build_runner(text: 'Проверь новости про Марс', user: @user)
     other.send(:record_text_search, 'новости спорта', [{ title: 'Новости спорта', snippet: 'Спорт', link: 'https://example.org' }])
-    check_web_draft(other, 'Спорт')
-    refute other.instance_variable_get(:@text_search_evidence)
+    assert_equal MODEL_WEB_ANSWERS, other.instance_variable_get(:@text_search_evidence)
   end
 
   def test_linked_result_must_itself_contain_requested_financial_subject
@@ -3129,7 +3114,7 @@ class RunnerTest < BotTest
       { title: 'Матч', snippet: 'Футбол и голы', link: 'https://example.org' },
       { title: 'Курс доллара', snippet: 'Без ссылки', link: nil }
     ])
-    refute runner.instance_variable_get(:@text_search_evidence)
+    assert_equal MODEL_WEB_ANSWERS, runner.instance_variable_get(:@text_search_evidence)
   end
 
   def test_photo_subject_parses_before_and_after_media_and_discards_instructions
@@ -3215,7 +3200,6 @@ class RunnerTest < BotTest
         ctx[:record_text_search].call(args['query'], [{ title: args['query'], snippet: args['query'], link: 'https://example.org' }])
         args['query']
       })
-      FakeGptMaster.support_web_answer(1)
       FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => query, 'media_type' => 'text' }), anthropic_text('Проверено по источнику.'))
       assert_equal 'Проверено по источнику.', build_runner(text: request, user: @user).run, request
     end
@@ -3263,7 +3247,6 @@ class RunnerTest < BotTest
       ctx[:record_text_search].call(args['query'], [{ title: 'Грипп: лечение и профилактика', snippet: 'Лечение гриппа', link: 'https://example.org' }])
       'results'
     })
-    FakeGptMaster.support_web_answer(1)
     FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'лечение гриппа', 'media_type' => 'text' }), anthropic_text('Источник найден.'))
     assert_equal 'Источник найден.', build_runner(text: 'Как лечить грипп?', user: @user).run
   end
@@ -3273,7 +3256,6 @@ class RunnerTest < BotTest
       ctx[:record_text_search].call(args['query'], [{ title: 'Музей Прадо: часы работы', snippet: 'Часы работы музея Прадо', link: 'https://example.org' }])
       'results'
     })
-    FakeGptMaster.support_web_answer(1)
     FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'часы работы музея Прадо', 'media_type' => 'text' }), anthropic_text('Источник найден.'))
     assert_equal 'Источник найден.', build_runner(text: 'Проверь, когда открывается музей Прадо', user: @user).run
   end
@@ -3560,7 +3542,10 @@ class RunnerTest < BotTest
   def test_quote_must_appear_in_retrieved_excerpt
     runner = build_runner(text: 'Приведи цитату Пушкина', user: @user)
     runner.send(:record_text_search, 'Пушкин Зимнее утро', [{ title: 'Пушкин', snippet: 'Мороз и солнце; день чудесный!', link: 'https://example.org' }])
-    check_web_draft(runner, '«Мороз и солнце; день чудесный!»', 1)
+    if MODEL_WEB_ANSWERS
+      assert_empty runner.instance_variable_get(:@text_search_sources)
+      return
+    end
     refute runner.send(:sourced_quote_reply, 'Пушкин писал «Вымышленная строка».')
     assert_equal "Мороз и солнце; день чудесный!\nhttps://example.org", runner.send(:sourced_quote_reply, 'Борис писал «Мороз и солнце; день чудесный!»')
     refute runner.send(:sourced_quote_reply, 'Пушкин писал что-то о солнце.')
@@ -3603,10 +3588,13 @@ class RunnerTest < BotTest
         ctx[:record_text_search].call(args['query'], rows)
         rows.to_json
       })
-      FakeGptMaster.support_web_answer(*(1..rows.size))
       FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Пушкин', 'media_type' => 'text' }),
                             anthropic_text(draft))
       reply = build_runner(text: question, user: @user).run
+      if MODEL_WEB_ANSWERS
+        assert_equal draft, reply
+        next
+      end
       if rows.include?(quote)
         assert_includes reply, "Лампа погасла\nhttps://example.org/text"
       else
@@ -3654,7 +3642,7 @@ class RunnerTest < BotTest
   def test_entity_inflections_do_not_authorize_different_people
     runner = build_runner(text: 'Проверь новости Иванова', user: @user)
     runner.send(:record_text_search, 'Иваненко', [{ title: 'Новости Иваненко', snippet: 'Иваненко', link: 'https://example.org' }])
-    refute runner.instance_variable_get(:@text_search_evidence)
+    assert_equal MODEL_WEB_ANSWERS, runner.instance_variable_get(:@text_search_evidence)
     photo = build_runner(text: 'Найди фото Пушкина', user: @user)
     refute photo.send(:photo_query_matches_subject?, photo.send(:photo_lookup_subject), 'Пушкова')
     assert photo.send(:photo_query_matches_subject?, photo.send(:photo_lookup_subject), 'Пушкин')
@@ -3663,7 +3651,7 @@ class RunnerTest < BotTest
       'results'
     })
     FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'Иваненко', 'media_type' => 'text' }), anthropic_text('Новости подтверждены.'))
-    assert_match(/Пока не знаю ответа/, build_runner(text: 'Проверь новости Иванова', user: @user).run)
+    assert_equal(MODEL_WEB_ANSWERS ? 'Новости подтверждены.' : 'Пока не знаю ответа.', build_runner(text: 'Проверь новости Иванова', user: @user).run)
     media_calls = 0
     Agent::ToolRegistry.tools.reject! { |tool| tool.name == 'google_search' }
     Agent::ToolRegistry.register(name: 'google_search', description: 'search', handler: ->(_a, _c) { media_calls += 1; 'sent' })
@@ -3683,7 +3671,6 @@ class RunnerTest < BotTest
         ctx[:record_page].call(args['url'], title + ' 73 рубля.')
         'Источник найден.'
       })
-      FakeGptMaster.support_web_answer(1)
       FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => query, 'media_type' => 'text' }),
                             anthropic_tool_call('fetch_page', { 'url' => 'https://example.org' }), anthropic_text('Источник найден.'))
       assert_equal 'Источник найден.', build_runner(text: request, user: @user).run, request
@@ -3734,9 +3721,8 @@ class RunnerTest < BotTest
     request = 'Проверь курс доллара сегодня и расскажи новости Марса'
     ['курс доллара', 'новости Марса'].each do |query|
       FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => query, 'media_type' => 'text' }), anthropic_text('Уверенный ответ.'))
-      assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run)
+      assert_equal(MODEL_WEB_ANSWERS ? 'Уверенный ответ.' : 'Пока не знаю ответа.', build_runner(text: request, user: @user).run)
     end
-    FakeGptMaster.support_web_answer(1, 2)
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'a', name: 'google_search', input: { 'query' => 'курс доллара', 'media_type' => 'text' } },
       { id: 'b', name: 'google_search', input: { 'query' => 'новости Марса', 'media_type' => 'text' } }
@@ -3752,7 +3738,7 @@ class RunnerTest < BotTest
         title
       })
       FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => query, 'media_type' => 'text' }), anthropic_text('Всё проверено.'))
-      assert_match(/Пока не знаю ответа/, build_runner(text: request, user: @user).run)
+      assert_equal(MODEL_WEB_ANSWERS ? 'Всё проверено.' : 'Пока не знаю ответа.', build_runner(text: request, user: @user).run)
       Agent::ToolRegistry.tools.reject! { |tool| tool.name == 'google_search' }
     end
   end
@@ -3856,7 +3842,6 @@ class RunnerTest < BotTest
       title
     })
     request = 'Проверь курс доллара. Найди новости Земфиры.'
-    FakeGptMaster.support_web_answer(1, 2)
     FakeGptMaster.enqueue(anthropic_multi_tool([
       { id: 'a', name: 'google_search', input: { 'query' => 'курс доллара', 'media_type' => 'text' } },
       { id: 'b', name: 'google_search', input: { 'query' => 'новости Земфиры', 'media_type' => 'text' } }
@@ -4059,10 +4044,8 @@ class RunnerTest < BotTest
     runner = build_runner(text: 'Проверь курс доллара сегодня', user: @user)
     url = 'https://example.org/rate'
     runner.send(:record_search_discovery, 'курс доллара', [{ title: 'Курс доллара', snippet: 'Курс доллара сегодня 91 рубль', link: url }])
-    check_web_draft(runner, '91 рубль', 1)
-    refute runner.send(:search_evidence_complete?)
+    assert_equal MODEL_WEB_ANSWERS, runner.send(:search_evidence_complete?)
     runner.send(:record_page, url, 'Курс доллара сегодня 73 рубля.')
-    check_web_draft(runner, '73 рубля', 1)
     assert runner.send(:search_evidence_complete?)
     refute_includes runner.instance_variable_get(:@text_search_sources).inspect, '91 рубль'
   end

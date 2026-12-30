@@ -1,3 +1,5 @@
+require_relative '../web_search/public_fetch'
+
 module AgentV2
   module Routing
     private
@@ -24,7 +26,7 @@ module AgentV2
         attachments = { photo: @photo_source_present, audio: !!@audio, video: @tool_ctx[:video_references].any? }
         attachments[:completed_cover] = @cover_revision.job.id if @cover_revision
         @linked_question = linked_question
-        @route = Route.choose(@text, reply: proof_reply, previous_question: @linked_question, attachments: attachments,
+        @route = Route.choose(@text, reply: proof_reply, previous_question: @linked_question&.first(1200), attachments: attachments,
                               chat_id: @chat_id, user_uid: @user.uid, available: eligible_tools.keys)
         @previous_question = @linked_question if @route&.continue_question
         @route_source = @route ? 'model' : 'fallback'
@@ -51,6 +53,22 @@ module AgentV2
       @compound_recall = true if domains.include?('memory') && allowed.include?('google_search')
     end
 
+    # Keep discovered URLs for fetch_page authorization. Paid prerequisites use opened pages separately.
+    def record_text_search(_query, results, discovery: false)
+      @search_result_urls |= Array(results).filter_map { |row| row[:link] if WebSearch::PublicFetch.public_url?(row[:link]) }
+      @text_search_evidence = @search_result_urls.any?
+    end
+
+    def model_web_answer?
+      @text_search_count.to_i.positive? || @search_result_urls.any?
+    end
+
+    def search_outcome
+      return super if @text_search_count.zero? && @pages_attempted.empty?
+
+      @search_result_urls.any? ? 'results' : 'no_results'
+    end
+
     # Keep explicit search, medical and local evidence contracts intact. The
     # search tool already resolves a proof follow-up to the cited claim.
     def factual_clauses_for_evidence
@@ -60,7 +78,7 @@ module AgentV2
       return [proof_subject].compact if proof_followup?
 
       # Mixed questions have a private part. Only the validated, actually
-      # dispatched public fragment is eligible for external verification.
+      # dispatched public fragment belongs in the search request.
       return @text_search_queries.presence || [@text] if @compound_recall
 
       split_request_clauses(routing_text)

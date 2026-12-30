@@ -2,7 +2,6 @@
 paths:
   - "lib/gogolmogol.rb"
   - "lib/agent/tools/google_search.rb"
-  - "lib/agent_v2/web_evidence.rb"
   - "lib/agent/tools/fetch_page.rb"
   - "lib/web_search.rb"
   - "lib/web_search/*.rb"
@@ -18,7 +17,7 @@ Reference: `docs/architecture.md` § Gogolmogol.
 
 - Google API keys are a pool in settings. `gogolmogol.rb` logs HTTP status, attempt, latency, and an allowlisted reason or error class. An authentication, permission, or quota response can rotate keys within the original timeout budget. Keep other failures separate from empty results. Never log the query URL, key, or provider response body.
 - Keep V2 implicit question evidence anchored to the user's subject. For mixed memory and web questions, validate the public fragment before duplicate detection and evidence accounting. Never treat a private clause as a search requirement. Record dispatch counts even when the factual gate was optional.
-- V2 ordinary web drafts must cite retrieved public sources with content. Reject missing or invented links locally. High or unknown risk and router fallback require semantic verification of the full public question and draft against cited passages. Do not substitute query tokens for the question. Keep parent links inside the same chat and forum topic. Only the selected question goes into a web continuation. Recheck a changed draft and keep snippets out of paid prerequisites.
+- V2 leaves public answers and citations to the answering model after lookup. Never turn a changed link or failed optional discovery page into a rejected draft. Keep parent links inside the same chat and forum topic. Only the selected question goes into a web continuation. Search snippets never satisfy paid prerequisites.
 - Legacy checks the request subject and information against linked results. If the first query leaves a factual clause unsupported, the runner can ask for one query reformulation within the same two-query limit.
 - Photo subject matching keeps each named subject. A rejected rewrite can be corrected in the same turn. Do not retain a clarification after a matching query has run.
 - **`google_search` intent is explicit:** the agent passes `media_type: 'text'|'photo'|'gif'` on every call (JSON-Schema enum, all tool params are auto-required). No query-string regex sniffing; `Gogolmogol.new(query, media_type:)` uses the intent directly to set `searchType=image` + `fileType=gif`. `download_results` uses `WebSearch::PublicFetch.image` to validate addresses on every hop, pin the resolved IP and bound the downloaded image. Keep user-supplied URLs out of `ServiceHttp`. Tool file holds Telegram coupling (`sendMediaGroup` / `sendAnimation`); Gogolmogol stays Telegram-unaware.
@@ -33,7 +32,7 @@ Reference: `docs/architecture.md` § Gogolmogol.
 - Give each search reply delivery issue a typed agent event scoped to the original topic. An acknowledged send followed by a failed local write stays delivered and creates only an audit event. After any unconfirmed send, do not resend the original reply or an unconfirmed delivery notice.
 - Count a send as started only after its checkpoint was saved. If the first receipt write fails, carry the validated Telegram receipt into the recovery write and retry local persistence without resending.
 
-- Preserve the subject of a photo lookup from the original user text. A current-price or current-law question needs evidence even when its time qualifier precedes the subject. Resolve short proof requests against the replied-to message in the same topic. When search result pages cannot be read, label candidate links as unverified. A pasted text supplied for explanation stays a text-analysis turn.
+- Preserve the subject of a photo lookup from the original user text. In legacy, a current-price or current-law question needs evidence even when its time qualifier precedes the subject. Resolve short proof requests against the replied-to message in the same topic. When search result pages cannot be read, label candidate links as unverified. A pasted text supplied for explanation stays a text-analysis turn.
 - Requests for chat facts stay local. For a known chat nickname, «загугли» or an explicit public-source qualifier allows an in-turn text search using only the nickname supplied by the user. Never expand that query with chat facts or the identity behind the nickname. A photo request tied to a chat nickname needs a public name or link. Ambiguous nicknames require both a current-topic mention and a live same-chat alias.
 
 - Use `google_search(media_type: 'reference')` for current-turn image inputs without Telegram delivery. Search through the configured provider and fetch only candidates validated by the bounded public downloader. Reject incomplete batches. If the user asks to see those photos too, only complete, persisted photo receipts can become generation references.

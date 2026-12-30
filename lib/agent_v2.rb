@@ -3,7 +3,6 @@ require_relative 'agent/tool_registry'
 require_relative 'agent_v2/route'
 require_relative 'agent_v2/context'
 require_relative 'agent_v2/routing'
-require_relative 'agent_v2/web_evidence'
 require_relative 'agent_v2/conversation'
 require_relative 'agent_v2/tools'
 require_relative 'agent_v2/discovery'
@@ -17,7 +16,6 @@ module AgentV2
   class Engine < Agent::Turn
     include Context
     include Routing
-    include WebEvidence
 
     MAX_CALLS = 32
 
