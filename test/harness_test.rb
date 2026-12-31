@@ -72,6 +72,26 @@ class HarnessTest < BotTest
     @engine.last_turn_metrics[:dispatched]
   end
 
+  def test_personality_is_literal_system_text_and_never_replaces_the_fixed_rules
+    style = 'Ехидный голос <%= raise %> {REQUEST}'
+    Settings.chat_gpt['harness_personality'] = style
+    Settings.chat_gpt['agent_prompt'] = 'Legacy only'
+    assert_equal 'Привет', answer(reply(text: 'Привет'), tools_enabled: false)
+    prompt = @requests.last.dig(:options, :system_prompt)
+    assert_includes prompt, style
+    assert_includes prompt, 'Не выдумывай факты'
+    assert_includes prompt, 'сверяй числа и расчёты'
+    assert_includes prompt, 'Для перевода выдай только перевод'
+    refute_includes prompt, 'Legacy only'
+    refute_includes @requests.last[:messages].to_json, style
+
+    answer(reply(text: 'ok'), user_initiated: false)
+    refute_includes @requests.last.dig(:options, :system_prompt), style
+    Settings.chat_gpt['harness_personality'] = ''
+    answer(reply(text: 'ok'), tools_enabled: false)
+    assert_equal AgentV2::HarnessContext::SYSTEM, @requests.last.dig(:options, :system_prompt)
+  end
+
   def test_real_dispatch_preserves_clarification_and_does_not_infer_image_call
     refute_includes AgentV2::Harness.ancestors, Agent::Turn
     message = OpenStruct.new(text: "бот #{TEXT}", message_id: 100, date: Time.now.to_i,
@@ -418,11 +438,13 @@ class HarnessTest < BotTest
   end
 
   def test_shared_job_card_owns_reply_even_if_model_claims_delivery
+    Settings.chat_gpt['harness_personality'] = 'Язвительно шути.'
     origin
     answer_text = answer(discover('generate_image'),
       reply(proposal('generate_image', { prompt: 'red cat' })),
       reply(text: 'I sent the finished painting.'), telegram_job_status: { thread_id: nil })
     assert_equal '', answer_text
+    assert @requests.all? { |request| request.dig(:options, :system_prompt).include?('Язвительно шути.') }
     assert_equal 'receipt', @engine.last_turn_metrics[:status]
     status = TelegramJobStatus.for_request(CHAT, 100)
     assert_equal BackgroundTask.sole.id, status.jobs.sole.id

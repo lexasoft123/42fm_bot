@@ -20,6 +20,8 @@ module Settings
     budget = data['chat_gpt'].fetch('agent_v2_history_chars', 3200)
     raise 'chat_gpt.agent_v2_history_chars must be a nonnegative integer' unless budget.is_a?(Integer) && budget >= 0
     data['chat_gpt']['agent_v2_history_chars'] = budget
+    personality = data['chat_gpt']['harness_personality']
+    raise 'chat_gpt.harness_personality must be a string' unless personality.nil? || personality.is_a?(String)
 
     provider = data.dig('chat_gpt', 'providers', 'refuseless')
     if provider

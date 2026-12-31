@@ -63,6 +63,27 @@ class ModelSettingsTest < BotTest
     Settings.instance_variable_set(:@_settings, previous)
   end
 
+  def test_harness_personality_has_a_separate_plain_text_override
+    with_refuseless_config do |file, _|
+      Settings.load!(file)
+      default = Settings.chat_gpt.fetch('harness_personality')
+      assert_includes default, 'Сарказм, ирония, грубый юмор и русский мат'
+      refute_includes default, 'Делай вид что знаешь'
+      override = YAML.load_file(file)
+      ['Сухой юмор', '', ['invalid']].each do |value|
+        override['chat_gpt'] = { 'harness_personality' => value }
+        File.write(file, override.to_yaml)
+        if value.is_a?(String)
+          Settings.load!(file)
+          assert_equal value, Settings.chat_gpt['harness_personality']
+          assert_equal @settings.dig('chat_gpt', 'agent_prompt'), Settings.chat_gpt['agent_prompt']
+        else
+          assert_includes assert_raises(RuntimeError) { Settings.load!(file) }.message, 'harness_personality'
+        end
+      end
+    end
+  end
+
   def test_refuseless_auth_request_and_pricing
     with_refuseless_config do |file, env|
       File.write(env, "UNRELATED_KEY=ignore\nREFUSELESS_API_KEY='local-test'\n")

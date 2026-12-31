@@ -23,6 +23,8 @@ paths:
 
 # Agent runtime gotchas
 
+- Keep `chat_gpt.harness_personality` confined to the system prompt for user requests. Service events skip the voice. Factual accuracy, requested formats, tool authorization and job receipts stay independent of the configured style. Never render this text as ERB or interpolate chat data into it.
+
 - Mixed text belongs to the first job proposal. Validate separate literal user quotes, strip the text metadata before dispatch and preserve the answer independently of receipts. Never use `also_reply` alone to release a post-job acknowledgement. Corrections invalidate older drafts.
 - Treat `load_threads` as a private read. Its bounded previews support intent recognition only. Keep explicit reply provenance, chat and topic scope, and current sender checks for every action.
 

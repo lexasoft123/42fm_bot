@@ -12,6 +12,7 @@ paths:
 Reference: `docs/architecture.md` § Settings / § Configuration.
 
 - `chat_gpt.agent_v2_history_chars` is a nonnegative integer for the V2 model view. `context_messages_size` controls the underlying row window independently.
+- `chat_gpt.harness_personality` is an optional plain string. Override it in `config/settings.yml` and restart. An empty string disables it. The separate `agent_prompt` template belongs to Legacy and V2.
 
 - `Settings` add-new-group note: top-level groups must be added to `REQUIRED_KEYS` in `lib/settings.rb` for the deep-merge validator to accept them. Settings file roles: `config/settings.common.yml` — non-secret defaults (prompts, models, URLs), committed; `config/settings.yml` — secrets & overrides, gitignored, deep-merged on top. Optional groups (e.g. `digests`) are deliberately NOT in `REQUIRED_KEYS` — see `.claude/rules/agent-games.md`. Nested keys under an existing group don't need a `REQUIRED_KEYS` entry either — e.g. `image_gen.models` / `image_gen.default_model` (the agent-selectable image-model catalog); adding or switching an image model is a config-only edit.
 - `REFUSELESS_API_KEY` comes from the process environment or the project `.env` for standalone Ruby. Compose must forward it explicitly. Keep `.env` out of the build context and recreate the bot container on rotation.

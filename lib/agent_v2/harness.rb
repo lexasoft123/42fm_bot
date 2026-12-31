@@ -31,6 +31,7 @@ module AgentV2
       @options = options.merge(engine: 'harness')
       @chat_id, @message_id, @user, @progress, @wakeup = options.values_at(:chat_id, :message_id, :user, :progress, :wakeup)
       @user_initiated = options.fetch(:user_initiated, true)
+      @personality = Settings.chat_gpt['harness_personality'] if @user_initiated
       @context = reply_chain || []
       @fact_search_rounds = 0
       vision = Settings.chat_gpt&.dig('settings', 'agent_vision')
