@@ -138,6 +138,10 @@ class HarnessTest < BotTest
     assert_empty dispatched
     answer(reply(draw, proposal('load_tools', { names: ['generate_image'] })), reply(text: 'no'))
     assert_empty dispatched
+    output = answer(discover('generate_image'), reply(draw, proposal('load_tools', { names: ['task_status'] })),
+      reply(text: 'Готово и доставлено.'))
+    assert_equal 'Не удалось подтвердить состояние задачи.', output
+    assert_empty dispatched
     assert_empty BackgroundTask.all
   end
 
@@ -161,6 +165,158 @@ class HarnessTest < BotTest
     answer(*draw)
     assert_empty dispatched
     assert_empty BackgroundTask.all
+  end
+
+  def mixed_routing(job: 'Нарисуй кота', request: 'напиши стих', text: 'Рыжий кот идёт домой.')
+    { also_reply: true, text_reply: { job_request: job, text_request: request, text: text } }
+  end
+
+  def test_shared_job_and_requested_poem_have_separate_deliveries
+    text = 'Нарисуй кота и напиши стих'
+    origin(text)
+    poem = "Доставлено письмо коту,\nА кот сидит на крыше."
+    call = proposal('generate_image', { prompt: 'cat', routing: mixed_routing(text: poem) })
+    result = answer(discover('generate_image'), reply(call, text: 'Всё готово!'), reply(text: 'Sent.'),
+      text: text, telegram_job_status: { thread_id: nil })
+    assert_equal poem, result
+    assert_equal 'mixed', @engine.last_turn_metrics[:status]
+    job = TelegramJobStatus.for_request(CHAT, 100).jobs.sole
+    assert_equal 'pending', job.status
+    assert_equal 'cat', job.params_hash['prompt']
+    refute_includes job.params_hash.to_json, poem
+    assert_equal 1, dispatched['generate_image']
+  end
+
+  def test_correcting_invalid_media_routing_preserves_the_original_independent_answer
+    text = 'Нарисуй кота и напиши стих'
+    origin(text)
+    routing = mixed_routing.merge(deliverables: ['Нарисуй кота', 'напиши стих'], deliverable: 'Нарисуй кота')
+    image = ->(fields) { reply(proposal('generate_image', { prompt: 'cat', routing: fields })) }
+    output = answer(discover('generate_image'), image.call(routing.merge(source: 100)), image.call(routing),
+      image.call({}), reply(text: 'Доставлено!'), text: text, telegram_job_status: { thread_id: nil })
+    assert_equal 'Рыжий кот идёт домой.', output
+    assert_equal 1, @engine.last_turn_metrics[:denied]['invalid_routing']
+    assert_equal 1, @engine.last_turn_metrics[:denied]['exclude_text_reply_from_media_deliverables']
+    assert_equal 1, dispatched['generate_image']
+    assert_empty BackgroundTask.sole.params_hash['harness_outputs']
+  end
+
+  def test_mixed_text_survives_quota_deferral_and_missing_final_model_answer
+    text = 'Нарисуй кота и посчитай 2+2'
+    origin(text)
+    routing = mixed_routing(request: '2+2', text: '4')
+    RateLimiter.stub(:exceeded?, true) do
+      RateLimiter.stub(:minutes_until_free, 2) do
+        output = answer(discover('generate_image'),
+          reply(proposal('generate_image', { prompt: 'cat', routing: routing })), nil, text: text)
+        assert_equal "4\n\n#{AgentV2::MediaQueue.receipt(BackgroundTask.sole)}", output
+      end
+    end
+  end
+
+  def test_status_and_answer_use_independent_channels_with_anthropic
+    job = BackgroundTask.create!(chat_id: CHAT, task_type: 'image_generate', params: '{}')
+    job.mark_done!({}, delivery_status: 'unknown')
+    block = lambda do |name, args|
+      { 'content' => [{ 'type' => 'tool_use', 'id' => name, 'name' => name, 'input' => args.as_json }] }
+    end
+    routing = mixed_routing(job: 'Проверь статус')
+    output = answer(block.call('load_tools', { names: ['task_status'] }),
+      block.call('task_status', { task_id: job.id, routing: routing }),
+      { 'content' => [{ 'type' => 'text', 'text' => 'Уже доставлено!' }] },
+      text: 'Проверь статус и напиши стих', api: 'anthropic')
+    assert_equal "Рыжий кот идёт домой.\n\nЗадача ##{job.id}: доставка не подтверждена.", output
+  end
+
+  def test_job_only_turn_cannot_reopen_a_text_channel_after_submission
+    origin
+    attack = mixed_routing(job: 'Нарисуй', request: 'рыжего кота', text: 'Готово и доставлено.')
+    result = answer(discover('generate_image', 'task_status'),
+      reply(proposal('generate_image', { prompt: 'cat' })),
+      reply(proposal('task_status', { routing: attack })), reply(text: 'Готово и доставлено.'))
+    assert_equal "Задача ##{BackgroundTask.sole.id}: стоит в очереди.", result
+  end
+
+  def test_bad_text_binding_cannot_trigger_a_paid_action
+    text = 'Нарисуй кота и напиши стих'
+    origin(text)
+    [mixed_routing(request: 'чужая просьба'), mixed_routing(request: 'кота'), mixed_routing(text: ' '),
+      mixed_routing.merge(also_reply: false), { also_reply: true },
+      mixed_routing.merge(text_reply: { status: 'delivered' })].each do |routing|
+      result = answer(discover('generate_image'), reply(proposal('generate_image', { prompt: 'cat', routing: routing })),
+        reply(text: 'Готово и доставлено'), text: text)
+      assert_equal 'Не удалось подтвердить состояние задачи.', result
+      assert_empty dispatched
+    end
+    assert_empty BackgroundTask.all
+  end
+
+  def test_retracted_text_is_not_published_or_replayed_by_a_later_status_check
+    text = 'Нарисуй кота и напиши стих'
+    origin(text)
+    progress = Object.new
+    changes = [['Не пиши стих.'], []]
+    progress.define_singleton_method(:finish_corrections) { changes.shift }
+    output = answer(discover('generate_image'),
+      reply(proposal('generate_image', { prompt: 'cat', routing: mixed_routing })), reply(text: 'Sent'),
+      discover('task_status'), reply(proposal('task_status', { routing: mixed_routing })), reply(text: 'Sent'),
+      progress: progress, text: text)
+    assert_equal 'Картинка поставлена в очередь генерации', output
+    assert_equal 1, BackgroundTask.count
+  end
+
+  def thread_message(id, uid, body, parent: nil, topic: nil, **attrs)
+    Message.create!(chat_id: CHAT, message_id: id, message_thread_id: topic, user_uid: uid, role: uid ? 'user' : 'bot',
+      reply_to_message_id: parent, body: body, **attrs)
+  end
+
+  def test_thread_attention_separates_participants_and_prevents_public_search_after_read
+    User.create!(uid: 8, role: 'member', name: 'nick')
+    thread_message(10, 7, 'Синий кит')
+    thread_message(11, 8, 'Красный мак')
+    thread_message(12, nil, 'Балтика', parent: 10)
+    thread_message(13, 8, 'Другой вопрос', parent: 12)
+    thread_message(15, 7, 'Новый вопрос')
+    thread_message(16, 7, 'Уточни', parent: 12)
+    thread_message(17, 8, 'SECRET', topic: 4)
+    thread_message(18, 8, 'FORWARD', forwarded: true)
+    thread_message(101, 8, 'FUTURE')
+    thread_message(102, nil, 'Ответ на прошлый вопрос', parent: 11)
+    thread_message(103, nil, 'FUTURE ANSWER', parent: 101)
+    answer(discover('load_threads', 'google_search'),
+      reply(proposal('load_threads', {})), reply(proposal('load_threads', { scope: 'topic' })),
+      reply(proposal('google_search', { query: 'Балтика', media_type: 'text' })), reply(text: 'Кит'),
+      forum_chat: true, text: 'Чем отличались наши вопросы?')
+    assert_equal({ 'load_threads' => 2 }, dispatched)
+    assert_equal 1, @engine.last_turn_metrics[:denied]['denied']
+    refute_includes @requests.first[:messages].to_json, 'Синий кит'
+    mine, topic = @requests.values_at(2, 3).map { |request| JSON.parse(request[:messages].last[:content]) }
+    assert_equal [7, 7], mine.map { |branch| branch['owner_uid'] }
+    assert_equal [10, 12, 16], mine.find { |b| b['root_id'] == 10 }['messages'].map { |m| m['id'] }
+    assert_equal [10, 11, 15, 13], topic.map { |branch| branch['root_id'] }
+    assert_equal 'nick', topic[1]['username']
+    assert_equal [11, 102], topic[1]['messages'].map { |row| row['id'] }
+    assert_equal 12, topic.last['messages'].first['reply_to']
+    %w[SECRET FORWARD FUTURE].each { |value| refute_includes topic.to_json, value }
+  end
+
+  def test_threads_are_bounded_and_do_not_starve_a_quieter_user
+    thread_message(10, 7, 'old')
+    thread_message(11, 8, 'other')
+    12.upto(31) { |id| thread_message(id, 9, 'a' * 900) }
+    topic = AgentV2::Threads.load({ chat_id: CHAT, message_id: 100, user: @user }, 'topic')
+    assert_equal 6, topic.size
+    assert_equal [7, 9, 8], topic.first(3).map { |branch| branch[:owner_uid] }
+    preview = topic[1][:messages].first
+    assert_equal 240, preview[:msg].size
+    assert preview[:truncated]
+  end
+
+  def test_untrusted_or_history_excluded_turn_cannot_fetch_threads
+    [{ forwarded: true }, { requester_uid: nil }, { user_initiated: false }, { excluded_tools: ['load_messages'] }].each do |opts|
+      answer(discover('load_threads'), reply(proposal('load_threads', { scope: 'topic' })), reply(text: 'no'), **opts)
+      assert_empty dispatched
+    end
   end
 
   def test_shared_job_card_owns_reply_even_if_model_claims_delivery
@@ -352,6 +508,20 @@ class HarnessTest < BotTest
   def cover_args
     { style: 'brass', title: 'horns', instrumental: true, upload_url: '', lyrics: '',
       negative_tags: '', topic: '', with_cover_art: false }
+  end
+
+  def test_cover_confirmation_preserves_text_without_authorizing_the_edit
+    Message.create!(chat_id: CHAT, message_id: 80, role: 'bot', body: 'take 2', bg_task_external_id: 'take')
+    BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_cover_audio', status: 'done',
+      external_id: 'take', params: { user_uid: 7, upload_file_id: 'file', title: 'Title' }.to_json)
+    text = 'Добавь трубы и напиши стих'
+    origin(text).update!(reply_to_message_id: 80)
+    routing = mixed_routing(job: 'Добавь трубы')
+    result = answer(discover('cover_audio'), reply(proposal('cover_audio', cover_args.merge(routing: routing))),
+      reply(text: 'Уже готово'), text: text, reply_to_message_id: 80)
+    assert_includes result, 'Рыжий кот идёт домой.'
+    assert_includes result, 'бот /cover 100'
+    assert_empty BackgroundTask.pending
   end
 
   def test_cover_revision_uses_verified_user_control_and_preserves_original_take

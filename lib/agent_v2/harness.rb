@@ -72,7 +72,7 @@ module AgentV2
 
         updates.concat(changes)
         @metrics[:corrections] += changes.size
-        @execution.revise!
+        @execution.revise!(updates.last)
       end
       finish(answer)
     rescue Conversation::Invalid, JSON::ParserError, GptMaster::RefusalError, GptMaster::BalanceError => e
@@ -142,6 +142,7 @@ module AgentV2
     end
 
     def execute(calls, catalog)
+      @execution.record_attempts(calls, catalog)
       if calls.any? { |call| call[:name] == Discovery::NAME }
         raise Conversation::Invalid if @discovery.rounds >= Discovery::MAX_ROUNDS
         return Array.new(calls.size, @discovery.select(calls, catalog).to_json)
@@ -163,7 +164,8 @@ module AgentV2
 
     def finish(answer)
       @fact_search_rounds = @metrics[:dispatched]['knowledge_search']
-      answer = Memory::STALE unless @execution.current?
+      current = @execution.current?
+      answer = Memory::STALE unless current
       # Job turns have a single source of user-visible status, even on corrections
       # and provider failures. The live Telegram card owns its attached jobs.
       status = @shared_job_status || (@options[:telegram_job_status] && TelegramJobStatus.for_request(@chat_id, @message_id))
@@ -174,10 +176,17 @@ module AgentV2
       elsif (linked = linked_job_status)
         @metrics[:status] = 'receipt'
         parts = [linked]
+      elsif @execution.job_attempted
+        @metrics[:status] = 'unconfirmed'
+        parts = ['Не удалось подтвердить состояние задачи.']
       else
         @metrics[:status] ||= answer.present? ? 'ok' : 'no_answer'
         parts = [answer.presence]
         parts << FAILURE if answer.blank? && @user_initiated && !@execution.timer_notice
+      end
+      if @execution.mixed_text && current && @execution.job_attempted
+        @metrics[:status] = 'mixed'
+        parts.unshift(@execution.mixed_text)
       end
       sanitize_telegram_identity_links([*parts, @execution.timer_notice].compact.join("\n\n"))
     end

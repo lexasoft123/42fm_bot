@@ -23,6 +23,9 @@ paths:
 
 # Agent runtime gotchas
 
+- Mixed text belongs to the first job proposal. Validate separate literal user quotes, strip the text metadata before dispatch and preserve the answer independently of receipts. Never use `also_reply` alone to release a post-job acknowledgement. Corrections invalidate older drafts.
+- Treat `load_threads` as a private read. Its bounded previews support intent recognition only. Keep explicit reply provenance, chat and topic scope, and current sender checks for every action.
+
 - Harness job turns publish structured receipts keyed by task ID. A later status replaces an earlier receipt, and the shared Telegram card owns its attached IDs. Preserve independent timer notices. Never infer delivery from model prose or release a free-form final answer alongside an unresolved job, including after a correction.
 
 - JSON 3 rejects `JSON.parse(..., exception: false)` even for valid input. Rescue `JSON::ParserError` when malformed model output should trigger a fallback.

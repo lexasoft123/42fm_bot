@@ -1,4 +1,6 @@
 require_relative 'operations'
+require_relative 'threads'
+require_relative 'mixed_reply'
 
 module AgentV2
   # The catalog is only a projection. Authorization runs again on the final
@@ -11,7 +13,7 @@ module AgentV2
     OPEN_RESULTS = (PUBLIC_READS + NETWORK + ['load_skill']).freeze
     LIMITED = %w[knowledge_add knowledge_delete remember forget set_rule repeal_rule challenge_rule court_rule].freeze
     MAX_RESULT = 12_000
-    attr_reader :images, :receipts, :timer_notice
+    attr_reader :images, :receipts, :timer_notice, :mixed_text, :job_attempted
     attr_writer :private_input
 
     def initialize(options, context, metrics, checkpoint)
@@ -41,7 +43,11 @@ module AgentV2
       @memory.current?
     end
 
-    def revise!
+    def revise!(correction)
+      @mixed_text = nil
+      @text_span = nil
+      @correction = correction
+      @job_observed = false
       @corrected = true
       @private_input = true
       @ctx.delete(:cover_revision)
@@ -55,11 +61,15 @@ module AgentV2
       Discovery.new(conversation, names, []) do |name|
         case name
         when 'load_skill' then Skills.definition(conversation)
+        when 'load_threads' then Threads.definition(conversation)
         when Wakeup::NAME then Wakeup.definition(conversation)
         else
           tool = Agent::ToolRegistry.find(name)
           definition = Agent::ToolRegistry.definition_for(tool, api_type: api_type)
           fields = (definition[:input_schema] || definition.dig(:function, :parameters))[:properties]
+          if @interactive && !@control && job_tool?(tool)
+            MixedReply.offer(fields)
+          end
           if defined?(SunoSource::DESCRIPTIONS) && SunoSource::DESCRIPTIONS.key?(name)
             (definition[:function] || definition)[:description] = SunoSource::DESCRIPTIONS.fetch(name)
           elsif name == 'generate_image' && defined?(ImageGen::HARNESS_DESCRIPTION)
@@ -79,12 +89,19 @@ module AgentV2
       end
     end
 
-    def batch(calls, catalog)
+    def record_attempts(calls, catalog)
       calls.each do |call|
         name = call[:name]
+        next if name == Discovery::NAME
+
         label = catalog.offered?(name) ? name : 'unavailable'
         @metrics[:attempted][label] += 1
+        tool = Agent::ToolRegistry.find(label)
+        @job_attempted = true if tool && job_tool?(tool, call[:input])
       end
+    end
+
+    def batch(calls, catalog)
       errors = calls.map { |c| catalog.reject_reason(c[:name], c[:input]) }
       if errors.any?
         return errors.map { |error| deny(error || 'invalid_batch') }
@@ -99,12 +116,17 @@ module AgentV2
 
     private
 
+    def job_tool?(tool, input = nil)
+      tool.effect == :paid || tool.name == 'task_status' ||
+        (tool.name == 'inspect_bot_state' && (!input || input['view'] == 'tasks' || input.key?('task_id')))
+    end
+
     def writable?
       @interactive && !@corrected && @options[:message_id].to_i.positive?
     end
 
     def read?(name, input)
-      return true if name == 'load_skill'
+      return true if %w[load_skill load_threads].include?(name)
       return %w[text reference].include?(input['media_type']) if name == 'google_search'
 
       %i[read external_read].include?(Agent::ToolRegistry.find(name)&.effect)
@@ -128,6 +150,9 @@ module AgentV2
         names.select! { |name| read?(name, 'media_type' => 'text') }
       end
       names << 'load_skill' if @interactive && !@excluded.include?('load_skill')
+      if @interactive && @ctx[:message_id].to_i.positive? && names.include?('load_messages') && !@excluded.include?('load_threads')
+        names << 'load_threads'
+      end
       names << Wakeup::NAME if writable? && !@excluded.include?(Wakeup::NAME)
       names
     end
@@ -162,11 +187,27 @@ module AgentV2
         @metrics[:dispatched][name] += 1
         return Skills.load(input).to_json
       end
+      if name == 'load_threads'
+        @private_results = true
+        @metrics[:dispatched][name] += 1
+        return Threads.load(@ctx, input['scope']).to_json
+      end
       return schedule(input) if name == Wakeup::NAME
 
       tool = Agent::ToolRegistry.find(name)
-      route = Agent::ToolRouting.parse(@ctx, @text, input.fetch('routing', {}), tool: tool)
+      routing = input.fetch('routing', {})
+      # Text and media are independent outputs. Keep valid writing across
+      # routing corrections, but never accept it after observing the job.
+      if routing['also_reply'] || routing['text_reply']
+        draft = MixedReply.extract(routing['text_reply'], @text, @correction) if routing['also_reply']
+        return deny('provide_separate_text_with_two_user_quotes') unless draft
+        @mixed_text, @text_span = draft unless @job_observed || @mixed_text
+      end
+      route = Agent::ToolRouting.parse(@ctx, @text, routing.except('also_reply', 'text_reply'), tool: tool)
       return deny('invalid_routing') unless route
+      if @text_span && route.deliverables&.any? { |id, range| id.nil? && range.overlap?(@text_span) }
+        return deny('exclude_text_reply_from_media_deliverables')
+      end
       return deny('confirmation_scope') if @control && (route.deliverables || route.source || input['retry_of_task_id'] || input['upload_url'].present? || input['with_cover_art'] || input['max_mode'])
       args = input.except('routing')
       if tool.resolve_target
@@ -180,6 +221,7 @@ module AgentV2
         @outputs[name] ||= outputs
         return deny('output_conflict') unless @outputs[name] == outputs
         if name == 'cover_audio' && (revision = @ctx[:cover_revision]) && !revision.confirmation_id
+          @job_observed = true
           @receipts[:confirmation] = "Для платной правки кавера ##{revision.job.id} отправь «бот /cover #{@ctx[:message_id]}»."
           return deny('confirmation_required')
         end
@@ -194,6 +236,7 @@ module AgentV2
       @checkpoint.call
       return deny('stale') unless current?
       return deny('unauthorized') if key && !authorized?
+      @job_observed = true if job_tool?(tool, input)
       @executed[key] = JSON.generate(status: 'outcome_unknown') if key
       @metrics[:dispatched][name] += 1
       @private_results = true unless OPEN_RESULTS.include?(name)
