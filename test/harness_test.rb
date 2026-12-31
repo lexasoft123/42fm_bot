@@ -163,6 +163,103 @@ class HarnessTest < BotTest
     assert_empty BackgroundTask.all
   end
 
+  def test_shared_job_card_owns_reply_even_if_model_claims_delivery
+    origin
+    answer_text = answer(discover('generate_image'),
+      reply(proposal('generate_image', { prompt: 'red cat' })),
+      reply(text: 'I sent the finished painting.'), telegram_job_status: { thread_id: nil })
+    assert_equal '', answer_text
+    assert_equal 'receipt', @engine.last_turn_metrics[:status]
+    status = TelegramJobStatus.for_request(CHAT, 100)
+    assert_equal BackgroundTask.sole.id, status.jobs.sole.id
+    assert_equal 'pending', status.jobs.sole.status
+  end
+
+  def test_reply_to_status_card_uses_scoped_jobs_without_a_model_lookup
+    status = TelegramJobStatus.prepare(CHAT, 90, 8)
+    status.update!(message_id: 91)
+    job = status.jobs.create!(chat_id: CHAT, task_type: 'image_generate', params: '{}')
+    options = { reply_to_message_id: 91, forum_chat: true, forum_thread_id: 8 }
+    assert_equal "Задача ##{job.id}: стоит в очереди.", answer(reply(text: 'Ready!'), **options)
+    assert_equal 'Unrelated', answer(reply(text: 'Unrelated'), **options, forum_thread_id: 9)
+  end
+
+  def test_unmanaged_receipt_survives_false_claim_and_follow_up_correction
+    origin
+    progress = Object.new
+    changes = [['Уточнение'], []]
+    progress.define_singleton_method(:finish_corrections) { changes.shift }
+    result = answer(discover('generate_image'), reply(proposal('generate_image', { prompt: 'red cat' })),
+      reply(text: 'Готово'), reply(text: 'Delivered'), progress: progress)
+    assert_equal 'Картинка поставлена в очередь генерации', result
+    assert_equal 1, BackgroundTask.count
+    assert_equal 1, @engine.last_turn_metrics[:corrections]
+  end
+
+  def test_task_status_uses_delivery_evidence_for_single_and_multiple_jobs
+    task = BackgroundTask.create!(chat_id: CHAT, task_type: 'image_generate', params: '{}')
+    lookup = lambda do |args|
+      answer(discover('task_status'), reply(proposal('task_status', args)), reply(text: 'Готово!'),
+        progress: TelegramReplyProgress.new(api: nil, chat_id: CHAT, message_id: 100, thread_id: nil))
+    end
+    assert_equal "Задача ##{task.id}: стоит в очереди.", lookup.call(task_id: task.id)
+    task.mark_done!({}, delivery_status: 'unknown')
+    assert_equal "Задача ##{task.id}: доставка не подтверждена.", lookup.call(task_id: task.id)
+    task.update!(delivery_status: 'failed')
+    assert_equal "Задача ##{task.id}: доставка не удалась.", lookup.call(task_id: task.id)
+    task.update!(delivery_status: 'delivered')
+    assert_equal "Задача ##{task.id}: завершена и доставлена.", lookup.call(task_id: task.id)
+    other = BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_generate', params: '{}')
+    assert_equal "Задача ##{other.id}: стоит в очереди.\n\nЗадача ##{task.id}: завершена и доставлена.", lookup.call({})
+    assert_equal 'Задачу #999999 в этом чате не нашёл.', lookup.call(task_id: 999999)
+  end
+
+  def test_latest_receipt_per_job_excludes_shared_card_from_status_list
+    origin
+    other = BackgroundTask.create!(chat_id: CHAT, task_type: 'suno_generate', params: '{}')
+    result = answer(discover('generate_image', 'task_status'),
+      reply(proposal('generate_image', { prompt: 'kitten' })), reply(proposal('task_status', {})),
+      lambda {
+        other.mark_done!({}, delivery_status: 'delivered')
+        reply(proposal('task_status', { task_id: other.id }))
+      }, reply(text: 'Both are ready.'), telegram_job_status: { thread_id: nil })
+    assert_equal "Задача ##{other.id}: завершена и доставлена.", result
+  end
+
+  def test_admin_task_inspection_preserves_unconfirmed_status
+    @user.update!(role: 'admin')
+    job = BackgroundTask.create!(chat_id: CHAT, task_type: 'image_generate', params: '{}')
+    job.mark_done!({}, delivery_status: 'unknown')
+    result = answer(discover('inspect_bot_state'), reply(proposal('inspect_bot_state', { task_id: job.id })),
+      reply(text: 'Delivered.'))
+    assert_equal "Задача ##{job.id}: доставка не подтверждена.", result
+  end
+
+  def test_failed_or_uncertain_paid_tool_cannot_announce_success
+    origin
+    tool = Agent::ToolRegistry.find('generate_image')
+    attempt = -> { answer(discover(tool.name), reply(proposal(tool.name, { prompt: 'kitten' })), reply(text: 'Delivered')) }
+    refusal = Agent::ToolResult.action(status: :failed, action: tool.name, user_text: 'Нужен исходник.')
+    tool.stub(:handler, -> { ->(*) { refusal } }) { assert_equal 'Нужен исходник.', attempt.call }
+    handler = tool.handler
+    interrupted = ->(args, ctx) { handler.call(args, ctx); raise 'lost response' }
+    tool.stub(:handler, -> { interrupted }) { assert_includes attempt.call, 'Не удалось подтвердить запуск' }
+    assert_equal 1, BackgroundTask.count
+  end
+
+  def test_missing_audio_requests_the_file_without_claiming_submission
+    origin
+    run_cover = lambda do |private_chat|
+      answer(discover('cover_audio'), reply(proposal('cover_audio', cover_args)), reply(text: 'Ready!'),
+        private_chat: private_chat)
+    end
+    assert_includes run_cover.call(false), 'Прикрепи аудиофайл'
+    assert_includes run_cover.call(true), 'Пришли аудиофайл следующим сообщением'
+    assert_empty BackgroundTask.all
+  ensure
+    PendingAudioRequest.clear(CHAT, @user.uid)
+  end
+
   def test_paid_dedup_at_quota_with_original_prompt_and_no_last_turn
     origin
     RateLimiter.stub(:exceeded?, true) do
@@ -188,7 +285,8 @@ class HarnessTest < BotTest
     text = 'напомни через минуту'
     origin(text)
     result = answer(discover('schedule_wakeup'),
-      reply(proposal('schedule_wakeup', { delay_seconds: 60, reason: 'note' })), nil, text: text)
+      reply(proposal('schedule_wakeup', { delay_seconds: 60, reason: 'note' })), reply(text: 'Отдельный ответ'), text: text)
+    assert_includes result, 'Отдельный ответ'
     assert_includes result, 'Таймер установлен'
     timer = BackgroundTask.sole
     options = AgentV2::Wakeup.authorized_request(timer)

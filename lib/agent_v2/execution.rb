@@ -11,7 +11,7 @@ module AgentV2
     OPEN_RESULTS = (PUBLIC_READS + NETWORK + ['load_skill']).freeze
     LIMITED = %w[knowledge_add knowledge_delete remember forget set_rule repeal_rule challenge_rule court_rule].freeze
     MAX_RESULT = 12_000
-    attr_reader :images, :receipts
+    attr_reader :images, :receipts, :timer_notice
     attr_writer :private_input
 
     def initialize(options, context, metrics, checkpoint)
@@ -197,8 +197,22 @@ module AgentV2
       @executed[key] = JSON.generate(status: 'outcome_unknown') if key
       @metrics[:dispatched][name] += 1
       @private_results = true unless OPEN_RESULTS.include?(name)
+      # A handler may enqueue before it raises. Keep an uncertain receipt
+      # until a typed job or an explicit pre-submission failure replaces it.
+      if tool.effect == :paid
+        @receipts[scope] = 'Не удалось подтвердить запуск задачи. Проверь очередь перед повтором.'
+      end
       result = invoke(tool, args, context)
       output = render(name, args, result, context[:media_queue]&.task)
+      if tool.effect == :paid
+        if result.is_a?(Agent::ToolResult) && result.task_id
+          @receipts.delete(scope)
+        elsif result.is_a?(Agent::ToolResult) && (result.deferred? || result.action_status == 'failed')
+          @receipts[scope] = result.user_text
+        elsif result.is_a?(String)
+          @receipts[scope] = result
+        end
+      end
       if key
         # A local rejection before queue admission is safe to correct. An
         # exception or an uncertain result retains the reservation.
@@ -211,6 +225,7 @@ module AgentV2
       end
       output
     rescue MediaQueue::Rejected
+      @receipts[scope] = 'Не удалось поставить задачу в очередь.' if scope
       deny('queue_rejected')
     rescue StandardError => e
       LOGGER.warn "[chat=#{@chat}] tool #{name} failed: #{e.class}" if defined?(LOGGER)
@@ -236,11 +251,16 @@ module AgentV2
       task = Wakeup.schedule(@options, input)
       return deny('schedule_failed') unless task&.run_at
       @metrics[:dispatched][Wakeup::NAME] += 1
-      @receipts[task.id] = "Таймер установлен. Вернусь к запросу через #{[(task.run_at - Time.now).ceil, 1].max} сек."
+      @timer_notice = "Таймер установлен. Вернусь к запросу через #{[(task.run_at - Time.now).ceil, 1].max} сек."
       JSON.generate(status: 'scheduled', task_id: task.id, due: task.run_at.iso8601)
     end
 
     def invoke(tool, args, context)
+      if %w[task_status inspect_bot_state].include?(tool.name)
+        context[:record_tasks] = ->(tasks) do
+          tasks.each { |task| @receipts[task[:id]] = Agent::TaskStatus.display_task(task) }
+        end
+      end
       progress = @options[:progress]
       progress.tool_started(tool.name) if progress.respond_to?(:tool_started)
       result = tool.handler.call(args, context)
@@ -248,6 +268,7 @@ module AgentV2
     ensure
       if progress.respond_to?(:tool_finished)
         outcome = result.is_a?(Agent::ToolResult) ? result.action_status&.to_sym : nil
+        outcome = :done if outcome == :sent
         progress.tool_finished(tool.name, outcome: outcome || (result ? :finished : :failed))
       end
     end
@@ -262,7 +283,9 @@ module AgentV2
       end
       if result.is_a?(Agent::ToolResult)
         if result.action?
-          @receipts[result.task_id] = result.display_text || result.user_text if result.task_id && name != 'task_status'
+          if result.task_id || (name == 'task_status' && !result.items)
+            @receipts[result.task_id || :task_status] = result.display_text || result.user_text
+          end
           return JSON.generate(result.action_payload)
         elsif result.image?
           @images << result.image.merge(message_id: args['message_id'])

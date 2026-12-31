@@ -36,6 +36,27 @@ class ImageJobStatusTest < BotTest
     end
   end
 
+  def test_done_without_delivery_confirmation_is_not_success
+    @job.mark_done!({}, delivery_status: 'unknown')
+    with_receipts { ImageJobStatus.publish(@job.reload, @api) }
+    assert_equal "Задача ##{@job.id}: доставка не подтверждена.", @requests.last.last[:text]
+  end
+
+  def test_shared_status_distinguishes_confirmed_failed_and_unknown_delivery
+    status = TelegramJobStatus.prepare(-1001, 31, 8)
+    @job.update!(telegram_job_status_id: status.id)
+    @job.mark_done!({}, delivery_status: 'unknown')
+    failed = status.jobs.create!(chat_id: -1001, task_type: 'suno_generate', params: '{}')
+    failed.mark_done!({}, delivery_status: 'failed')
+    sent = status.jobs.create!(chat_id: -1001, task_type: 'video_generate', params: '{}')
+    sent.mark_done!({}, delivery_status: 'delivered')
+    with_receipts { assert status.handoff(@api) }
+    text = @requests.last.last[:text]
+    assert_includes text, "Картинка ##{@job.id} · доставка не подтверждена"
+    assert_includes text, "Песня ##{failed.id} · доставка не удалась"
+    assert_includes text, "Видео ##{sent.id} · доставлено"
+  end
+
   def test_worker_updates_one_threaded_confirmation_from_queue_to_delivery
     with_receipts do
       test = self

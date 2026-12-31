@@ -43,6 +43,9 @@ module PendingAudioRequest
       return nil unless eligible?(ctx)
       register(chat_id: ctx[:chat_id], uid: ctx[:user].uid, text: ctx[:request_text],
                message_id: ctx[:message_id], tool: tool, now: now)
+      if ctx[:harness]
+        return "Пришли аудиофайл следующим сообщением без подписи в течение #{TTL_SECONDS / 60} мин. Запрос повторять не нужно."
+      end
       "Аудио к запросу не нашлось. Попроси пользователя прислать файл следующим сообщением (подпись не нужна) " \
         "— бот сам выполнит этот же запрос с ним #{TOOL_LABELS.fetch(tool, '')} в течение #{TTL_SECONDS / 60} мин."
     end

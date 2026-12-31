@@ -9,6 +9,8 @@ paths:
 
 # Background tasks gotchas
 
+- A terminal worker state alone cannot establish delivery. Only show success with confirmed delivery. A notified knowledge review checkpoints its stats in the delivering phase before sending. On restart leave ambiguous delivery unconfirmed and never repeat the review or send.
+
 - Harness wakeups and paid retries record their origin engine. Existing rows without the field belong to V2. Never authorize a retry from a chat using another engine. Keep paid output slots stable across model argument changes and process restarts.
 
 Reference: `docs/architecture.md` § Background Task Queue.

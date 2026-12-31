@@ -136,7 +136,7 @@ module ImageJobStatus
     end
     return "#{prefix} отменена до начала работы." if task.status == 'cancelled'
     return "#{prefix}: картинка доставлена." if task.delivery_status == 'delivered'
-    return "#{prefix}: генерация завершена, доставка не подтверждена." if task.status == 'done'
+    return "#{prefix}: доставка не подтверждена." if task.status == 'done'
 
     case task.lifecycle_phase
     when 'queued' then queue_confirmation(task.id)

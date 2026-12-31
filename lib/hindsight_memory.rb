@@ -142,7 +142,9 @@ module HindsightMemory
     end
     scope = BackgroundTask.where(chat_id: ctx[:chat_id], task_type: 'hindsight_memory')
     task = scope.where("json_extract(params, '$.origin') = ?", origin).order(:id).last
-    return 'По этому сообщению поиск уже завершён.' if task && task.status != 'pending'
+    if task && task.status != 'pending'
+      return Agent::TaskStatus.action_result(status: 'ok', found: true, tasks: [Agent::TaskStatus.serialize(task)])
+    end
     unless task
       return 'В очереди уже есть запросы к памяти. Попробуй позже.' if scope.pending.limit(3).count >= 3
       job_status = ctx[:telegram_job_status]&.call

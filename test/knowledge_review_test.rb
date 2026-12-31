@@ -46,6 +46,8 @@ require_relative '../lib/commands/base'
 require_relative '../lib/commands/knowledge_review'
 require_relative '../lib/commands/knowledge_restore'
 require_relative '../models/background_task'
+require_relative '../lib/task_runner'
+require_relative '../lib/task_handlers/knowledge_review_handler'
 
 # The LLM judge is the only path that deletes knowledge facts, so every rule
 # below is a guard against it doing so wrongly. Candidate precision measured on
@@ -98,6 +100,44 @@ class KnowledgeReviewTest < BotTest
     end
     run_review([[a.id, b.id]])
     assert_equal 2, FakeGptMaster.calls.size
+  end
+
+  def test_review_notification_needs_a_telegram_receipt
+    [{ 'message_id' => 80 }, { 'message_id' => '81' }, {}].each do |response|
+      task = BackgroundTask.create!(task_type: 'knowledge_review', chat_id: CHAT, params: { notify: true }.to_json)
+      api = Object.new
+      states = []
+      api.define_singleton_method(:sendMessage) do |**|
+        states << BackgroundTask.find(task.id).lifecycle_phase
+        response
+      end
+      KnowledgeBase.stub(:review!, { merged: 0, deleted: 0, chunks: 0 }) do
+        assert_equal :done, KnowledgeReviewHandler.new.call(task, api)
+      end
+      assert_equal ['delivering'], states
+      assert_equal(response['message_id'] == 80 ? 'delivered' : 'unknown', task.reload.delivery_status)
+    end
+    assert_equal [80], Message.where(chat_id: CHAT).pluck(:message_id)
+  end
+
+  def test_review_receipt_must_be_persisted
+    task = BackgroundTask.create!(task_type: 'knowledge_review', chat_id: CHAT, params: { notify: true }.to_json)
+    api = Object.new
+    api.define_singleton_method(:sendMessage) { |**| { 'message_id' => 80 } }
+    KnowledgeBase.stub(:review!, { merged: 0, deleted: 0, chunks: 0 }) do
+      Message.stub(:persist_bot_reply, nil) { assert_equal :done, KnowledgeReviewHandler.new.call(task, api) }
+    end
+    assert_equal 'unknown', task.reload.delivery_status
+  end
+
+  def test_interrupted_notification_does_not_repeat_the_review_or_the_send
+    task = BackgroundTask.create!(task_type: 'knowledge_review', chat_id: CHAT, params: { notify: true }.to_json,
+      lifecycle_phase: 'delivering', delivery_status: 'pending', result: { merged: 1 }.to_json)
+    KnowledgeBase.stub(:review!, ->(**) { flunk 'review replayed' }) do
+      assert_equal :done, KnowledgeReviewHandler.new.call(task, nil)
+    end
+    assert_equal 'unknown', task.reload.delivery_status
+    assert_equal 1, task.result_hash['merged']
   end
 
   def test_runs_without_compact_logger_defined

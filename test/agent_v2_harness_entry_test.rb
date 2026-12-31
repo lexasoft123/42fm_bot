@@ -136,6 +136,15 @@ class HarnessEntryTest < BotTest
     assert_empty @requests
   end
 
+  def test_queue_does_not_mark_unknown_delivery_as_success
+    job = task('visible')
+    job.mark_done!({}, delivery_status: 'unknown')
+    listing = request('бот очередь').payload
+    assert_includes listing, 'доставка неизвестна'
+    refute_includes listing, '✅'
+    refute_includes listing, 'завершена'
+  end
+
   def test_queue_and_cancellation_bind_verified_sender_and_topic
     own = task('visible', topic: 8)
     other = task('hidden owner', owner: UID + 1, topic: 8)

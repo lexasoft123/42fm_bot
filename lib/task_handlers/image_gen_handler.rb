@@ -489,11 +489,8 @@ class ImageGenTaskHandler
     deliver_generated_result(task, api, result)
   end
 
-  # Shared by BOTH delivery paths (sync deliver_sync_result + async
-  # poll_and_deliver) — awards must get 🏆 on every backend.
   def caption_for(p)
-    prefix = p['award'] ? '🏆' : '🎨'
-    "#{prefix} #{p['prompt'].to_s.empty? ? p['request'] : p['prompt']}"
+    p['award'] ? '🏆' : '🎨'
   end
 
   MAX_GENERATION_RETRIES = 3
@@ -1040,7 +1037,6 @@ class ImageGenTaskHandler
   end
 
   def send_photo(api, chat_id, url, caption, forum_thread_id: nil, &before_document)
-    caption = caption[0..1020] + "..." if caption.length > 1024
     started = monotonic_now
     download = download_to_tempfile(url)
     tmp = download && download[:file]

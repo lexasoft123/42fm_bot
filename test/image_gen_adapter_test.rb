@@ -1269,6 +1269,8 @@ class HandlerAdapterIntegrationTest < BotTest
 
     assert_equal [task.external_id], @fake_adapter.poll_calls
     assert_equal :sendPhoto, @bot.calls.last[0]
+    assert_equal '🎨', @bot.calls.last[1][:caption]
+    assert_equal '🎨', Message.find_by!(chat_id: -1, message_id: 2).body
     assert Message.exists?(chat_id: -1, message_id: 2, role: 'bot'), 'delivery persisted before completion'
   end
 
@@ -1478,6 +1480,8 @@ class HandlerAdapterIntegrationTest < BotTest
     assert_equal 'fake', task.params_hash['provider']
     assert_empty @fake_adapter.poll_calls, 'poll_once must not be called for synchronous adapter'
     assert_equal :sendPhoto, @bot.calls.last[0]
+    assert_equal '🎨', @bot.calls.last[1][:caption]
+    assert_equal '🎨', Message.find_by!(chat_id: -1, message_id: 2).body
   end
 
   def test_synchronous_transient_delivery_failure_retries_without_regenerating
@@ -1809,6 +1813,7 @@ class HandlerAdapterIntegrationTest < BotTest
     assert_equal :done, handler.call(task, @bot)
     assert_equal 1, @fake_adapter.submit_calls.length
     assert_equal %i[sendPhoto sendDocument], @bot.calls.map(&:first)
+    assert_equal ['🎨', '🎨'], @bot.calls.map { |_, options| options[:caption] }
     assert_equal 55, @bot.calls.last[1][:message_thread_id]
     assert_equal 'image/png', @bot.calls.last[1][:document].content_type
     refute_empty uploaded.first
@@ -2175,7 +2180,8 @@ class HandlerAdapterIntegrationTest < BotTest
     task = fresh_task(award: true)
     assert_equal :done, ImageGenTaskHandler.new.call(task, @bot)  # would raise KeyError pre-fix
     assert_match(/model=AI image generator/, gpt_text(FakeGptMaster.captured.first))
-    assert_match(/🏆/, @bot.calls.last[1][:caption])
+    assert_equal '🏆', @bot.calls.last[1][:caption]
+    assert_equal '🏆', Message.find_by!(chat_id: -1, message_id: 2).body
   end
 
   # --- multi-image edit sourcing (inline + chat history) --------------------

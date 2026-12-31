@@ -97,7 +97,8 @@ module AgentV2
     def respond(updates)
       messages, system = initial_messages
       if updates.any?
-        messages << { role: 'user', content: JSON.generate(corrections: updates, executed: @execution.receipts.values) }
+        executed = [*@execution.receipts.values, @execution.timer_notice].compact
+        messages << { role: 'user', content: JSON.generate(corrections: updates, executed: executed) }
         system << "Последние corrections уточняют исходный запрос. Учти выполненные действия. Для новых действий нужен отдельный запрос.\n"
       end
       @metrics[:context_chars] = { system: system.size, user: messages.to_json.size }
@@ -148,15 +149,37 @@ module AgentV2
       @execution.batch(calls, catalog)
     end
 
+    def linked_job_status
+      target = @options[:reply_to_message_id]
+      return unless @user_initiated && target.is_a?(Integer) && target.positive?
+
+      card = TelegramJobStatus.find_by(chat_id: @chat_id, message_id: target,
+        message_thread_id: @options[:forum_thread_id])
+      return unless card
+
+      jobs = card.jobs.select(*Agent::TaskStatus::SAFE_COLUMNS, BackgroundTask::IMAGE_FAILURE_REASON).order(:id)
+      jobs.map { |job| Agent::TaskStatus.display_task(Agent::TaskStatus.serialize(job)) }.join("\n").presence
+    end
+
     def finish(answer)
       @fact_search_rounds = @metrics[:dispatched]['knowledge_search']
       answer = Memory::STALE unless @execution.current?
-      @metrics[:status] ||= answer.present? ? 'ok' : 'no_answer'
-      # Never infer acknowledgements from sentences. Telegram already owns shared job receipts.
-      receipts = @execution.receipts.except(*Array(@shared_job_status&.jobs&.pluck(:id))).values
-      text = [answer.presence, *receipts].compact.join("\n\n")
-      text = FAILURE if text.blank? && @user_initiated && @execution.receipts.empty?
-      sanitize_telegram_identity_links(text)
+      # Job turns have a single source of user-visible status, even on corrections
+      # and provider failures. The live Telegram card owns its attached jobs.
+      status = @shared_job_status || (@options[:telegram_job_status] && TelegramJobStatus.for_request(@chat_id, @message_id))
+      shared = status&.jobs&.pluck(:id) || []
+      if @execution.receipts.any? || shared.any?
+        @metrics[:status] = 'receipt'
+        parts = @execution.receipts.except(*shared).values
+      elsif (linked = linked_job_status)
+        @metrics[:status] = 'receipt'
+        parts = [linked]
+      else
+        @metrics[:status] ||= answer.present? ? 'ok' : 'no_answer'
+        parts = [answer.presence]
+        parts << FAILURE if answer.blank? && @user_initiated && !@execution.timer_notice
+      end
+      sanitize_telegram_identity_links([*parts, @execution.timer_notice].compact.join("\n\n"))
     end
   end
 end

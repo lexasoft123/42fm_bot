@@ -23,6 +23,8 @@ paths:
 
 # Agent runtime gotchas
 
+- Harness job turns publish structured receipts keyed by task ID. A later status replaces an earlier receipt, and the shared Telegram card owns its attached IDs. Preserve independent timer notices. Never infer delivery from model prose or release a free-form final answer alongside an unresolved job, including after a correction.
+
 - JSON 3 rejects `JSON.parse(..., exception: false)` even for valid input. Rescue `JSON::ParserError` when malformed model output should trigger a fallback.
 
 Trap knowledge for the agent loop, tools, scratchpad, event loop, and cron. Reference: `docs/architecture.md` § Agent Mode / § Agent Scratchpad / § Agent Event Loop.

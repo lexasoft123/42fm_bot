@@ -157,7 +157,7 @@ module Agent
         delivery == 'delivered' ? 'Telegram принял результат, бот сохраняет подтверждение' : 'сохраняется подтверждение результата'
       when 'completed'
         delivery == 'delivered' ? 'завершена и доставлена' :
-          (delivery == 'failed' ? 'завершена, но доставка не удалась' : 'завершена; доставка не подтверждена')
+          (delivery == 'failed' ? 'доставка не удалась' : 'доставка не подтверждена')
       when 'failed'
         delivery == 'delivered' ? 'завершилась ошибкой после подтверждённой доставки' :
           (delivery == 'failed' ? 'не выполнена; доставка не состоялась' : 'завершилась ошибкой; доставка неизвестна')
@@ -242,6 +242,7 @@ Agent::ToolRegistry.register(
       limit = args.key?('limit') ? args['limit'] : Agent::TaskStatus::OMITTED
       topic = ctx[:forum_chat] || !ctx[:forum_thread_id].nil? ? ctx[:forum_thread_id] : Agent::TaskStatus::OMITTED
       snapshot = Agent::TaskStatus.snapshot(chat_id: ctx[:chat_id], forum_thread_id: topic, task_id: task_id, limit: limit)
+      ctx[:record_tasks]&.call(snapshot[:tasks]) if snapshot[:tasks].length > 1
       Agent::TaskStatus.action_result(snapshot)
     rescue => e
       LOGGER.warn "[chat=#{ctx[:chat_id]}] task_status failed: #{e.class}: #{Agent::ErrorReporter.sanitize(e.message)}"

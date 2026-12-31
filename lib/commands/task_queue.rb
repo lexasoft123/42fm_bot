@@ -60,15 +60,16 @@ module Commands
       desc = desc[0..60] + '…' if desc.length > 60
       age = time_ago(t.created_at)
 
-      line = "#{emoji} `##{t.id}` #{desc} — #{age}"
       phase = Agent::TaskStatus.normalized_phase(t) if defined?(Agent::TaskStatus)
       phase ||= t.lifecycle_phase.to_s
-      line += " — #{PHASE_LABELS.fetch(phase, 'состояние неизвестно')}"
       delivery = if defined?(Agent::TaskStatus)
         Agent::TaskStatus.normalized_delivery(t, phase: phase)
       else
         t.delivery_status.to_s
       end
+      unconfirmed = phase == 'completed' && delivery != 'delivered'
+      line = "#{unconfirmed ? '⚠️' : emoji} `##{t.id}` #{desc} — #{age}"
+      line += " — #{PHASE_LABELS.fetch(phase, 'состояние неизвестно')}" unless unconfirmed
       line += " · #{DELIVERY_LABELS.fetch(delivery, DELIVERY_LABELS['unknown'])}"
       line += " (#{t.attempts}/#{t.max_attempts})" if t.status == 'pending'
       line

@@ -197,7 +197,12 @@ class TelegramJobStatus < ActiveRecord::Base
     state = case task.status
     when 'failed' then task.delivery_status == 'delivered' ? 'доставлено, но не удалось сохранить' : 'ошибка'
     when 'cancelled' then 'отменено'
-    when 'done' then task.delivery_status == 'delivered' ? 'доставлено' : 'завершено'
+    when 'done'
+      case task.delivery_status
+      when 'delivered' then 'доставлено'
+      when 'failed' then 'доставка не удалась'
+      else 'доставка не подтверждена'
+      end
     else
       if task.run_at
         "ждёт снятия лимита до #{task.run_at.getlocal.strftime('%H:%M')}"

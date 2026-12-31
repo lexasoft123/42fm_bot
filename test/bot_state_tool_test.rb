@@ -4,6 +4,7 @@ require 'ostruct'
 LOGGER = Logger.new(IO::NULL) unless defined?(LOGGER)
 
 require_relative '../lib/agent/tool_registry'
+require_relative '../lib/agent/tools/task_status'
 require_relative '../lib/task_runner'
 require_relative '../lib/agent/tools/bot_state'
 
@@ -47,6 +48,7 @@ class BotStateToolTest < BotTest
     assert_equal 1, payload.dig('queue', 'current_chat_by_status', 'failed')
     assert_includes payload.dig('runner', 'processing_task_ids'), active.id
     assert_equal [active.id], payload['current_chat_tasks'].select { |t| t['in_flight'] }.map { |t| t['id'] }
+    assert_equal 'unknown', payload['current_chat_tasks'].find { |t| t['id'] == active.id }['delivery']
     refute_includes payload['current_chat_tasks'].map { |t| t['id'] }, other.id
 
     failed = payload['current_chat_tasks'].find { |t| t['status'] == 'failed' }

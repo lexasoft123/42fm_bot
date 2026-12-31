@@ -4,6 +4,8 @@ require_relative '../lib/chat_context'
 require_relative '../lib/embedding_service'
 require_relative '../lib/knowledge_base'
 require_relative '../lib/agent/tool_result'
+require_relative '../lib/agent/tool_registry'
+require_relative '../lib/agent/tools/task_status'
 require_relative '../lib/task_runner'
 require_relative '../lib/task_handlers/hindsight_memory_handler'
 require 'tmpdir'
@@ -220,6 +222,10 @@ class HindsightSkillsTest < BotTest
         assert_equal 1, calls.size
         assert_equal 12, Message.find_by!(chat_id: 20, message_id: 77).reply_to_message_id
         refute File.exist?(HindsightMemory.result_path(task))
+        task.mark_failed!('failed', delivery_status: 'failed')
+        repeat = HindsightMemory.enqueue('reflect', ctx)
+        assert_equal 'failed', repeat.action_status
+        assert_equal task.id, repeat.task_id
       ensure
         Settings.singleton_class.remove_method(:knowledge)
       end

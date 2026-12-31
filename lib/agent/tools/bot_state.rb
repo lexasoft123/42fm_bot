@@ -78,6 +78,8 @@ module Agent
         id: task.id,
         type: task.task_type,
         status: task.status,
+        phase: Agent::TaskStatus.normalized_phase(task),
+        delivery: Agent::TaskStatus.normalized_delivery(task),
         in_flight: processing_ids.include?(task.id),
         attempts: task.attempts,
         max_attempts: task.max_attempts,
@@ -144,14 +146,14 @@ Agent::ToolRegistry.register(
   admin_only: true,
   handler: ->(args, ctx) {
     begin
-      Agent::BotState.render(
-        Agent::BotState.snapshot(
-          chat_id: ctx[:chat_id],
-          task_id: args['task_id'],
-          view: args['view'] == 'tasks' ? 'tasks' : 'overview',
-          limit: args['limit'] || Agent::BotState::DEFAULT_LIMIT,
-        )
+      snapshot = Agent::BotState.snapshot(
+        chat_id: ctx[:chat_id],
+        task_id: args['task_id'],
+        view: args['view'] == 'tasks' ? 'tasks' : 'overview',
+        limit: args['limit'] || Agent::BotState::DEFAULT_LIMIT,
       )
+      ctx[:record_tasks]&.call(snapshot[:current_chat_tasks]) if snapshot[:current_chat_tasks]
+      Agent::BotState.render(snapshot)
     rescue => e
       LOGGER.warn "[chat=#{ctx[:chat_id]}] inspect_bot_state failed: #{e.class}: #{e.message}"
       JSON.generate(error: 'Bot state is temporarily unavailable')
