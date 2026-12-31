@@ -21,6 +21,14 @@ module AgentV2
       return 'invalid_arguments' unless valid?(args, schema)
     end
 
+    def invalid_fields(name, args)
+      schema = @schemas.fetch(name)
+      fields = schema.fetch(:properties)
+      missing = Array(schema[:required]) - args.keys
+      invalid = args.keys.reject { |key| fields.key?(key) && valid?(args[key], fields[key]) }
+      (missing + invalid).first(12).map { |key| key.to_s.first(80) }
+    end
+
     private
 
     def valid?(value, spec)

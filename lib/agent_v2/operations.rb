@@ -7,7 +7,7 @@ module AgentV2
   module Operations
     private
 
-    def operation_context(tool, args, route, scope)
+    def operation_context(tool, args, route, scope, slot)
       context = @ctx.dup
       case tool.name
       when 'google_search'
@@ -46,7 +46,7 @@ module AgentV2
       context[:request_text] = route.source.fetch('msg') if route.source
       if tool.effect == :paid
         context[:harness_outputs] = @outputs.fetch(tool.name)
-        context[:harness_output] = route.deliverable ? route.deliverables.index(route.deliverable) : 0
+        context[:harness_output] = slot || 0
         context[:media_queue] = MediaQueue.new(@options, scope) unless HindsightMemory::TOOLS.include?(tool.name)
       end
       return context if route.prerequisite == 'none' && !@prerequisites[scope]

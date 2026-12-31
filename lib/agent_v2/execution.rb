@@ -13,7 +13,8 @@ module AgentV2
     OPEN_RESULTS = (PUBLIC_READS + NETWORK + ['load_skill']).freeze
     LIMITED = %w[knowledge_add knowledge_delete remember forget set_rule repeal_rule challenge_rule court_rule].freeze
     MAX_RESULT = 12_000
-    attr_reader :images, :receipts, :timer_notice, :mixed_text, :job_attempted
+    IMAGE_SERIES = 'Для серии из 2–8 картинок передай все generate_image вместе, в каждом свой полный prompt и routing.series с одной и той же дословной цитатой просьбы о серии из request. Не дроби серию по ходам.'.freeze
+    attr_reader :images, :receipts, :timer_notice, :mixed_text, :job_attempted, :submission_attempted
     attr_writer :private_input
 
     def initialize(options, context, metrics, checkpoint)
@@ -69,11 +70,15 @@ module AgentV2
           fields = (definition[:input_schema] || definition.dig(:function, :parameters))[:properties]
           if @interactive && !@control && job_tool?(tool)
             MixedReply.offer(fields)
+            if name == 'generate_image'
+              fields.fetch('routing').fetch(:properties)['series'] = { type: 'string', minLength: 4,
+                description: 'Цитата просьбы о серии вместо deliverables. Для одной картинки пропусти.' }
+            end
           end
           if defined?(SunoSource::DESCRIPTIONS) && SunoSource::DESCRIPTIONS.key?(name)
             (definition[:function] || definition)[:description] = SunoSource::DESCRIPTIONS.fetch(name)
           elsif name == 'generate_image' && defined?(ImageGen::HARNESS_DESCRIPTION)
-            (definition[:function] || definition)[:description] = ImageGen::HARNESS_DESCRIPTION
+            (definition[:function] || definition)[:description] = "#{ImageGen::HARNESS_DESCRIPTION} #{IMAGE_SERIES}"
             fields.fetch('prompt')[:description] = ImageGen::HARNESS_PROMPT_DESCRIPTION
           elsif name == 'compose_song' && defined?(SunoSongBrief::HARNESS_STYLE_DESCRIPTION)
             fields.fetch('music_requirements')[:description] = SunoSongBrief::HARNESS_STYLE_DESCRIPTION
@@ -98,20 +103,36 @@ module AgentV2
         @metrics[:attempted][label] += 1
         tool = Agent::ToolRegistry.find(label)
         @job_attempted = true if tool && job_tool?(tool, call[:input])
+        @submission_attempted = true if tool&.effect == :paid
       end
     end
 
     def batch(calls, catalog)
       errors = calls.map { |c| catalog.reject_reason(c[:name], c[:input]) }
       if errors.any?
-        return errors.map { |error| deny(error || 'invalid_batch') }
+        return calls.zip(errors).map do |call, error|
+          details = {}
+          if error == 'invalid_arguments'
+            details[:invalid_fields] = catalog.invalid_fields(call[:name], call[:input])
+            details[:hint] = IMAGE_SERIES if calls.size > 1 && call[:name] == 'generate_image'
+          end
+          deny(error || 'invalid_batch', **details)
+        end
       end
-      if calls.size > 1 && calls.any? { |c| !read?(c[:name], c[:input]) }
-        return calls.map { deny('call_effects_separately') }
+      if calls.map { |c| read?(c[:name], c[:input]) }.uniq.size > 1
+        return calls.map { deny('finish_reads_before_actions') }
       end
       return parallel(calls) if parallel?(calls)
 
-      calls.map { |c| execute(c[:name], c[:input]) }
+      routes = calls.map { |call| prepare_route(call[:name], call[:input]) }
+      error = routes.find { |route| route.is_a?(String) }
+      return calls.map { deny(error) } if error
+
+      slots = {}
+      error = prepare_outputs(calls, routes, slots)
+      return calls.map { deny(error) } if error
+
+      calls.each_with_index.map { |c, i| execute(c[:name], c[:input], routes[i], slots[i]) }
     end
 
     private
@@ -157,9 +178,10 @@ module AgentV2
       names
     end
 
-    def deny(reason)
+    def deny(reason, **details)
       @metrics[:denied][reason] += 1
-      JSON.generate(status: reason)
+      details[:hint] = IMAGE_SERIES if %w[invalid_series provide_routing_series_or_distinct_deliverables].include?(reason)
+      JSON.generate(status: reason, **details)
     end
 
     def allowed?(name, input)
@@ -180,8 +202,65 @@ module AgentV2
       @text.include?(query) && (name != 'google_search' || input.dig('routing', 'public_query') == query)
     end
 
-    def execute(name, input)
+    def prepare_route(name, input)
+      tool = Agent::ToolRegistry.find(name)
+      return unless tool
+      routing = input.fetch('routing', {})
+      # Text and media are independent outputs. Keep valid writing across
+      # routing corrections, but never accept it after observing the job.
+      if routing['also_reply'] || routing['text_reply']
+        draft = MixedReply.extract(routing['text_reply'], @text, @correction) if routing['also_reply']
+        return 'provide_separate_text_with_two_user_quotes' unless draft
+        @mixed_text, @text_span = draft unless @job_observed || @mixed_text
+      end
+      route = Agent::ToolRouting.parse(@ctx, @text, routing.except('also_reply', 'text_reply', 'series'), tool: tool)
+      return 'invalid_routing' unless route
+      return 'confirmation_scope' if @control && (route.deliverables || route.source || input['retry_of_task_id'] || input['upload_url'].present? || input['with_cover_art'] || input['max_mode'])
+
+      route
+    end
+
+    # Freeze all paid partitions before the first effect. A series shares one
+    # user quote, so its ordered positions replace distinct quoted spans.
+    def prepare_outputs(calls, routes, slots)
+      proposed = {}
+      calls.each_index.group_by { |i| calls[i][:name] }.each do |name, indices|
+        next unless Agent::ToolRegistry.find(name)&.effect == :paid
+
+        parts = indices.map { |i| routes[i].deliverables }
+        return 'output_conflict' unless parts.uniq.size == 1
+        quotes = indices.map { |i| calls[i][:input].dig('routing', 'series') }
+        if quotes.any?
+          span = Agent::ToolRouting.instruction_span(@text, quotes.first)
+          prompts = indices.map { |i| calls[i][:input]['prompt'].to_s.squish }
+          return 'invalid_series' unless span && quotes.uniq.size == 1 && !parts.first && indices.size.between?(2, 8) &&
+            prompts.none?(&:empty?) && prompts.uniq.size == prompts.size
+          return 'exclude_text_reply_from_media_deliverables' if @text_span&.overlap?(span)
+          # A partial replay must not move an already charged panel to a vacant slot.
+          proposed[name] = ['series', span.begin, span.end, Digest::SHA256.hexdigest(prompts.to_json)]
+          indices.each_with_index { |index, position| slots[index] = position }
+        else
+          if indices.size > 1 && !parts.first && indices.map { |i| calls[i][:input] }.uniq.size > 1
+            return name == 'generate_image' ? 'provide_routing_series_or_distinct_deliverables' : 'provide_distinct_deliverables'
+          end
+          proposed[name] = Array(parts.first).map do |id, range|
+            return 'exclude_text_reply_from_media_deliverables' if id.nil? && @text_span&.overlap?(range)
+            [id, range.begin, range.end]
+          end
+        end
+        return 'output_conflict' if @outputs.key?(name) && @outputs[name] != proposed[name]
+      end
+      @outputs.merge!(proposed)
+      nil
+    end
+
+    def execute(name, input, route, position)
       @checkpoint.call
+      scope = position ? [name, 'series', position] : [name, *route&.deliverable]
+      slot = position || route&.deliverables&.index(route.deliverable)
+      if slot && !@executed.key?(scope)
+        @receipts[scope] ||= "Задание №#{slot + 1} отклонено до запуска."
+      end
       return deny('denied') unless allowed?(name, input)
       if name == 'load_skill'
         @metrics[:dispatched][name] += 1
@@ -195,20 +274,6 @@ module AgentV2
       return schedule(input) if name == Wakeup::NAME
 
       tool = Agent::ToolRegistry.find(name)
-      routing = input.fetch('routing', {})
-      # Text and media are independent outputs. Keep valid writing across
-      # routing corrections, but never accept it after observing the job.
-      if routing['also_reply'] || routing['text_reply']
-        draft = MixedReply.extract(routing['text_reply'], @text, @correction) if routing['also_reply']
-        return deny('provide_separate_text_with_two_user_quotes') unless draft
-        @mixed_text, @text_span = draft unless @job_observed || @mixed_text
-      end
-      route = Agent::ToolRouting.parse(@ctx, @text, routing.except('also_reply', 'text_reply'), tool: tool)
-      return deny('invalid_routing') unless route
-      if @text_span && route.deliverables&.any? { |id, range| id.nil? && range.overlap?(@text_span) }
-        return deny('exclude_text_reply_from_media_deliverables')
-      end
-      return deny('confirmation_scope') if @control && (route.deliverables || route.source || input['retry_of_task_id'] || input['upload_url'].present? || input['with_cover_art'] || input['max_mode'])
       args = input.except('routing')
       if tool.resolve_target
         resolved = tool.resolve_target.call(args, @ctx)
@@ -216,22 +281,16 @@ module AgentV2
         return deny('target_conflict') unless args.all? { |field, value| value.blank? || resolved[field] == value }
         args = resolved
       end
-      if tool.effect == :paid
-        outputs = Array(route.deliverables).map { |id, range| [id, range.begin, range.end] }
-        @outputs[name] ||= outputs
-        return deny('output_conflict') unless @outputs[name] == outputs
-        if name == 'cover_audio' && (revision = @ctx[:cover_revision]) && !revision.confirmation_id
-          @job_observed = true
-          @receipts[:confirmation] = "Для платной правки кавера ##{revision.job.id} отправь «бот /cover #{@ctx[:message_id]}»."
-          return deny('confirmation_required')
-        end
+      if name == 'cover_audio' && (revision = @ctx[:cover_revision]) && !revision.confirmation_id
+        @job_observed = true
+        @receipts[:confirmation] = "Для платной правки кавера ##{revision.job.id} отправь «бот /cover #{@ctx[:message_id]}»."
+        return deny('confirmation_required')
       end
-      scope = [name, *route.deliverable]
       key = [name, args] if !read?(name, input)
       key = scope if tool.effect == :paid
       return @executed[key] if key && @executed.key?(key)
 
-      context = operation_context(tool, args, route, scope)
+      context = operation_context(tool, args, route, scope, slot)
       return deny('missing_dependency_or_source') unless context
       @checkpoint.call
       return deny('stale') unless current?

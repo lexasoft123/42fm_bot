@@ -140,8 +140,106 @@ class HarnessTest < BotTest
     assert_empty dispatched
     output = answer(discover('generate_image'), reply(draw, proposal('load_tools', { names: ['task_status'] })),
       reply(text: 'Готово и доставлено.'))
-    assert_equal 'Не удалось подтвердить состояние задачи.', output
+    assert_equal 'Запрос отклонён до запуска. Новых задач не создано.', output
     assert_empty dispatched
+    assert_empty BackgroundTask.all
+  end
+
+  def comic_calls(count = 6, quote: 'серию комиксов')
+    Array.new(count) { |i| proposal('generate_image', { prompt: "Страница #{i + 1}", routing: { series: quote } }) }
+  end
+
+  def test_comic_series_has_six_distinct_slots_one_card_and_stable_replay
+    text = 'Сделай серию комиксов'
+    origin(text)
+    calls = comic_calls
+    result = answer(discover('generate_image'), reply(*calls), reply(*comic_calls), reply(text: 'Всё готово!'),
+      text: text, telegram_job_status: { thread_id: nil })
+    assert_empty result
+    assert @requests.all? { |request| request.dig(:options, :debug_dump) }
+    jobs = TelegramJobStatus.sole.jobs.order(:id).to_a
+    assert_equal (0...6).to_a, jobs.map { |job| job.params_hash['harness_output'] }
+    assert_equal (1..6).map { |i| "Страница #{i}" }, jobs.map { |job| job.params_hash['prompt'] }
+    assert_equal 6, jobs.map(&:paid_retry_key).uniq.size
+    assert_equal 6, dispatched['generate_image']
+    results = @requests[2][:messages].last(6)
+    assert_equal calls.map { |c| c['id'] }, results.map { |r| r[:tool_call_id] }
+    assert_equal jobs.map(&:id), results.map { |r| JSON.parse(r[:content])['task_id'] }
+    answer(discover('generate_image'), reply(*comic_calls), reply(text: 'ok'), text: text)
+    assert_equal 6, BackgroundTask.count
+    answer(discover('generate_image'), reply(*comic_calls(3)), reply(text: 'ok'), text: text)
+    assert_equal 6, BackgroundTask.count
+    assert_equal 3, @engine.last_turn_metrics[:denied]['queue_rejected']
+  end
+
+  def test_malformed_or_unbound_series_cannot_partially_charge
+    text = 'Сделай серию комиксов'
+    origin(text)
+    image = ->(prompt) { proposal('generate_image', { prompt: prompt }) }
+    [comic_calls(9), comic_calls(1), comic_calls(2, quote: 'чужая просьба'), comic_calls(2) + [image.call('X')],
+      comic_calls(1) + comic_calls(1), [image.call('A'), image.call('B')],
+      [image.call('A'), proposal('generate_image', { prompt: 'B', routing: { source: 900 } })]].each do |calls|
+      result = answer(discover('generate_image'), reply(*calls), reply(text: 'Уже готово'), text: text)
+      assert_equal 'Запрос отклонён до запуска. Новых задач не создано.', result
+      assert_empty dispatched
+      assert_empty BackgroundTask.all
+    end
+  end
+
+  def test_invalid_series_feedback_allows_a_complete_retry
+    text = 'Сделай серию комиксов'
+    origin(text)
+    bad = proposal('generate_image', { series: text, prompt: 'Страница 1' })
+    answer(discover('generate_image'), reply(bad, *comic_calls(2)), reply(*comic_calls(3)), reply(text: 'ok'), text: text)
+    failure = JSON.parse(@requests[2][:messages][-3][:content])
+    assert_equal ['series'], failure['invalid_fields']
+    assert_includes failure['hint'], 'routing.series'
+    assert_equal 3, dispatched['generate_image']
+    assert_equal 3, BackgroundTask.count
+  end
+
+  def test_distinct_quoted_jobs_run_in_order_and_recheck_quota
+    origin
+    parts = %w[рыжего кота]
+    calls = parts.map do |part|
+      proposal('generate_image', { prompt: part, routing: { deliverables: parts, deliverable: part } })
+    end
+    RateLimiter.stub(:exceeded?, ->(*) { BackgroundTask.exists? }) do
+      RateLimiter.stub(:minutes_until_free, 2) do
+        answer(discover('generate_image'), reply(*calls), reply(text: 'ok'))
+      end
+    end
+    first, second = BackgroundTask.order(:id)
+    assert_nil first.run_at
+    assert second.run_at
+    assert_equal 2, BackgroundTask.count
+  end
+
+  def test_partial_series_reports_rejection_and_cannot_replay_into_a_different_slot
+    text = 'Сделай серию комиксов'
+    origin(text)
+    options = { text: text, telegram_job_status: { thread_id: nil } }
+    calls = comic_calls(2)
+    calls[1] = proposal('generate_image', { prompt: 'Страница 2', reference_ids: ['ref-99'],
+      routing: { series: 'серию комиксов' } })
+    output = answer(discover('generate_image'), reply(*calls), reply(text: 'Готово'), **options)
+    assert_equal 'Задание №2 отклонено до запуска.', output
+    assert_equal 'Страница 1', BackgroundTask.sole.params_hash['prompt']
+    answer(discover('generate_image'), reply(*comic_calls(2).reverse), reply(text: 'ok'), **options)
+    assert_equal 1, BackgroundTask.count
+    output = answer(discover('generate_image'), reply(*calls), reply(*comic_calls(2)), reply(text: 'ok'), **options)
+    assert_empty output
+    assert_equal ['Страница 1', 'Страница 2'], BackgroundTask.order(:id).map { |j| j.params_hash['prompt'] }
+  end
+
+  def test_reads_cannot_supply_a_dependency_in_the_same_batch_and_web_history_is_not_dumped
+    origin
+    answer(discover('google_search', 'generate_image'),
+      reply(proposal('google_search', { query: 'cat', media_type: 'text' }), proposal('generate_image', { prompt: 'cat' })),
+      reply(text: 'Готово'))
+    assert_empty dispatched
+    assert_equal 2, @engine.last_turn_metrics[:denied]['finish_reads_before_actions']
+    refute @requests.last.dig(:options, :debug_dump)
     assert_empty BackgroundTask.all
   end
 
@@ -245,7 +343,7 @@ class HarnessTest < BotTest
       mixed_routing.merge(text_reply: { status: 'delivered' })].each do |routing|
       result = answer(discover('generate_image'), reply(proposal('generate_image', { prompt: 'cat', routing: routing })),
         reply(text: 'Готово и доставлено'), text: text)
-      assert_equal 'Не удалось подтвердить состояние задачи.', result
+      assert_equal 'Запрос отклонён до запуска. Новых задач не создано.', result
       assert_empty dispatched
     end
     assert_empty BackgroundTask.all
