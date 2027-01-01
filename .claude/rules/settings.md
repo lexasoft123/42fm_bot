@@ -7,6 +7,8 @@ paths:
 
 # Settings / rate limits gotchas
 
+- `web_search.cloudflare` controls optional Browser Run rendering independently from Brave Search. Leave it disabled with no hosts in common settings. Account credentials and the explicit public host list belong in the gitignored settings file. Each allowed host can disclose URL paths to the provider.
+
 - Engine choice is stored on `chats.agent_engine` and managed in the private admin menu. Migration 039 selects `v2` once for all chats and defaults new rows to `v2`. Preserve admin overrides and authorization during sync.
 
 Reference: `docs/architecture.md` § Settings / § Configuration.

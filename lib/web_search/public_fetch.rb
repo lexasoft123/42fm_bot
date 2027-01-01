@@ -16,7 +16,7 @@ module WebSearch
     MAX_IMAGE_BYTES = 8 * 1_048_576
     MAX_PAGE_TEXT_CHARS = 24_000
     TOOL_EXCERPT_CHARS = 15_000
-    PAGE_TYPES = %w[text/html application/xhtml+xml text/plain].freeze
+    PAGE_TYPES = %w[text/markdown text/html application/xhtml+xml text/plain].freeze
     IMAGE_EXTENSIONS = {
       'image/jpeg' => '.jpg',
       'image/png' => '.png',
@@ -82,6 +82,10 @@ module WebSearch
       end
     end
 
+    def initialize(cloudflare: nil)
+      @cloudflare = cloudflare
+    end
+
     def page(url, deadline:)
       result = read_page(url, deadline: deadline, limit: MAX_PAGE_TEXT_CHARS)
       result.text if result.status == :ok || result.reason == :size_limit
@@ -89,7 +93,9 @@ module WebSearch
 
     def read_page(url, deadline:, limit: TOOL_EXCERPT_CHARS)
       reader = :direct
+      hops = 0
       data = fetch(url, deadline: deadline, limit: MAX_PAGE_BYTES, mime_types: PAGE_TYPES) do |uri|
+        hops += 1
         next unless (id = Page.post_id(uri))
 
         # Send only the public status ID. Never forward the original query or chat data.
@@ -100,7 +106,12 @@ module WebSearch
         end
         return Page.post(body, id)
       end
-      Page.document(*data, limit)
+      page = Page.document(*data, limit)
+      if hops == 1 && %i[no_readable_text preview_only app_shell].include?(page.reason) &&
+         %w[text/html application/xhtml+xml].include?(data[1])
+        page = render_page(url, deadline, limit) || page
+      end
+      page
     rescue FetchError => e
       Page.new(:unavailable, reader, nil, e.message)
     rescue ArgumentError, EncodingError, Nokogiri::XML::SyntaxError
@@ -121,6 +132,44 @@ module WebSearch
     end
 
     private
+
+    # Only the interactive tool opts into third-party rendering. The direct
+    # request must already have validated and reached this exact public URL.
+    def render_page(url, deadline, limit)
+      config = @cloudflare
+      return unless config.is_a?(Hash) && config['enabled'] == true
+      uri = self.class.parse_url(url)
+      hosts = config['allowed_hosts']
+      return unless uri.is_a?(URI::HTTPS) && !uri.query && !uri.fragment
+      return unless hosts.is_a?(Array) && hosts.include?(uri.hostname.downcase)
+      account = config['account_id']
+      token = config['api_token']
+      return unless account.is_a?(String) && account.size == 32 && account.count('0-9a-fA-F') == 32
+      return unless token.is_a?(String) && !token.strip.empty?
+
+      remaining = deadline - monotonic
+      return unless remaining.positive?
+      Timeout.timeout(remaining) do
+        endpoint = URI("https://api.cloudflare.com/client/v4/accounts/#{account}/browser-run/markdown")
+        address = resolve_ip(endpoint.hostname)
+        return unless address
+        post = Net::HTTP::Post.new(endpoint.request_uri)
+        post['Authorization'] = "Bearer #{token}"
+        post['Content-Type'] = 'application/json'
+        post.body = JSON.generate(url: url, gotoOptions: { waitUntil: 'networkidle2', timeout: (remaining * 1000).ceil })
+        response = request(endpoint, address, deadline, MAX_PAGE_BYTES, ['application/json'], post)
+        return unless response.is_a?(Array)
+        payload = JSON.parse(response.first)
+        return unless payload.is_a?(Hash) && payload['success'] == true && payload['result'].is_a?(String)
+        meta = payload.fetch('meta', {})
+        return unless meta.is_a?(Hash) && meta.fetch('status', 200) == 200 && !meta.key?('redirectChain')
+        return unless self.class.parse_url(meta.fetch('finalUrl', url))&.normalize == uri.normalize
+        text = Page.without_frontmatter(payload['result'])
+        Page.bounded(:cloudflare, text, limit) unless text.empty?
+      end
+    rescue FetchError, JSON::ParserError, ArgumentError, *self.class.network_errors
+      nil
+    end
 
     def image_signature?(body, mime)
       case mime
@@ -166,7 +215,7 @@ module WebSearch
       (addresses.find(&:ipv4?) || addresses.first).to_s
     end
 
-    def request(uri, address, deadline, limit, mime_types)
+    def request(uri, address, deadline, limit, mime_types, request = nil)
       remaining = deadline - monotonic
       raise Timeout::Error unless remaining.positive?
 
@@ -174,11 +223,13 @@ module WebSearch
       http = Net::HTTP.new(uri.hostname, uri.port, nil)
       http.ipaddr = address
       http.use_ssl = uri.scheme == 'https'
-      http.open_timeout = http.read_timeout = http.write_timeout = [remaining, 3].min
+      http.open_timeout = http.write_timeout = [remaining, 3].min
+      http.read_timeout = request ? remaining : http.open_timeout
       http.max_retries = 0
-      request = Net::HTTP::Get.new(uri.request_uri, {
-        'Accept' => mime_types.join(', '), 'Accept-Encoding' => 'identity', 'User-Agent' => '42FM-WebSearch/1.0'
-      })
+      request ||= Net::HTTP::Get.new(uri.request_uri)
+      request['Accept'] = mime_types.join(', ')
+      request['Accept-Encoding'] = 'identity'
+      request['User-Agent'] = '42FM-WebSearch/1.0'
       http.request(request) do |response|
         return response['location'] if response.is_a?(Net::HTTPRedirection)
         raise FetchError, "http_#{response.code}" unless response.is_a?(Net::HTTPOK)

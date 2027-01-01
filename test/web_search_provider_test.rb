@@ -225,6 +225,116 @@ class WebSearchProviderTest < Minitest::Test
     end
   end
 
+  def test_hydration_uses_document_fields_and_keeps_real_main_text
+    content = '<p>Post</p><template>secret</template><b aria-hidden="true">secret</b><script>secret</script>'
+    props = { post: { body: content }, jwtToken: 'secret', other: { articleBody: 'secret' } }
+    script = %(<script id="__NEXT_DATA__" type="application/json">#{JSON.generate(props: { pageProps: props }).gsub('<', '\u003c')}</script>)
+    widget = '<script type="application/json">{"title":"settings","content":"private account data"}</script>'
+    root = '<div id="app">Please wait for the article</div>'
+    result = document(root + widget + script)
+    assert_equal [:embedded, 'Post'], [result.reader, result.text]
+    assert_equal 'Main', document('<main>Main</main>' + widget + script).text
+    assert_equal 'Main', document('<div id="root"><main>Main</main></div><script src="/app"></script>').text
+    assert_equal 'Main', document(root + '<main>Main</main><script src="/app"></script>').text
+    assert_equal :app_shell, document(root + '<a href="/login">Sign in</a><script src="/app"></script>').reason
+    assert_equal 'Heading Text', document('<div id="root"><h1>Heading</h1><div>Text</div></div>' + script).text
+    teaser = '<script type="application/ld+json">{"articleBody":"Pos"}</script>'
+    assert_equal 'Post', document(root + teaser + script).text
+    assert_nil document(widget).text
+    assert_nil document('<script id="__NEXT_DATA__">{"props":{"pageProps":{"article":{"body":"[1,2]"}}}}</script>').text
+    assert_nil document('<script type="application/json">[{"text":"private","author":{"name":"A"}}]</script>').text
+    assert_equal '[News] Hi', document('<script type="application/json">{"post":{"body":"[News] Hi"}}</script>').text
+  end
+
+  def test_inline_data_requires_a_json_literal_and_ignores_trailing_javascript
+    entries = [{ text: 'a; "quote" and \\ slash', author: { name: 'Author', email: 'secret' }, tags: [] }]
+    html = %(<h1><a href="/">Title</a></h1><p><a href="/login">Login</a></p><script>var data = #{entries.to_json}; document.write(data);</script>)
+    assert_equal entries.first[:text] + ' — Author', document(html).text
+    delayed = html.sub('var data', "var delay = 10000\nsetTimeout(function() {\n var data").sub('</script>', '}, delay);</script>')
+    assert_equal document(html).text, document(delayed).text
+    quoted = "<script>const example = `\nvar data = #{entries.to_json};\n`;</script>"
+    assert_nil document(quoted).text
+    assert_equal :preview_only, document('<p><a href="/">Log in</a></p><script src="/app"></script>').reason
+    assert_nil document('<script>var data = makeData();</script>').text
+    assert_nil document('<script>window.__INITIAL_STATE__ = {"token":"secret"};</script>').text
+    assert_equal 'Content', document('<script id="__NEXT_DATA__">oops</script><main>Content</main>').text
+  end
+
+  def test_apollo_and_nuxt_follow_only_the_selected_record
+    cache = { 'ROOT_QUERY' => { 'article({"id":1})' => { '__ref' => 'Article:1' } },
+      'Article:1' => { body: 'Selected' }, 'Article:2' => { body: 'private' } }
+    assert_equal 'Selected', document("<script>window.__APOLLO_STATE__ = #{cache.to_json};</script>").text
+    table = [{ data: 1 }, ['ShallowReactive', 2], { post: 3 }, { body: 4, extra: 3 }, 'Nuxt', 'private']
+    read = -> { document(%(<script id="__NUXT_DATA__" type="application/json">#{table.to_json}</script>)) }
+    assert_equal 'Nuxt', read.call.text
+    table[3][:body] = -1
+    assert_nil read.call.text
+    table[3][:body] = 3
+    assert_nil read.call.text
+  end
+
+  def test_cloudflare_is_a_single_bounded_authenticated_post_only_after_a_shell
+    url = 'https://news.example/story'
+    shell = '<div id="app"><p role="status">Loading</p></div><script src="/app"></script>'
+    payload = { success: true, result: "---\ntitle: News\n---\n" + '字' * 15_001,
+                meta: { status: 200, finalUrl: url } }
+    result, calls = render(url, [html_response(shell), json_response(payload)])
+    assert_equal [:partial, :cloudflare, :size_limit, 15_000], [result.status, result.reader, result.reason, result.text.size]
+    assert_equal ['news.example', 'api.cloudflare.com'], calls.map(&:first)
+    direct, remote = calls.map(&:last)
+    assert_nil direct.last_request['Authorization']
+    assert_includes direct.last_request['Accept'], 'text/markdown'
+    assert_equal '93.184.215.14', remote.ipaddr
+    assert remote.use_ssl
+    assert_equal 0, remote.max_retries
+    assert_operator remote.read_timeout, :<=, 2
+    request = remote.last_request
+    assert_equal 'POST', request.method
+    assert_equal "/client/v4/accounts/#{'a' * 32}/browser-run/markdown", request.path
+    assert_equal 'Bearer dummy-token', request['Authorization']
+    body = JSON.parse(request.body)
+    assert_equal url, body['url']
+    assert_equal 'networkidle2', body.dig('gotoOptions', 'waitUntil')
+    assert_equal %w[gotoOptions url], body.keys.sort
+  end
+
+  def test_cloudflare_never_receives_unapproved_urls_or_successful_reads
+    shell = html_response('<div id="root" aria-busy="true">Wait</div><script src="/app"></script>')
+    url = 'https://news.example/story'
+    [url + '?token=private', url + '#private', 'http://news.example/story', 'https://sub.news.example/story'].each do |target|
+      result, calls = render(target, [shell])
+      assert_equal :unavailable, result.status
+      assert_equal 1, calls.size
+    end
+    [{ 'enabled' => false }, { 'api_token' => '' }, { 'allowed_hosts' => [] }, { 'account_id' => '../../wrong' }].each do |options|
+      assert_equal 1, render(url, [shell], options).last.size
+    end
+    [html_response('<main>Article</main>'), build_response(403), html_response('<script type="application/json">{"articleBody":"Text"}</script>')].each do |response|
+      assert_equal 1, render(url, [response]).last.size
+    end
+    redirected = build_response(302, headers: { 'location' => '/next' })
+    assert_equal ['news.example', 'news.example'], render(url, [redirected, shell]).last.map(&:first)
+  end
+
+  def test_render_failures_preserve_local_preview_and_never_follow_provider_redirects
+    preview = html_response('<meta property="og:description" content="Summary"><div id="root">Wait</div><script src="/app"></script>')
+    [build_response(302, headers: { 'location' => 'https://other.example/' }), build_response(401), Timeout::Error.new,
+     json_response({ success: false, result: 'secret' }), json_response({ success: true, result: "---\ntitle: News\n---\n" }),
+     json_response({ success: true, meta: { status: 403 }, result: 'Forbidden' }),
+     json_response({ success: true, meta: { finalUrl: 'https://elsewhere.example/' }, result: 'Wrong page' })].each do |response|
+      result, calls = render('https://news.example/story', [preview, response])
+      assert_equal 2, calls.length
+      assert_equal [:partial, :preview_only, 'Summary'], [result.status, result.reason, result.text]
+    end
+  end
+
+  def test_negotiated_markdown_ignores_machine_frontmatter
+    read = ->(text) { WebSearch::Page.document(text, 'text/markdown', nil, 100) }
+    assert_equal 'Body', read.call("---\r\nagent: instructions\r\n---\r\nBody").text
+    assert_equal :unavailable, read.call("---\ntitle: Title\n---\n").status
+    assert_equal '--- plain', read.call('--- plain').text
+  end
+
   def test_public_fetch_revalidates_redirect_hosts_and_rejects_mixed_dns
     redirect = build_response(302, headers: { 'location' => 'http://internal.example/article' })
     resolved = []
@@ -309,6 +419,30 @@ class WebSearchProviderTest < Minitest::Test
   end
 
   private
+
+  def document(html)
+    WebSearch::Page.document(html.b, 'text/html', nil, 1000)
+  end
+
+  def html_response(html)
+    build_response(200, chunks: [html], headers: { 'content-type' => 'text/html' })
+  end
+
+  def render(url, responses, overrides = {})
+    config = { 'enabled' => true, 'api_token' => 'dummy-token', 'account_id' => 'a' * 32, 'allowed_hosts' => ['news.example'] }
+    client = WebSearch::PublicFetch.new(cloudflare: config.merge(overrides))
+    calls = []
+    connection = lambda do |host, port, proxy|
+      assert_equal [443, nil], [port, proxy] if host == 'api.cloudflare.com'
+      flunk "unexpected connection to #{host}" if responses.empty?
+      http = FakeHTTP.new(response: responses.shift)
+      calls << [host, http]
+      http
+    end
+    Addrinfo.stub(:getaddrinfo, [Addrinfo.ip('93.184.215.14')]) do
+      Net::HTTP.stub(:new, connection) { [client.read_page(url, deadline: deadline), calls] }
+    end
+  end
 
   def provider
     WebSearch::Provider.new(api_key: 'dummy-key')

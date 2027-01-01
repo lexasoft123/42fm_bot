@@ -13,6 +13,9 @@ For new interactive requests the runner executes `google_search` and `fetch_page
 
 # Google search gotchas
 
+- For JS applications use only documented content fields or explicit JSON literals. Never evaluate scripts or serialize an entire state tree. Preserve real article content, discard progress indicators and exclude frontmatter-only responses from evidence. Test the returned tool data as well as the final answer.
+- Only interactive `fetch_page` passes the optional Cloudflare config. Keep it disabled unless explicitly enabled for exact public HTTPS hosts. Never relay queries, fragments, redirects, HTTP errors or failed safety checks. Keep the token on the fixed Cloudflare API request, with no redirects or retries. Preserve the original deadline and local preview on errors.
+
 - Resolve authorized URL aliases back to the original source before dispatch and evidence tracking. X status lookups send only the numeric ID to FxTwitter. Preserve the public address checks and deadline. Never send tracking parameters to the provider.
 - Bound page text before JSON encoding. Keep serial and parallel transports from slicing the JSON. A denied request says nothing about reachability. Metadata previews and provider-truncated text cannot support paid actions. The dedicated GPT trace can contain full interactive web queries and results.
 

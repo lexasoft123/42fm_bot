@@ -11,6 +11,10 @@ telegram:
 # Enable this in gitignored settings.yml with web_search.api_key.
 web_search:
   enabled: false
+  # Optional external rendering for reviewed public HTTPS hosts only.
+  cloudflare:
+    enabled: false
+    allowed_hosts: []
 
 chat_gpt:
   parallel_reads: true

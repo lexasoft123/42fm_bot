@@ -5,6 +5,14 @@
 telegram:
   token: BOT_TOKEN
 
+# Optional. Cloudflare receives the full path of eligible public pages.
+# web_search:
+#   cloudflare:
+#     enabled: true
+#     allowed_hosts: [www.example.org]
+#     account_id: 'YOUR_CLOUDFLARE_ACCOUNT_ID'
+#     api_token: 'YOUR_BROWSER_RUN_API_TOKEN'
+
 auth:
   chat_ids:
     - -100123456789

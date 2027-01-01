@@ -18,6 +18,10 @@ module WebSearch
     settings['api_key'].to_s.strip
   end
 
+  def self.cloudflare
+    settings['cloudflare']
+  end
+
   def self.answer_timeout_seconds
     seconds = Float(settings['answer_timeout_seconds'], exception: false)
     return DEFAULT_ANSWER_TIMEOUT_SECONDS unless seconds&.finite?
