@@ -118,7 +118,7 @@ class GptMaster
         LOGGER.warn "#{tag}#call_raw: overloaded, retry #{retries}/#{MAX_RETRIES} in #{delay}s"
         sleep delay
       else
-        detail = @debug_dump ? error_message(response) : 'provider error'
+        detail = log_error_details? ? error_message(response) : 'provider error'
         LOGGER.error "#{tag}#call_raw: #{response.code} #{detail}"
         raise BalanceError, 'LLM provider balance unavailable' if response.code == 402
         raise RefusalError, 'Provider declined request' if refusal_reason(response)
@@ -238,7 +238,7 @@ class GptMaster
           LOGGER.warn "#{tag}#call: HTTP #{response.code} refused (#{refusal})"
           return CallOutcome.new(status: :refused, model: @model, stop_reason: refusal)
         end
-        detail = @debug_dump ? (error['message'] || response.body) : 'provider error'
+        detail = log_error_details? ? (error['message'] || response.body) : 'provider error'
         LOGGER.error "#{tag}#call: #{response.code} #{detail}"
         report_provider_error('call', response.code, detail)
         return structured ? CallOutcome.new(status: :provider_error, model: @model) : 'жпт не жпт'
@@ -513,12 +513,16 @@ class GptMaster
       problem = "no #{anthropic? ? 'content' : 'choices[0].message'}"
     end
     raw = @debug_dump ? response.body.to_s : ''
-    suffix = raw.empty? ? '' : ": #{raw[0, 300]}"
+    suffix = log_error_details? && !raw.empty? ? ": #{raw[0, 300]}" : ''
     LOGGER.error "#{tag}##{method}: 200 with #{problem} took=#{took_ms}ms#{suffix}"
     report_provider_error(method, 200, "#{problem}#{suffix}")
     dump_gpt(method: method, body: body, response: { 'unusable_200' => problem,
                                                      'body' => raw[0, 2000] }, stop: nil, took_ms: took_ms)
     nil
+  end
+
+  def log_error_details?
+    @purpose != 'agent' && @debug_dump && Settings.chat_gpt.fetch('debug_log', true)
   end
 
   def report_provider_error(method, status, detail)
@@ -577,10 +581,6 @@ class GptMaster
     return unless @debug_dump
     return unless defined?(GPT_LOGGER) && GPT_LOGGER
     return if Settings.chat_gpt.key?('debug_log') && !Settings.chat_gpt['debug_log']
-    if @purpose == 'agent' && response.is_a?(Hash)
-      calls = Array(response['content']) + Array(response.dig('choices', 0, 'message', 'tool_calls'))
-      return if calls.any? { |call| call.is_a?(Hash) && %w[google_search fetch_page].include?(call['name'] || call.dig('function', 'name')) }
-    end
     usage = extract_usage(response) || {}
     GPT_LOGGER.info JSON.dump(
       ts:      Time.now.utc.iso8601,
@@ -595,7 +595,7 @@ class GptMaster
       request: {
         system:   body[:system],
         messages: redact_image_blocks(body[:messages]),
-        tools:    body[:tools]&.map { |t| t.is_a?(Hash) ? (t[:name] || t['name']) : t }
+        tools:    body[:tools]&.map { |t| t.is_a?(Hash) ? (t[:name] || t['name'] || t.dig(:function, :name) || t.dig('function', 'name')) : t }
       },
       response: response
     )

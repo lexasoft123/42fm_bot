@@ -104,7 +104,6 @@ module AgentV2
       end
       @metrics[:context_chars] = { system: system.size, user: messages.to_json.size }
       @discovery = @execution.discovery(@conversation, @api_type)
-      dump = true
       while @metrics[:llm_calls] < MAX_REQUESTS
         checkpoint
         return Memory::STALE unless @execution.current?
@@ -117,15 +116,13 @@ module AgentV2
         @metrics[:schema_chars] = [@metrics[:schema_chars], definitions.to_json.size].max
         @metrics[:llm_calls] += 1
         gpt = GptMaster.new(messages, setting: @setting, system_prompt: system, chat_id: @chat_id,
-          user_uid: @user&.uid, purpose: 'agent', debug_dump: dump, report_errors: false)
+          user_uid: @user&.uid, purpose: 'agent', debug_dump: true, report_errors: false)
         request = -> { gpt.call_raw(tools: definitions, progress: @progress) }
         raw = @progress.respond_to?(:during_provider_request) ? @progress.during_provider_request(&request) : request.call
         checkpoint
         return unless raw
         reply = @conversation.decode(raw)
         return reply.text if reply.calls.empty?
-        # A subsequent request would log the excluded web call and its results.
-        dump = false if reply.calls.any? { |c| %w[google_search fetch_page].include?(c[:name]) }
         raise Conversation::Invalid if reply.calls.size > @remaining
         @remaining -= reply.calls.size
         if reply.calls.one? && reply.calls.first[:name] == 'dismiss_event' &&

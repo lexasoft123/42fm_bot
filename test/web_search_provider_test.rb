@@ -164,6 +164,67 @@ class WebSearchProviderTest < Minitest::Test
     assert_equal '/article', http.last_request.path
   end
 
+  def test_full_x_status_uses_only_public_id_and_pins_provider
+    content = '字' * 24_999 + '尾'
+    post = { 'id' => '123', 'type' => 'status', 'text' => content }
+    http = FakeHTTP.new(response: json_response({ 'code' => 200, 'status' => post }))
+    source = 'https://x.com/user/status/123?s=46&t=private'
+    assert_equal source, WebSearch::PublicFetch.authorized_page('https://twitter.com/i/web/status/123', [source])
+    %w[https://x.com/u/status/124 https://x.com/u/status/123/analytics https://mirror.org/u/status/123].each do |url|
+      assert_nil WebSearch::PublicFetch.authorized_page(url, [source])
+    end
+    Addrinfo.stub(:getaddrinfo, [Addrinfo.ip('93.184.215.14')]) do
+      Net::HTTP.stub(:new, ->(host, port, proxy) {
+        assert_equal ['api.fxtwitter.com', 443, nil], [host, port, proxy]
+        http
+      }) do
+        result = fetch.read_page(source, deadline: deadline)
+        assert_equal [:ok, :fxtwitter, content], [result.status, result.reader, result.text]
+        assert_equal '/2/status/123', http.last_request.path
+        assert_equal '93.184.215.14', http.ipaddr
+        http.response = build_response(302, headers: { 'location' => 'https://example.org/other' })
+        assert_equal 'invalid_redirect', fetch.read_page(source, deadline: deadline).reason
+      end
+    end
+  end
+
+  def test_x_article_requires_the_right_post_and_actual_block_text
+    post = { id: '123', type: 'status', text: 'preview', article: { title: 'Title',
+      content: { blocks: [{ text: 'First' }, { text: 'Last' }] } } }
+    read = ->(data) { WebSearch::Page.post(JSON.generate(code: 200, status: data), '123') }
+    assert_equal "Title\nFirst\nLast", read.call(post).text
+    assert_equal :unverified_post, read.call(post.merge(id: '234')).reason
+    assert_equal :missing_article, read.call(post.merge(article: {})).reason
+    assert_equal :provider_truncated, read.call(post.merge(truncated: true)).reason
+    assert_equal :size_limit, read.call(post.merge(article: nil, text: '字' * 32_001)).reason
+  end
+
+  def test_page_handles_nested_posts_multiple_articles_and_preview_metadata
+    parse = ->(html) { WebSearch::Page.document(html.b, 'text/html', nil, 100) }
+    post = { '@type' => 'DiscussionForumPosting', text: '<p>Привет</p><p>世界</p>' }
+    graph = { '@graph' => [{ mainEntity: post }] }
+    script = %(<script type="application/ld+json">#{graph.to_json}</script>)
+    assert_equal 'Привет 世界', parse.call(script).text
+    assert_equal 'first Привет 世界', parse.call('<main><article>first</article><article>Привет 世界</article></main>').text
+    assert_equal 'Body Related', parse.call('<main><p>Body</p><article>Related</article></main>').text
+    assert_equal 'The full visible post', parse.call(script + '<div>The full visible post</div>').text
+    preview = parse.call('<meta property="og:description" content="Preview">')
+    assert_equal [:partial, :preview_only, 'Preview'], [preview.status, preview.reason, preview.text]
+  end
+
+  def test_transfer_errors_are_not_successful_pages
+    responses = [build_response(403), build_response(200, chunks: ['short'],
+      headers: { 'content-type' => 'text/plain', 'content-length' => '60' }), EOFError.new]
+    Addrinfo.stub(:getaddrinfo, [Addrinfo.ip('93.184.215.14')]) do
+      Net::HTTP.stub(:new, ->(*_) { FakeHTTP.new(response: responses.shift) }) do
+        %w[http_403 incomplete_body network_error].each do |reason|
+          result = fetch.read_page('https://example.org/article', deadline: deadline)
+          assert_equal [:unavailable, reason, nil], [result.status, result.reason, result.text]
+        end
+      end
+    end
+  end
+
   def test_public_fetch_revalidates_redirect_hosts_and_rejects_mixed_dns
     redirect = build_response(302, headers: { 'location' => 'http://internal.example/article' })
     resolved = []

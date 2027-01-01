@@ -460,6 +460,21 @@ class GptMasterAnthropicUsageTest < BotTest
 end
 
 class GptMasterErrorReportingTest < BotTest
+  def test_agent_provider_echo_stays_out_of_application_log
+    logs = []
+    client = GptMaster.new([], setting: 'openai', purpose: 'agent', report_errors: false)
+    LOGGER.stub(:error, ->(message) { logs << message }) do
+      HTTPartyStub.with_responses([
+        FakeResponse.new(503, { 'error' => { 'message' => 'private echo' } }),
+        FakeResponse.new(200, { 'choices' => [], 'echo' => 'private echo' })
+      ]) do
+        2.times { assert_nil client.call_raw(tools: []) }
+      end
+    end
+    assert_equal 2, logs.size
+    refute_includes logs.join, 'private echo'
+  end
+
   def test_search_call_keeps_queries_and_provider_echoes_out_of_debug_logs
     before = GPT_LOGGER.messages.size
     logs = []
@@ -660,14 +675,22 @@ class GptMasterBodyBuildingTest < BotTest
     end
   end
 
-  def test_agent_web_tool_proposals_are_excluded_from_payload_dumps
+  def test_agent_web_proposals_and_tool_results_follow_debug_log_switch
     gpt = GptMaster.new([], setting: 'openai', purpose: 'agent')
     GPT_LOGGER.messages.clear
-    [{ 'content' => [{ 'name' => 'fetch_page', 'input' => { 'url' => 'https://example.org/private' } }] },
-     { 'choices' => [{ 'message' => { 'tool_calls' => [{ 'function' => { 'name' => 'google_search' } }] } }] }].each do |response|
-      gpt.send(:dump_gpt, method: 'call_raw', body: {messages: []}, response: response, stop: 'tool_calls', took_ms: 10)
+    responses = [{ 'content' => [{ 'name' => 'fetch_page', 'input' => { 'url' => 'https://example.org/article' } }] },
+      { 'choices' => [{ 'message' => { 'tool_calls' => [{ 'function' => { 'name' => 'google_search', 'arguments' => '{"query":"news"}' } }] } }] }]
+    body = { messages: [{ role: 'tool', content: '{"page_text":"full text"}' }] }
+    previous = Settings.chat_gpt['debug_log']
+    [true, false].each do |enabled|
+      Settings.chat_gpt['debug_log'] = enabled
+      responses.each { |response| gpt.send(:dump_gpt, method: 'call_raw', body: body, response: response, stop: 'tool_calls', took_ms: 10) }
     end
-    assert_empty GPT_LOGGER.messages
+    logs = GPT_LOGGER.messages.map { |line| JSON.parse(line) }
+    assert_equal responses, logs.map { |row| row['response'] }
+    assert_equal body[:messages].first[:content], logs.last.dig('request', 'messages', 0, 'content')
+  ensure
+    previous.nil? ? Settings.chat_gpt.delete('debug_log') : Settings.chat_gpt['debug_log'] = previous
   end
 
   def test_structured_dump_keeps_per_call_latency

@@ -107,7 +107,7 @@ module AgentV2
         if result.evidence && !result.failed
           job.name == 'fetch_page' ? @sources.record(:web, *result.evidence) : record_links(*result.evidence)
         end
-        result.text.first(Execution::MAX_RESULT)
+        job.name == 'fetch_page' ? result.text : result.text.first(Execution::MAX_RESULT)
       end
     end
   end

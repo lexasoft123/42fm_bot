@@ -5,15 +5,12 @@ require_relative '../../web_search/public_fetch'
 Agent::ToolRegistry.register(
   name: 'fetch_page', effect: :external_read,
   parallel_key: ->(args) { args['url'] if args['url'].is_a?(String) && !args['url'].strip.empty? },
-  description: 'Читает страницу по точному URL из запроса, реплики-ссылки или поиска. Открывай, если ответ требует содержимого страницы. Для обработки самого адреса как текста или при запрете открывать ссылку чтение не требуется.',
+  description: 'Читает страницу или публикацию, включая длинные посты X. Открывай исходную ссылку пользователя или результат поиска без подстановки зеркал. Не открывай при запрете пользователя. partial означает фрагмент, unavailable — текст не получен, denied — запрос не отправлен. Не приписывай отказ сайту и не делай выводов об индексации по пустому поиску.',
   parameters: { 'url' => { type: 'string', description: 'Точный URL страницы' } },
   handler: ->(args, ctx) {
     url = args['url']
-    page = WebSearch::PublicFetch.new.page(url, deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 6)
-    next WebSearch::PAGE_UNAVAILABLE if page.to_s.empty?
-
-    excerpt = page.slice(0, WebSearch::PublicFetch::TOOL_EXCERPT_CHARS)
-    ctx[:record_page]&.call(url, excerpt)
-    JSON.generate(url: url, page_text: excerpt)
+    page = WebSearch::PublicFetch.new.read_page(url, deadline: WebSearch.now + 6)
+    ctx[:record_page]&.call(url, page.text) if page.status == :ok || page.reason == :size_limit
+    JSON.generate({ url: url, status: page.status, reader: page.reader, reason: page.reason, page_text: page.text }.compact)
   }
 )

@@ -53,7 +53,6 @@ module Agent
       if @progress.respond_to?(:correction_pending?) && @progress.correction_pending?
         return 'Действие не выполнено: автор прислал уточнение к запросу.'
       end
-      @web_tool_seen = true if %w[fetch_page google_search].include?(name)
       @turn_tool_calls += 1 if @turn_metrics_active
       unless @tools_enabled
         alog :warn, "blocked tool #{name} while tools are disabled"
@@ -108,7 +107,9 @@ module Agent
       name, input = call.name, call.input
       if name == 'fetch_page'
         urls = referenced_urls + @search_result_urls
-        return 'Укажи ссылку из запроса, сообщения, на которое ответили, или результатов поиска.' unless input.is_a?(Hash) && urls.include?(input['url'])
+        source = WebSearch::PublicFetch.authorized_page(input['url'], urls) if input.is_a?(Hash)
+        return 'Укажи ссылку из запроса, сообщения, на которое ответили, или результатов поиска. Запрос не отправлен.' unless source
+        input = input.merge('url' => source)
         if @statistic_source_attempts&.include?(input['url']) && (page = @opened_search_pages[input['url']])
           return JSON.generate(url: input['url'], page_text: page)
         end
@@ -497,7 +498,7 @@ module Agent
         @parallel_evidence[key] = ParallelReads::Outcome.new(result, nil, ParallelReads.failed?(name, result))
       end
       if name == 'fetch_page' && input['url'] == preferred_page_url
-        @failed_direct_page = result == WebSearch::PAGE_UNAVAILABLE || Agent::ErrorReporter.tool_error_result?(result)
+        @failed_direct_page = ParallelReads.failed?(name, result)
       end
       record_weather_evidence(input, result) if name.to_s == 'weather'
       local_intent = case name.to_s
@@ -565,7 +566,7 @@ module Agent
           'Окно истории слишком велико. Сообщения не прочитаны. Повтори load_messages с меньшим count.'
         end
       elsif name == 'fetch_page'
-        materialized.first(16_000)
+        materialized
       elsif route.single_public_statistic
         statistic_search_output(materialized, @statistic_discovery_rows)
       else

@@ -123,17 +123,17 @@ when 'agent'
       release_first = Queue.new
       finished = Queue.new
       fetcher = Object.new
-      fetcher.define_singleton_method(:page) do |url, deadline:|
+      fetcher.define_singleton_method(:read_page) do |url, deadline:|
         if url == first
           started << true
           raise 'second read never entered' unless release_first.pop(timeout: 2)
           finished << url
-          'East venue: 30 seats.'
+          WebSearch::Page.new(:ok, :html, 'East venue: 30 seats.', nil)
         else
           raise 'first read never entered' unless started.pop(timeout: 2)
           finished << url
           release_first << true
-          'West venue: 50 seats.'
+          WebSearch::Page.new(:ok, :html, 'West venue: 50 seats.', nil)
         end
       end
       answer = 'East has 30 seats and West has 50.'

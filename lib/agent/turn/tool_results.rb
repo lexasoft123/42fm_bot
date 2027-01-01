@@ -59,6 +59,7 @@ module Agent
 
     def tool_progress_outcome(name, result, queueing:)
       return result ? :queued : :failed if queueing
+      return :failed if name == 'fetch_page' && Agent::ParallelReads.page_failed?(result)
       return :finished if name == 'task_status' || !result.is_a?(Agent::ToolResult)
       return :deferred if result.deferred?
       return :done if result.image? || result.action_status == 'sent'

@@ -252,14 +252,14 @@ class HarnessTest < BotTest
     assert_equal ['Страница 1', 'Страница 2'], BackgroundTask.order(:id).map { |j| j.params_hash['prompt'] }
   end
 
-  def test_reads_cannot_supply_a_dependency_in_the_same_batch_and_web_history_is_not_dumped
+  def test_reads_cannot_supply_a_dependency_in_the_same_batch_and_web_history_is_logged
     origin
     answer(discover('google_search', 'generate_image'),
       reply(proposal('google_search', { query: 'cat', media_type: 'text' }), proposal('generate_image', { prompt: 'cat' })),
       reply(text: 'Готово'))
     assert_empty dispatched
     assert_equal 2, @engine.last_turn_metrics[:denied]['finish_reads_before_actions']
-    refute @requests.last.dig(:options, :debug_dump)
+    assert @requests.last.dig(:options, :debug_dump)
     assert_empty BackgroundTask.all
   end
 
@@ -270,6 +270,29 @@ class HarnessTest < BotTest
       reply(proposal('google_search', { query: 'private', media_type: 'text' })), reply(text: 'ok'))
     assert_equal({ 'load_messages' => 1 }, dispatched)
     assert_equal 2, @engine.last_turn_metrics[:denied]['denied']
+    denied = JSON.parse(@requests[2][:messages].last[:content])
+    assert_equal false, denied['sent']
+    assert_equal 'denied', denied['status']
+    assert_includes denied['hint'], 'Запрос не отправлен'
+  end
+
+  def test_linked_long_posts_survive_serial_and_parallel_reads_without_cutting_json
+    text = 'я' * 24_999 + '!'
+    first = 'https://x.com/u/status/123'
+    second = 'https://example.org/article'
+    reader = Object.new
+    reader.define_singleton_method(:read_page) { |*, **| WebSearch::Page.new(:ok, :fxtwitter, text, nil) }
+    WebSearch::PublicFetch.stub(:new, reader) do
+      call = ->(url) { proposal('fetch_page', { url: url }) }
+      answer(discover('fetch_page'), reply(call.call(first)), reply(call.call(first), call.call(second)),
+        reply(text: 'ok'), text: "Сравни #{first}?s=46&t=token и #{second}")
+    end
+    assert_equal 3, dispatched['fetch_page']
+    assert_equal "#{first}?s=46&t=token", JSON.parse(@requests[2][:messages].last[:content])['url']
+    assert_equal "#{first}?s=46&t=token", JSON.parse(@requests[3][:messages][-2][:content])['url']
+    [@requests[2][:messages].last, *@requests[3][:messages].last(2)].each do |row|
+      assert_equal text, JSON.parse(row[:content])['page_text']
+    end
   end
 
   def test_scope_and_revocation

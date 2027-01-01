@@ -122,6 +122,13 @@ module AgentV2
       if calls.map { |c| read?(c[:name], c[:input]) }.uniq.size > 1
         return calls.map { deny('finish_reads_before_actions') }
       end
+      calls = calls.map do |call|
+        next call unless call[:name] == 'fetch_page'
+
+        input = call[:input]
+        source = WebSearch::PublicFetch.authorized_page(input['url'], @urls)
+        call.merge(input: input.merge('url' => source))
+      end
       return parallel(calls) if parallel?(calls)
 
       routes = calls.map { |call| prepare_route(call[:name], call[:input]) }
@@ -188,7 +195,7 @@ module AgentV2
       return false unless current? && eligible.include?(name)
       return false unless read?(name, input) || writable?
       if name == 'fetch_page'
-        return @urls.include?(input['url']) && WebSearch::PublicFetch.public_url?(input['url'])
+        return input['url'].present? && @urls.include?(input['url'])
       end
       if input['upload_url'].present?
         url = input['upload_url']
@@ -261,7 +268,10 @@ module AgentV2
       if slot && !@executed.key?(scope)
         @receipts[scope] ||= "Задание №#{slot + 1} отклонено до запуска."
       end
-      return deny('denied') unless allowed?(name, input)
+      unless allowed?(name, input)
+        return deny('denied', sent: false, reason: 'outside_allowed_sources_or_turn', hint: 'Запрос не отправлен. Используй ссылку из запроса или поиска. Доступность сайта неизвестна.') if name == 'fetch_page'
+        return deny('denied')
+      end
       if name == 'load_skill'
         @metrics[:dispatched][name] += 1
         return Skills.load(input).to_json
@@ -371,6 +381,7 @@ module AgentV2
       if progress.respond_to?(:tool_finished)
         outcome = result.is_a?(Agent::ToolResult) ? result.action_status&.to_sym : nil
         outcome = :done if outcome == :sent
+        outcome = :failed if tool.name == 'fetch_page' && Agent::ParallelReads.page_failed?(result)
         progress.tool_finished(tool.name, outcome: outcome || (result ? :finished : :failed))
       end
     end
@@ -397,7 +408,7 @@ module AgentV2
       if %w[knowledge_search load_messages].include?(name) && result.is_a?(String) && !Agent::ParallelReads.failed?(name, result)
         @sources.record(:read, "#{name} #{args.to_json}", result)
       end
-      result.to_s.first(MAX_RESULT)
+      name == 'fetch_page' ? result.to_s : result.to_s.first(MAX_RESULT)
     end
   end
 end

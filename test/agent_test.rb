@@ -1008,6 +1008,20 @@ class RunnerTest < BotTest
     assert_equal 2, FakeGptMaster.calls.size
   end
 
+  def test_direct_page_alias_counts_as_the_original_link
+    url = 'https://x.com/user/status/123?s=46'
+    opens = []
+    Agent::ToolRegistry.register(name: 'fetch_page', description: 'open page', effect: :external_read, handler: ->(args, ctx) {
+      opens << args['url']
+      ctx[:record_page].call(args['url'], 'Эфир в 17 часов.')
+      'Эфир в 17 часов.'
+    })
+    FakeGptMaster.enqueue(anthropic_tool_call('fetch_page', { 'url' => 'https://twitter.com/i/status/123' }),
+                          anthropic_text('Эфир в 17 часов.'))
+    assert_includes build_runner(text: "Прочитай #{url} и скажи, во сколько эфир.", user: @user).run, '17'
+    assert_equal [url], opens
+  end
+
   def test_brave_runs_photo_and_fact_lookups_for_the_original_topic
     stub_settings!(web_search: { 'enabled' => true, 'api_key' => 'fake' })
     observed = []
@@ -1776,7 +1790,10 @@ class RunnerTest < BotTest
     parent = { 'id' => 80, 'thread' => 9, 'msg' => url }
     page = Object.new
     fetched = []
-    page.define_singleton_method(:page) { |target, deadline:| fetched << target; 'Morning pass costs 12 credits.' }
+    page.define_singleton_method(:read_page) do |target, deadline:|
+      fetched << target
+      WebSearch::Page.new(:ok, :html, 'Morning pass costs 12 credits.', nil)
+    end
     load File.expand_path('../lib/agent/tools/fetch_page.rb', __dir__)
     FakeGptMaster.enqueue(anthropic_tool_call('fetch_page', { 'url' => url }), anthropic_text('Утренний билет стоит 12 кредитов.'))
     runner = build_runner(text: 'Что там?', user: @user, context: [parent].to_json,
@@ -1797,7 +1814,9 @@ class RunnerTest < BotTest
       OpenStruct.new(status: :ok, sources: [{ url: url, title: 'Schedules', excerpt: 'Festival timetable' }])
     }
     page = Object.new
-    page.define_singleton_method(:page) { |target, deadline:| 'Doors open at 18:15' if target == url }
+    page.define_singleton_method(:read_page) do |target, deadline:|
+      WebSearch::Page.new(:ok, :html, 'Doors open at 18:15', nil) if target == url
+    end
     FakeGptMaster.enqueue(anthropic_tool_call('google_search', { 'query' => 'festival schedule', 'media_type' => 'text' }),
                           anthropic_tool_call('fetch_page', { 'url' => url }), anthropic_text('Начало в 18:15.'))
     WebSearch::Provider.stub(:new, provider) do

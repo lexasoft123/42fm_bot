@@ -5,6 +5,7 @@ require 'socket'
 require 'tempfile'
 require 'timeout'
 require 'uri'
+require_relative 'page'
 
 module WebSearch
   # Reads only public HTTP(S) resources. Each connection uses a validated IP
@@ -43,6 +44,21 @@ module WebSearch
       !parse_url(url).nil?
     end
 
+    def self.authorized_page(url, sources)
+      target = parse_url(url)
+      return unless target
+      return url if sources.include?(url)
+
+      post = Page.post_id(target)
+      target.fragment = nil
+      sources.find do |source|
+        uri = parse_url(source)
+        next false unless uri
+        uri.fragment = nil
+        (post && post == Page.post_id(uri)) || target.normalize == uri.normalize
+      end
+    end
+
     def self.parse_url(url)
       return unless url.is_a?(String) && url.bytesize <= 2_048
 
@@ -67,26 +83,28 @@ module WebSearch
     end
 
     def page(url, deadline:)
-      body, mime, charset = fetch(url, deadline: deadline, limit: MAX_PAGE_BYTES, mime_types: PAGE_TYPES)
-      return unless body
+      result = read_page(url, deadline: deadline, limit: MAX_PAGE_TEXT_CHARS)
+      result.text if result.status == :ok || result.reason == :size_limit
+    end
 
-      text = if mime == 'text/plain'
-        body.force_encoding(charset || Encoding::UTF_8).encode(Encoding::UTF_8, invalid: :replace, undef: :replace).scrub
-      else
-        document = Nokogiri::HTML(body, nil, charset&.name, Nokogiri::XML::ParseOptions::DEFAULT_HTML |
-          Nokogiri::XML::ParseOptions::NONET)
-        document.css('script, style, nav, header, footer, aside, noscript, template, [hidden]').remove
-        scope = document.at_css('main, article') || document.at_css('body')
-        scope&.xpath('.//text()')&.map(&:text)&.join(' ')
+    def read_page(url, deadline:, limit: TOOL_EXCERPT_CHARS)
+      reader = :direct
+      data = fetch(url, deadline: deadline, limit: MAX_PAGE_BYTES, mime_types: PAGE_TYPES) do |uri|
+        next unless (id = Page.post_id(uri))
+
+        # Send only the public status ID. Never forward the original query or chat data.
+        reader = :fxtwitter
+        body, = fetch("https://api.fxtwitter.com/2/status/#{id}", deadline: deadline,
+          limit: MAX_PAGE_BYTES, mime_types: ['application/json']) do |endpoint|
+          raise FetchError, 'invalid_redirect' unless endpoint.scheme == 'https' && endpoint.hostname == 'api.fxtwitter.com'
+        end
+        return Page.post(body, id)
       end
-      text = text.to_s.gsub(/[[:space:]]+/, ' ').strip
-      return if text.empty?
-      return text if text.length <= MAX_PAGE_TEXT_CHARS
-
-      prefix = text.slice(0, MAX_PAGE_TEXT_CHARS).rpartition(' ').first
-      prefix unless prefix.empty?
+      Page.document(*data, limit)
+    rescue FetchError => e
+      Page.new(:unavailable, reader, nil, e.message)
     rescue ArgumentError, EncodingError, Nokogiri::XML::SyntaxError
-      nil
+      Page.new(:unavailable, reader, nil, :invalid_document)
     end
 
     def image(url, deadline:)
@@ -97,7 +115,7 @@ module WebSearch
       file.write(body)
       file.flush
       { tmp: file, mime: mime, link: url }
-    rescue IOError, SystemCallError
+    rescue FetchError, IOError, SystemCallError
       file&.close!
       nil
     end
@@ -115,26 +133,29 @@ module WebSearch
 
     def fetch(url, deadline:, limit:, mime_types:)
       remaining = deadline - monotonic
-      return unless remaining.positive?
+      raise FetchError, 'timeout' unless remaining.positive?
 
       Timeout.timeout(remaining) do
         uri = self.class.parse_url(url)
         (MAX_REDIRECTS + 1).times do
-          return unless uri
+          raise FetchError, 'invalid_url' unless uri
+          yield uri if block_given?
 
           address = resolve_ip(uri.hostname)
-          return unless address
+          raise FetchError, 'blocked_address' unless address
 
           response = request(uri, address, deadline, limit, mime_types)
           return response if response.is_a?(Array)
-          return unless response
+          raise FetchError, 'invalid_redirect' unless response
 
           uri = self.class.parse_url(URI.join(uri.to_s, response).to_s)
         end
-        nil
+        raise FetchError, 'redirect_limit'
       end
-    rescue FetchError, URI::Error, IPAddr::InvalidAddressError, *self.class.network_errors
-      nil
+    rescue Timeout::Error
+      raise FetchError, 'timeout'
+    rescue URI::Error, IPAddr::InvalidAddressError, *self.class.network_errors
+      raise FetchError, 'network_error'
     end
 
     def resolve_ip(host)
@@ -160,21 +181,22 @@ module WebSearch
       })
       http.request(request) do |response|
         return response['location'] if response.is_a?(Net::HTTPRedirection)
-        return unless response.is_a?(Net::HTTPOK)
+        raise FetchError, "http_#{response.code}" unless response.is_a?(Net::HTTPOK)
 
         content_type = response['content-type'].to_s
         mime = content_type.split(';', 2).first.to_s.strip.downcase
-        return unless mime_types.include?(mime)
-        return if response['content-length'].to_i > limit
+        raise FetchError, 'unsupported_content' unless mime_types.include?(mime)
+        raise FetchError, 'too_large' if response['content-length'].to_i > limit
         encoding = response['content-encoding']
-        return if encoding && encoding.downcase != 'identity'
+        raise FetchError, 'unsupported_encoding' if encoding && encoding.downcase != 'identity'
 
         body = String.new(encoding: Encoding::BINARY)
         response.read_body do |chunk|
-          raise FetchError if body.bytesize + chunk.bytesize > limit
+          raise FetchError, 'too_large' if body.bytesize + chunk.bytesize > limit
 
           body << chunk
         end
+        raise FetchError, 'incomplete_body' if response['content-length'] && response['content-length'].to_i != body.bytesize
         return [body, mime, response_charset(content_type)]
       end
     end

@@ -1,4 +1,5 @@
 require 'concurrent-ruby'
+require 'json'
 require 'timeout'
 
 module Agent
@@ -32,7 +33,15 @@ module Agent
     def failed?(name, text)
       (name == 'knowledge_search' && text == HindsightMemory::OFFLINE) ||
         (name == 'google_search' && ['Ничего не найдено', 'Веб-поиск сейчас недоступен.'].include?(text)) ||
-        (name == 'fetch_page' && text == WebSearch::PAGE_UNAVAILABLE) || ErrorReporter.tool_error_result?(text)
+        (name == 'fetch_page' && page_failed?(text)) || ErrorReporter.tool_error_result?(text)
+    end
+
+    def page_failed?(text)
+      return true if text == WebSearch::PAGE_UNAVAILABLE
+      result = JSON.parse(text)
+      result.is_a?(Hash) && (result['status'] == 'unavailable' || %w[preview_only provider_truncated].include?(result['reason']))
+    rescue JSON::ParserError, TypeError
+      false
     end
 
     # Admission is nonblocking. Under contention the turn admits fewer reads,

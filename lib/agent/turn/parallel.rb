@@ -92,7 +92,7 @@ module Agent
           @pages_attempted << url
           record_page(*result.evidence) if result.evidence
           @failed_direct_page = result.failed || text == WebSearch::PAGE_UNAVAILABLE if url == preferred_page_url
-          outputs[job.id] = text.first(16_000)
+          outputs[job.id] = text
         else
           record_weather_evidence(job.args, text) if job.name == 'weather' && !result.failed
           outputs[job.id] = truncate(text)

@@ -10,8 +10,7 @@ module Agent
       @turn_llm_calls += 1 if @turn_metrics_active
       GptMaster.new(messages, setting: @setting,
                     chat_id: @chat_id, user_uid: @user&.uid, purpose: 'agent',
-                    system_prompt: system_prompt, report_errors: @report_errors,
-                    debug_dump: !@web_tool_seen && referenced_urls.empty?, **options)
+                    system_prompt: system_prompt, report_errors: @report_errors, **options)
     end
 
     def request_model(messages, system_prompt, tools, live_answer: false)

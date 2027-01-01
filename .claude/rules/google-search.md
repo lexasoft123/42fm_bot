@@ -13,6 +13,9 @@ For new interactive requests the runner executes `google_search` and `fetch_page
 
 # Google search gotchas
 
+- Resolve authorized URL aliases back to the original source before dispatch and evidence tracking. X status lookups send only the numeric ID to FxTwitter. Preserve the public address checks and deadline. Never send tracking parameters to the provider.
+- Bound page text before JSON encoding. Keep serial and parallel transports from slicing the JSON. A denied request says nothing about reachability. Metadata previews and provider-truncated text cannot support paid actions. The dedicated GPT trace can contain full interactive web queries and results.
+
 Reference: `docs/architecture.md` § Gogolmogol.
 
 - Google API keys are a pool in settings. `gogolmogol.rb` logs HTTP status, attempt, latency, and an allowlisted reason or error class. An authentication, permission, or quota response can rotate keys within the original timeout budget. Keep other failures separate from empty results. Never log the query URL, key, or provider response body.
