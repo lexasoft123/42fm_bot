@@ -2,6 +2,7 @@
 paths:
   - "lib/gpt_master.rb"
   - "lib/gpt_response_stream.rb"
+  - "lib/gpt_first_answer.rb"
   - "models/api_usage.rb"
   - "lib/commands/cost_report.rb"
 ---
@@ -28,3 +29,4 @@ Reference: `docs/architecture.md` § GptMaster.
 - Every successful or unusable-200 `gpt.log` record includes top-level `took_ms`; keep that per-call latency when changing the dump format. `bin/agent-model-canary` is the safe, opt-in real-token comparison: it advertises inert read-only tools but never runs Runner/tool handlers. It includes Refuseless when configured as the agent. It uses the configured CloseRouter agent when present, or `CANARY_CLOSEROUTER_MODEL`, and reports a clean skip when a model/key is absent.
 
 - A completed tool turn with invalid JSON arguments can restart once before dispatch. Keep usage from discarded streams. Never dispatch a partial batch or emit a second chat notice on repeated malformed arguments.
+- Keep the first-output timer local to one provider attempt. Stop it before preview callbacks when content, refusal or a tool arrives. Keep reasoning, raw fragments and tool arguments out of STREAM diagnostics. A timeout retry uses the same messages and tools with reasoning off and cannot chain further recoveries.

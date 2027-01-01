@@ -94,6 +94,7 @@ module Agent
         append_user_nudge(messages, STATISTIC_REPLY)
       end
       options = statistic_ready ? { extended_thinking: false } : {}
+      options[:first_answer] = @first_answer if @first_answer
       gpt = new_gpt(messages, system_prompt, **options)
       return gpt.call_raw(tools: tools) unless @progress
       return gpt.call_raw(tools: tools, progress: @progress) unless @progress.respond_to?(:preview_answer)

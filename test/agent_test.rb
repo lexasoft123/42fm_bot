@@ -61,7 +61,7 @@ class FakeGptMaster
   end
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true, debug_dump: true, extended_thinking: true, timeout: nil)
+                 report_errors: true, debug_dump: true, extended_thinking: true, timeout: nil, first_answer: nil)
     @messages      = messages
     @setting       = setting
     @chat_id       = chat_id
@@ -1669,7 +1669,8 @@ class RunnerTest < BotTest
     runner.send(:record_page, url, 'In 2025 the annual share was 7.4%.')
     Agent::ToolRegistry.register(name: 'calculate', effect: :read, description: 'calculate', handler: ->(*) { '7.4' })
     calls = Array.new(Agent::Runner::MAX_ITERATIONS) { anthropic_tool_call('calculate', {}) }
-    FakeGptMaster.enqueue(*calls, statistic_response('7.4%', url))
+    final = statistic_response('7.4%', url)
+    FakeGptMaster.enqueue(*calls, MODEL_WEB_ANSWERS ? anthropic_text(final) : final)
     assert_equal "7.4% — [источник](#{url})", runner.run
     assert_equal !MODEL_WEB_ANSWERS, FakeGptMaster.calls.last[:messages].inspect.include?('Дай один показатель')
   end
@@ -2535,11 +2536,11 @@ class RunnerTest < BotTest
       { id: "image_#{id}", name: 'generate_image', input: { 'routing' => { 'also_reply' => true }, 'prompt' => 'illustration', 'edit_source' => true } }
     end
     answer = 'Из сообщения следует только, что сроки сдвинулись. Причина в нём не указана.'
-    FakeGptMaster.enqueue(anthropic_multi_tool(calls), answer)
+    FakeGptMaster.enqueue(anthropic_multi_tool(calls), MODEL_WEB_ANSWERS ? anthropic_text(answer) : answer)
     runner = build_runner(text: 'Проведи полную аналитику, потом нарисуй иллюстрации.', user: @user)
     assert_equal "#{answer}\n\n#{Agent::Runner::IMAGE_MODE_ERROR}", runner.run
     assert_equal 'image_mode_error', runner.last_turn_metrics[:status]
-    assert_equal :call, FakeGptMaster.calls.last[:method]
+    assert_equal MODEL_WEB_ANSWERS ? :call_raw : :call, FakeGptMaster.calls.last[:method]
   end
 
   def test_new_illustration_receipt_preserves_independent_analysis
@@ -4486,10 +4487,11 @@ class RunnerTest < BotTest
   def test_max_iterations_forced_final
     Agent::ToolRegistry.register(name: 'loop', description: 'Loop', handler: ->(_a, _c) { 'again' })
     responses = Array.new(Agent::Runner::MAX_ITERATIONS) { anthropic_tool_call('loop', {}) }
-    responses << 'forced final text'  # for the .call (not call_raw)
+    responses << (MODEL_WEB_ANSWERS ? anthropic_text('forced final text') : 'forced final text')
     FakeGptMaster.enqueue(*responses)
     result = build_runner(text: 'go', user: @user).run
     assert_equal 'forced final text', result
+    assert_equal MODEL_WEB_ANSWERS ? :call_raw : :call, FakeGptMaster.calls.last[:method]
   end
 
   # A blank reply on a user turn used to reach deliver as "" and be dropped
@@ -5141,7 +5143,8 @@ class RunnerTest < BotTest
   def test_forced_final_invalid_output_uses_safe_fallback
     Agent::ToolRegistry.register(name: 'loop', description: 'loop', handler: ->(_a, _c) { 'again' })
     responses = Array.new(Agent::Runner::MAX_ITERATIONS) { anthropic_tool_call('loop', {}) }
-    responses << '<think>secret</think> .FullNAME'
+    invalid = '<think>secret</think> .FullNAME'
+    responses << (MODEL_WEB_ANSWERS ? anthropic_text(invalid) : invalid)
     FakeGptMaster.enqueue(*responses)
 
     assert_equal Agent::Runner::SAFE_FAILURE_REPLY, build_runner(text: 'go', user: @user).run

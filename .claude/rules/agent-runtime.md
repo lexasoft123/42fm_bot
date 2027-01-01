@@ -6,6 +6,7 @@ paths:
   - "lib/agent/runner.rb"
   - "lib/agent_v2.rb"
   - "lib/agent_v2/*.rb"
+  - "lib/gpt_first_answer.rb"
   - "lib/agent/tool_registry.rb"
   - "lib/agent/tool_routing.rb"
   - "lib/agent/tool_result.rb"
@@ -22,6 +23,8 @@ paths:
 ---
 
 # Agent runtime gotchas
+
+- Interactive V2 and Harness share one first-answer retry allowance for the entire turn, including corrections and tool-free finalization. Disable it before invoking any side-effecting handler or scheduling a wakeup, even if the outcome may be unknown. Retry the model request only. Never replay a batch, tool or turn.
 
 - Keep `chat_gpt.harness_personality` confined to the system prompt for user requests. Service events skip the voice. Factual accuracy, requested formats, tool authorization and job receipts stay independent of the configured style. Never render this text as ERB or interpolate chat data into it.
 

@@ -7,6 +7,8 @@ paths:
 
 # Settings / rate limits gotchas
 
+- `chat_gpt.first_answer_timeout_seconds` accepts a finite number from 0 to 300. The default is 45 per provider attempt for interactive V2 and Harness. Zero disables the early deadline only. Restart after a settings change.
+
 - `web_search.cloudflare` controls optional Browser Run rendering independently from Brave Search. Leave it disabled with no hosts in common settings. Account credentials and the explicit public host list belong in the gitignored settings file. Each allowed host can disclose URL paths to the provider.
 
 - Engine choice is stored on `chats.agent_engine` and managed in the private admin menu. Migration 039 selects `v2` once for all chats and defaults new rows to `v2`. Preserve admin overrides and authorization during sync.

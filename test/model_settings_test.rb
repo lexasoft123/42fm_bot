@@ -21,6 +21,13 @@ class ModelSettingsTest < BotTest
       Settings.load!(standalone)
       assert_equal @settings.dig('chat_gpt', 'agent_v2_history_chars'), Settings.chat_gpt.fetch('agent_v2_history_chars')
 
+      [-1, '45', 301, nil].each do |seconds|
+        config['chat_gpt']['first_answer_timeout_seconds'] = seconds
+        File.write(standalone, config.to_yaml)
+        assert_includes assert_raises(RuntimeError) { Settings.load!(standalone) }.message, 'first_answer_timeout_seconds'
+      end
+      config['chat_gpt']['first_answer_timeout_seconds'] = 0
+
       config['chat_gpt']['agent_v2_history_chars'] = 0
       File.write(standalone, config.to_yaml)
       Settings.load!(standalone)

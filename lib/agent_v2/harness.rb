@@ -1,4 +1,5 @@
 require_relative '../agent/tool_registry'
+require_relative '../gpt_first_answer'
 require_relative '../agent/tool_result'
 require_relative '../agent/telegram_delivery'
 require_relative '../agent/parallel_reads'
@@ -52,7 +53,14 @@ module AgentV2
       end
       @metrics = { event: 'agent_turn', engine: self.class.name, origin: @message_id, llm_calls: 0,
         attempted: Hash.new(0), dispatched: Hash.new(0), denied: Hash.new(0), corrections: 0, schema_chars: 0 }
-      @execution = Execution.new(@options, @ctx, @metrics, method(:checkpoint))
+      if @user_initiated && !@wakeup
+        @first_answer = GptFirstAnswer.new do
+          checkpoint
+          next false unless @execution.current? && @metrics[:llm_calls] < MAX_REQUESTS
+          @metrics[:llm_calls] += 1
+        end
+      end
+      @execution = Execution.new(@options, @ctx, @metrics, method(:checkpoint), @first_answer)
       @execution.private_input = private_context?
       @remaining = MAX_CALLS
     end
@@ -116,7 +124,7 @@ module AgentV2
         @metrics[:schema_chars] = [@metrics[:schema_chars], definitions.to_json.size].max
         @metrics[:llm_calls] += 1
         gpt = GptMaster.new(messages, setting: @setting, system_prompt: system, chat_id: @chat_id,
-          user_uid: @user&.uid, purpose: 'agent', debug_dump: true, report_errors: false)
+          user_uid: @user&.uid, purpose: 'agent', debug_dump: true, report_errors: false, first_answer: @first_answer)
         request = -> { gpt.call_raw(tools: definitions, progress: @progress) }
         raw = @progress.respond_to?(:during_provider_request) ? @progress.during_provider_request(&request) : request.call
         checkpoint

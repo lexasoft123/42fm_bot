@@ -10,6 +10,7 @@ require_relative '../lib/commands/gpt_helpers'
 require_relative '../lib/commands/gpt_chat'
 require_relative '../lib/agent/runner'
 require_relative '../lib/agent_v2'
+require_relative '../lib/agent_v2/harness'
 require_relative '../lib/knowledge_base'
 require_relative '../lib/rate_limiter'
 require_relative '../lib/task_runner'
@@ -278,7 +279,7 @@ class AgentV2Test < BotTest
     calc = ->(i) { call('calculate', { operation: 'add', operands: [i, 42] }, id: "c#{i}") }
     draft = '2008 ███ 42 — за остальные годы нет данных.'
     scripted(route, openai(query[1], query[2]), select_tools('fetch_page'), openai(fetch[0], fetch[1]),
-      openai(fetch[2]), openai(query[3]), select_tools('calculate', id: 'sel2'), openai(calc[1], calc[2]), draft) do
+      openai(fetch[2]), openai(query[3]), select_tools('calculate', id: 'sel2'), openai(calc[1], calc[2]), openai(text: draft)) do
       assert_equal draft, run_engine('Составь график цены АИ-95 с 2008 года')
     end
     assert_equal 9, @requests.size
@@ -647,6 +648,40 @@ class AgentV2Test < BotTest
     assert_empty removed
     scripted(select_tools('radio_remove'), proposal, openai(text: 'Готово.')) { command(request, radio: radio).execute }
     assert_equal [[7]], removed
+  end
+
+  %w[v2 harness].each do |engine|
+    define_method("test_#{engine}_timeout_before_and_after_paid_action") do
+      check_paid_timeout(engine, before: true)
+    end
+
+    define_method("test_#{engine}_unused_retry_is_disabled_before_paid_dispatch") do
+      check_paid_timeout(engine, before: false)
+    end
+  end
+
+  def check_paid_timeout(engine, before:)
+    @chat.update!(authorized: true, agent_engine: engine)
+    text = 'Нарисуй рыжего кота'
+    Message.create!(chat_id: CHAT, message_id: 100, user_uid: @user.uid, role: 'user', body: text)
+    Settings.chat_gpt.merge!('first_answer_timeout_seconds' => 0.08,
+      'settings' => { 'agent' => { 'model' => 'fake', 'provider' => 'refuseless', 'thinking' => { 'type' => 'enabled' } } },
+      'providers' => { 'refuseless' => { 'api_key' => 'fake', 'api_type' => 'openai' } })
+    draw = openai(call('generate_image', { prompt: 'рыжий кот' }))
+    responses = [select_tools('generate_image'), before ? :timeout : nil, draw, :timeout].compact
+    post = lambda do |_url, body:, **|
+      @requests << JSON.parse(body)
+      raw = responses.shift
+      if raw == :timeout
+        Queue.new.pop(timeout: 1)
+        flunk 'deadline did not interrupt the provider'
+      end
+      OpenStruct.new(code: 200, parsed_response: raw)
+    end
+    HTTParty.stub(:post, post) { command(text).execute }
+    assert_equal before ? %w[low low off low] : %w[low low low], @requests.map { |body| body['reasoning_effort'] }
+    assert_equal @requests[1].except('reasoning_effort'), @requests[2].except('reasoning_effort') if before
+    assert_equal 'image_generate', BackgroundTask.where(chat_id: CHAT).sole.task_type
   end
 
   def test_image_order_uses_real_queue_and_selected_engine_even_if_switched_mid_turn

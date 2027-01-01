@@ -98,7 +98,7 @@ class ViFakeGptMaster
   end
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true, debug_dump: true, extended_thinking: true)
+                 report_errors: true, debug_dump: true, extended_thinking: true, first_answer: nil)
     @system_prompt = system_prompt
     @messages = messages
     @setting  = setting
@@ -688,11 +688,12 @@ class RunnerImageInjectionTest < BotTest
   def test_forced_final_uses_upgraded_setting
     register_image_tool
     responses = Array.new(Agent::Runner::MAX_ITERATIONS) { |i| openai_tool_calls([{ id: "c#{i}", name: 'fetch_pic' }]) }
-    responses << 'forced final'
+    responses << (TEST_ENGINE == Agent::Runner ? 'forced final' : openai_text('forced final'))
     ViFakeGptMaster.enqueue(*responses)
     result = build_runner(text: 'go', user: @user).run
     assert_equal 'forced final', result
-    final_call = ViFakeGptMaster.calls.find { |c| c[:method] == :call }
+    final_call = ViFakeGptMaster.calls.last
+    assert_equal TEST_ENGINE == Agent::Runner ? :call : :call_raw, final_call[:method]
     assert_equal 'agent_vision', final_call[:setting]
   end
 
@@ -717,12 +718,13 @@ class RunnerImageInjectionTest < BotTest
     stub_anthropic_settings!
     register_image_tool
     responses = Array.new(Agent::Runner::MAX_ITERATIONS) { |i| anthropic_tool_call('fetch_pic', {}, id: "c#{i}") }
-    responses << 'forced final'
+    responses << (TEST_ENGINE == Agent::Runner ? 'forced final' : anthropic_text('forced final'))
     ViFakeGptMaster.enqueue(*responses)
     result = build_runner(text: 'go', user: @user).run
     assert_equal 'forced final', result
 
-    final_call = ViFakeGptMaster.calls.find { |c| c[:method] == :call }
+    final_call = ViFakeGptMaster.calls.last
+    assert_equal TEST_ENGINE == Agent::Runner ? :call : :call_raw, final_call[:method]
     assert_equal 'agent_vision', final_call[:setting]
     msgs = final_call[:messages]
 

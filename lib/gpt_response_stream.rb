@@ -3,6 +3,7 @@ require 'json'
 # Reconstructs the same response shape as a buffered completion so tool
 # execution, evidence checks, and telemetry still consume a complete turn.
 class GptResponseStream
+  attr_reader :output_kind, :reasoning_chars
   class Invalid < StandardError; end
   class InvalidToolArguments < Invalid; end
   class ProviderError < Invalid
@@ -31,6 +32,7 @@ class GptResponseStream
     @blocks = {}
     @open_blocks = {}
     @done = false
+    @reasoning_chars = 0
   end
 
   def feed(fragment)
@@ -45,6 +47,7 @@ class GptResponseStream
         @data << line.delete_prefix('data:').delete_prefix(' ')
       end
     end
+    yield self if block_given?
     @answer_preview.call(preview_text) if @answer_preview && @preview_changed
     @progress.call(@phase) unless @done
   end
@@ -136,6 +139,9 @@ class GptResponseStream
 
     @finish_reason = choice['finish_reason'] if choice['finish_reason']
     delta = choice['delta'] || {}
+    @output_kind ||= :refusal if !delta['refusal'].to_s.empty? || %w[content_filter refusal content_policy_violation].include?(@finish_reason)
+    @output_kind ||= :tool if Array(delta['tool_calls']).any?
+    @output_kind ||= :answer unless delta['content'].to_s.strip.empty?
     %w[content reasoning_content refusal].each do |key|
       append(@message, key, delta[key]) if delta[key].is_a?(String)
     end
@@ -166,6 +172,10 @@ class GptResponseStream
       raise Invalid, 'duplicate block' if @blocks[index]
 
       @blocks[index] = event.fetch('content_block').dup
+      block = @blocks[index]
+      @output_kind ||= :tool if block['type'] == 'tool_use'
+      @output_kind ||= :answer if block['type'] == 'text' && !block['text'].to_s.strip.empty?
+      @reasoning_chars += block['thinking'].to_s.size if block['type'] == 'thinking'
       @preview_changed ||= %w[text tool_use].include?(@blocks[index]['type'])
       @open_blocks[index] = +''
     when 'content_block_delta'
@@ -181,6 +191,7 @@ class GptResponseStream
       @blocks[index]['input'] = input unless input.empty?
     when 'message_delta'
       @response.merge!(event.fetch('delta'))
+      @output_kind ||= :refusal if @response['stop_reason'] == 'refusal'
       @preview_changed ||= %w[refusal tool_use].include?(@response['stop_reason'])
       (@response['usage'] ||= {}).merge!(event['usage']) if event['usage']
     when 'message_stop'
@@ -193,6 +204,7 @@ class GptResponseStream
   def apply_anthropic_delta(block, input, delta)
     case delta['type']
     when 'text_delta'
+      @output_kind ||= :answer unless delta['text'].to_s.strip.empty?
       append(block, 'text', delta['text'])
       @preview_changed = true
       @phase = :answer
@@ -230,6 +242,7 @@ class GptResponseStream
   def append(target, key, part)
     return if part.nil?
     raise Invalid, 'invalid text fragment' unless part.is_a?(String)
+    @reasoning_chars += part.length if key == 'thinking' || key == 'reasoning_content'
 
     (target[key] ||= +'') << part
   end

@@ -80,6 +80,126 @@ module HTTPartyStub
 end
 
 class GptMasterStreamTest < BotTest
+  def deadline(seconds = 0.06, &on_retry)
+    config = Settings.chat_gpt.merge('first_answer_timeout_seconds' => seconds)
+    Settings.stub(:chat_gpt, config) { GptFirstAnswer.new(&(on_retry || -> { true })) }
+  end
+
+  def fragment(event)
+    http = Net::HTTPOK.new('1.1', '200', 'OK')
+    http['Content-Type'] = 'text/event-stream'
+    data = event.is_a?(String) ? event : event.to_json
+    HTTParty::ResponseFragment.new("data: #{data}\n\n", http, nil)
+  end
+
+  def test_reasoning_timeout_retries_the_same_request_once_and_logs_counts_only
+    requests = []
+    logs = []
+    packet = method(:fragment)
+    post = lambda do |_url, body:, **, &consume|
+      requests << JSON.parse(body)
+      if requests.one?
+        consume.call(packet.call(choices: [{ index: 0, delta: { reasoning_content: 'private', content: '  ' } }]))
+        Queue.new.pop(timeout: 1)
+        flunk 'deadline did not interrupt stalled IO'
+      end
+      consume.call(packet.call(choices: [{ index: 0, delta: { content: 'answer' }, finish_reason: 'stop' }]))
+      consume.call(packet.call('[DONE]'))
+      FakeResponse.new(200, {})
+    end
+    gpt = GptMaster.new([{ role: 'user', content: 'question' }], setting: 'deepseek_thinking', first_answer: deadline)
+    LOGGER.stub(:info, ->(msg) { logs << msg if msg.include?(' STREAM ') }) do
+      HTTPartyStub.with_post(post) do
+        reply = gpt.call_raw(tools: [{ type: 'function', function: { name: 'generate_image' } }], progress: ->(*) {})
+        assert_equal 'answer', reply.dig('choices', 0, 'message', 'content')
+      end
+    end
+    assert_equal 2, requests.length
+    assert_equal 'enabled', requests.first.dig('thinking','type')
+    assert_equal requests.first.merge('thinking' => { 'type' => 'disabled' }), requests.last
+    refute_includes logs.join, 'private'
+    refute_includes logs.join, 'question'
+    first, second = logs.map { |line| JSON.parse(line.partition(' STREAM ').last) }
+    assert_equal ['first_answer_timeout', 7, 1], first.values_at('outcome', 'reasoning_chars', 'fragments')
+    assert_nil first['first_output_ms']
+    assert_equal [true, 'answer'], second.values_at('retry', 'output')
+    assert_operator second['first_output_ms'], :>=, 0
+  end
+
+  def test_silent_provider_retry_expires_once_across_the_whole_turn_including_buffered_calls
+    requests = []
+    budget = deadline
+    post = lambda do |_url, body:, **|
+      requests << JSON.parse(body)
+      Queue.new.pop(timeout: 1)
+      flunk 'silent request was not bounded'
+    end
+    HTTPartyStub.with_post(post) do
+      2.times { assert_nil GptMaster.new([], setting: 'adaptive_thinking', first_answer: budget).call_raw }
+    end
+    assert_equal %w[adaptive disabled adaptive], requests.map { |req| req.dig('thinking', 'type') }
+    refute requests[1].key?('output_config')
+  end
+
+  def test_first_text_tool_and_refusal_disarm_the_timer_before_slow_preview
+    tool = { index: 0, id: 'tool', function: { name: 'generate_image', arguments: '{}' } }
+    [{ content: 'ok' }, { tool_calls: [tool] }, { refusal: 'declined' }].each do |delta|
+      gpt = GptMaster.new([], setting: 'openai', first_answer: deadline)
+      events = [{ choices: [{ index: 0, delta: delta, finish_reason: delta[:tool_calls] ? 'tool_calls' : 'stop' }] }, '[DONE]']
+      streamed_post(events) do |_request, requests|
+        call = -> { gpt.call_raw(progress: ->(*) {}) { |text| Queue.new.pop(timeout: 0.09) if text == 'ok' } }
+        delta[:refusal] ? assert_raises(GptMaster::RefusalError, &call) : refute_nil(call.call)
+        assert_equal 1, requests.length
+      end
+    end
+  end
+
+  def test_timeout_checks_stop_before_retry_and_cannot_be_swallowed_by_progress
+    progress = Object.new
+    stopped = false
+    progress.define_singleton_method(:checkpoint!) { throw :stop, :stopped if stopped }
+    progress.define_singleton_method(:call) do |_phase|
+      stopped = true
+      begin
+        Queue.new.pop(timeout: 1)
+      rescue StandardError
+        flunk 'callback swallowed deadline'
+      end
+    end
+    gpt = GptMaster.new([], setting: 'openai', first_answer: deadline { flunk 'retried after cancellation' })
+    assert_equal :stopped, catch(:stop) { gpt.call_raw(progress: progress) }
+  end
+
+  def test_retry_cannot_chain_a_provider_recovery_or_repeat_after_action
+    error = fragment(error: { code: 'server_error' })
+    [false, true].each do |acted|
+      budget = deadline
+      budget.action! if acted
+      attempts = 0
+      post = lambda do |*, **, &consume|
+        attempts += 1
+        Queue.new.pop(timeout: 1) if attempts == 1
+        consume.call(error)
+      end
+      HTTPartyStub.with_post(post) do
+        assert_nil GptMaster.new([], setting: 'openai', first_answer: budget).call_raw(progress: ->(*) {})
+      end
+      assert_equal acted ? 1 : 2, attempts
+    end
+  end
+
+  def test_stale_timer_cannot_interrupt_a_later_attempt
+    callbacks = []
+    timer = Object.new
+    def timer.cancel = false
+    schedule = ->(_seconds, &callback) { callbacks << callback; timer }
+    Concurrent::ScheduledTask.stub(:execute, schedule) do
+      guard = deadline(3)
+      guard.measure('test', retrying: false) { :done }
+      guard.measure('test', retrying: false) { Thread.new(&callbacks.first).value }
+    end
+  end
+
   def test_stop_exits_the_provider_stream_before_the_next_preview_or_completion
     turn = TelegramReplyControls::Turn.new(nil)
     progress = TelegramReplyProgress.new(api: nil, chat_id: 33, message_id: 57, thread_id: nil, turn: turn)

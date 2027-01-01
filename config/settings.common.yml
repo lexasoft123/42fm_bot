@@ -20,6 +20,8 @@ chat_gpt:
   parallel_reads: true
   context_messages_size: 30
   agent_v2_history_chars: 3200
+  # Interactive V2 and Harness, per attempt. Zero disables the early deadline.
+  first_answer_timeout_seconds: 45
   providers:
     anthropic:
       api_type: anthropic

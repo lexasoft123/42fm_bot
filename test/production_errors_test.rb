@@ -72,7 +72,7 @@ class FakeGptMaster
   end
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
-                 report_errors: true, debug_dump: true, extended_thinking: true)
+                 report_errors: true, debug_dump: true, extended_thinking: true, first_answer: nil)
     @messages = messages
     @setting  = setting
     @report_errors = report_errors

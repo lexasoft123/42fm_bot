@@ -20,6 +20,10 @@ module Settings
     budget = data['chat_gpt'].fetch('agent_v2_history_chars', 3200)
     raise 'chat_gpt.agent_v2_history_chars must be a nonnegative integer' unless budget.is_a?(Integer) && budget >= 0
     data['chat_gpt']['agent_v2_history_chars'] = budget
+    seconds = data['chat_gpt'].fetch('first_answer_timeout_seconds', 45)
+    unless seconds.is_a?(Numeric) && seconds.finite? && seconds.between?(0, 300)
+      raise 'chat_gpt.first_answer_timeout_seconds must be a number from 0 to 300'
+    end
     personality = data['chat_gpt']['harness_personality']
     raise 'chat_gpt.harness_personality must be a string' unless personality.nil? || personality.is_a?(String)
 

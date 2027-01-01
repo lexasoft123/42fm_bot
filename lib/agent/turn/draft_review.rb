@@ -180,10 +180,15 @@ module Agent
         append_user_nudge(messages, compound_image_answer_instruction(final: true))
       end
       @progress&.call(:thinking)
-      statistic_ready = statistic_answer_ready?
-      append_user_nudge(messages, STATISTIC_REPLY) if statistic_ready
-      options = statistic_ready ? { extended_thinking: false } : {}
-      text = new_gpt(messages, system_prompt, **options).call
+      if @first_answer
+        raw = request_model(messages, system_prompt, [])
+        text = extract_text(raw) if raw && extract_tool_calls(raw).empty?
+      else
+        statistic_ready = statistic_answer_ready?
+        append_user_nudge(messages, STATISTIC_REPLY) if statistic_ready
+        options = statistic_ready ? { extended_thinking: false } : {}
+        text = new_gpt(messages, system_prompt, **options).call
+      end
       if text.nil? || text.strip.empty?
         alog :warn, "forced-final produced empty reply even with explicit instruction — falling back to stub"
         text = SAFE_FAILURE_REPLY

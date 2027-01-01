@@ -1,4 +1,5 @@
 require_relative 'agent/turn'
+require_relative 'gpt_first_answer'
 require_relative 'agent/tool_registry'
 require_relative 'agent_v2/route'
 require_relative 'agent_v2/context'
@@ -34,6 +35,13 @@ module AgentV2
       end
       @conversation = Conversation.new(@api_type)
       @memory = Memory.new(@chat_id, @fact_lookup_refs)
+      if @user_initiated && !@wakeup
+        @first_answer = GptFirstAnswer.new do
+          interrupt_for_correction!
+          next false unless @memory.current?
+          @turn_llm_calls += 1
+        end
+      end
       @excluded_tools |= Memory::LOOKUPS if @memory.restricted?(@tool_ctx)
       @remaining = MAX_CALLS
     end
@@ -107,6 +115,7 @@ module AgentV2
       @attempted_tools[Wakeup::NAME] += 1
       return unavailable if @catalog.reject_reason(Wakeup::NAME, input)
       interrupt_for_correction!
+      @first_answer&.action!
       task = Wakeup.schedule(@wakeup_options, input)
       return 'Не удалось поставить таймер.' unless task&.run_at
 
@@ -116,6 +125,8 @@ module AgentV2
     end
 
     def invoke_handler(call)
+      @first_answer&.action! unless %i[read external_read].include?(call.tool.effect) &&
+        (call.name != 'google_search' || %w[text reference].include?(call.input['media_type']))
       return super unless @request_options && call.tool.effect == :paid
 
       queue = MediaQueue.new(@request_options, call.scope)

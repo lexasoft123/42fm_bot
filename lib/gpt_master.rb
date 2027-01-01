@@ -3,6 +3,7 @@ require 'json'
 require 'timeout'
 require_relative 'agent/error_reporter'
 require_relative 'gpt_response_stream'
+require_relative 'gpt_first_answer'
 
 class GptMaster
   class BalanceError < StandardError; end
@@ -26,8 +27,10 @@ class GptMaster
 
   def initialize(messages, setting: 'main', chat_id: nil, user_uid: nil, purpose: nil, system_prompt: nil,
                  report_errors: true, record_usage: true, timeout: nil, debug_dump: true, extended_thinking: true,
-                 json_schema: nil)
+                 json_schema: nil, first_answer: nil)
     cfg      = self.class.resolve_setting(setting)
+    @first_answer = first_answer
+    @provider = cfg[:provider]
     @api_key  = cfg[:api_key]
     @api_url  = cfg[:api_url]
     @api_type = cfg[:api_type]
@@ -86,13 +89,15 @@ class GptMaster
     t0 = nil
     reply_progress = progress
     recovering_stream = false
+    timeout_retry = false
     loop do
       reply_progress.checkpoint! if reply_progress.respond_to?(:checkpoint!)
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      response, streamed = if progress
-        post_streamed_request(body, progress, &answer_preview)
+      request = -> { progress ? post_streamed_request(body, progress, &answer_preview) : [post_request(body), nil] }
+      response, streamed = if @first_answer
+        @first_answer.measure(tag, retrying: timeout_retry, &request)
       else
-        [post_request(body), nil]
+        request.call
       end
       reply_progress.checkpoint! if reply_progress.respond_to?(:checkpoint!)
       took_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000).round
@@ -107,7 +112,7 @@ class GptMaster
           raise RefusalError, 'Provider declined request'
         end
         return parsed
-      elsif progress && streaming_unsupported?(response)
+      elsif progress && !timeout_retry && streaming_unsupported?(response)
         LOGGER.info "#{tag}#call_raw: provider declined streaming parameters, using buffered response"
         body.delete(:stream)
         body.delete(:stream_options)
@@ -125,6 +130,13 @@ class GptMaster
         report_provider_error('call_raw', response.code, detail)
         return nil
       end
+    rescue GptFirstAnswer::Expired
+      reply_progress.checkpoint! if reply_progress.respond_to?(:checkpoint!)
+      raise if recovering_stream || retries.positive? || !@first_answer.retry!
+
+      LOGGER.warn "#{tag}#call_raw: first answer timeout, retrying once without reasoning"
+      timeout_retry = recovering_stream = true
+      body = without_reasoning(body)
     rescue GptResponseStream::InvalidToolArguments
       raise if recovering_stream
       # No tool has been dispatched. Discard the entire malformed turn.
@@ -135,7 +147,7 @@ class GptMaster
       if codes.intersect?(STREAM_REFUSAL_CODES) || e.details['message'].to_s.match?(/content safety filter|content policy violation/i)
         raise RefusalError, 'Provider declined request'
       end
-      raise unless progress && tools.empty? && e.before_output && recoverable_stream_error?(e)
+      raise unless !timeout_retry && progress && tools.empty? && e.before_output && recoverable_stream_error?(e)
 
       LOGGER.warn "#{tag}#call_raw: provider stream failed before answer text; trying one buffered request"
       body.delete(:stream)
@@ -257,6 +269,19 @@ class GptMaster
     @timeout || consume ? Timeout.timeout(timeout) { request.call } : request.call
   end
 
+  def without_reasoning(body)
+    retry_body = body.except(:reasoning_effort, :thinking)
+    if @provider == 'refuseless'
+      retry_body[:reasoning_effort] = 'off'
+    elsif anthropic? || @provider == 'deepseek' || body.key?(:thinking)
+      retry_body[:thinking] = { type: 'disabled' }
+      retry_body.delete(:output_config) if anthropic?
+    elsif body.key?(:reasoning_effort)
+      retry_body[:reasoning_effort] = 'none'
+    end
+    retry_body
+  end
+
   def post_streamed_request(body, progress, &answer_preview)
     progress.checkpoint! if progress.respond_to?(:checkpoint!)
     answer_preview&.call(nil)
@@ -272,7 +297,7 @@ class GptMaster
         LOGGER.debug "#{tag}#call_raw: first stream fragment after #{took_ms}ms"
         stream = GptResponseStream.new(anthropic: anthropic?, progress: progress, &answer_preview)
       end
-      stream.feed(fragment)
+      stream.feed(fragment) { |parsed| @first_answer&.fragment(parsed) }
     end
     progress.checkpoint! if progress.respond_to?(:checkpoint!)
     LOGGER.debug "#{tag}#call_raw: received a buffered response to a stream request" if response.code == 200 && !stream

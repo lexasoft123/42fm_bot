@@ -17,7 +17,8 @@ module AgentV2
     attr_reader :images, :receipts, :timer_notice, :mixed_text, :job_attempted, :submission_attempted
     attr_writer :private_input
 
-    def initialize(options, context, metrics, checkpoint)
+    def initialize(options, context, metrics, checkpoint, first_answer)
+      @first_answer = first_answer
       @options, @ctx, @metrics, @checkpoint = options, context, metrics, checkpoint
       @user, @chat, @text = context.values_at(:user, :chat_id, :request_text)
       @excluded = Array(options[:excluded_tools]).map(&:to_s)
@@ -306,6 +307,7 @@ module AgentV2
       return deny('stale') unless current?
       return deny('unauthorized') if key && !authorized?
       @job_observed = true if job_tool?(tool, input)
+      @first_answer&.action! if key
       @executed[key] = JSON.generate(status: 'outcome_unknown') if key
       @metrics[:dispatched][name] += 1
       @private_results = true unless OPEN_RESULTS.include?(name)
@@ -360,6 +362,7 @@ module AgentV2
 
     def schedule(input)
       return deny('unauthorized') unless authorized?
+      @first_answer&.action!
       task = Wakeup.schedule(@options, input)
       return deny('schedule_failed') unless task&.run_at
       @metrics[:dispatched][Wakeup::NAME] += 1
